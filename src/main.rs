@@ -1,5 +1,7 @@
 use std::fs;
 use std::collections::HashMap;
+use std::io::{self, Write};
+use rand::Rng;
 
 #[derive(Debug)]
 enum Token {
@@ -9,25 +11,41 @@ enum Token {
     RightParen,
     String(String),
     Equals,
+    Number(i64),
+    Comma,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
+enum Value {
+    String(String),
+    Number(i64),
+}
+
+/// An expression that can appear as an argument or on the right-hand side of `=`.
+/// `Call` allows nesting like `a.i()` or `a.r(1, 10)` inside other calls.
+#[derive(Clone, Debug)]
 enum Expression {
     String(String),
+    Number(i64),
     Variable(String),
+    Call {
+        namespace: String,
+        function: String,
+        arguments: Vec<Expression>,
+    },
 }
 
 #[derive(Debug)]
 struct FunctionCall {
     namespace: String,
     function: String,
-    argument: Expression,
+    arguments: Vec<Expression>,
 }
 
 #[derive(Debug)]
 struct VariableAssignment {
     variable: String,
-    value: String,
+    value: Expression,
 }
 
 #[derive(Debug)]
@@ -40,14 +58,20 @@ enum Statement {
 struct Program {
     statements: Vec<Statement>,
 }
-fn main() {
-    let source = fs::read_to_string("main.arth")
-        .expect("Could not read main.arth");
+
+// ─── Lexer ───────────────────────────────────────────────────────────────────
+
+fn lex(source: &str) -> Vec<Token> {
+    let mut tokens = Vec::new();
     let mut identifier = String::new();
     let mut string = String::new();
-    let mut tokens = Vec::new();
     let mut in_string = false;
-    for ch in source.chars() {
+    let chars: Vec<char> = source.chars().collect();
+    let mut current = 0;
+
+    while current < chars.len() {
+        let ch = chars[current];
+
         if in_string {
             if ch == '"' {
                 tokens.push(Token::String(string.clone()));
@@ -56,119 +80,278 @@ fn main() {
             } else {
                 string.push(ch);
             }
+            current += 1;
             continue;
         }
-        if ch.is_alphabetic() {
+
+        // Identifiers: letters and underscores
+        if ch.is_alphabetic() || ch == '_' {
             identifier.push(ch);
-        } else {
+            current += 1;
+            continue;
+        }
+
+        // Numbers
+        if ch.is_ascii_digit() {
             if !identifier.is_empty() {
                 tokens.push(Token::Identifier(identifier.clone()));
                 identifier.clear();
             }
-            match ch {
-                '.' => tokens.push(Token::Dot),
-                '(' => tokens.push(Token::LeftParen),
-                ')' => tokens.push(Token::RightParen),
-                '"' => {
-                    in_string = true;
-                },
-                '=' => tokens.push(Token::Equals),
-                _ => {}
+            let mut number = String::new();
+            while current < chars.len() && chars[current].is_ascii_digit() {
+                number.push(chars[current]);
+                current += 1;
             }
+            tokens.push(Token::Number(number.parse::<i64>().unwrap()));
+            continue;
         }
+
+        // Flush any pending identifier
+        if !identifier.is_empty() {
+            tokens.push(Token::Identifier(identifier.clone()));
+            identifier.clear();
+        }
+
+        match ch {
+            '.' => tokens.push(Token::Dot),
+            '(' => tokens.push(Token::LeftParen),
+            ')' => tokens.push(Token::RightParen),
+            '"' => in_string = true,
+            '=' => tokens.push(Token::Equals),
+            ',' => tokens.push(Token::Comma),
+            _ => {} // whitespace / newlines silently skipped
+        }
+        current += 1;
     }
-     if !identifier.is_empty() {
+
+    if !identifier.is_empty() {
         tokens.push(Token::Identifier(identifier));
     }
-    println!("========== OUTPUT ==========");
-    let ast = parse(&tokens);
-    interpret(ast);
+
+    tokens
 }
 
-fn parse(tokens: &Vec<Token>) -> Program {
+// ─── Parser ──────────────────────────────────────────────────────────────────
+
+/// Parse a single expression starting at `tokens[*i]`, advancing `*i` past it.
+fn parse_expression(tokens: &[Token], i: &mut usize) -> Expression {
+    match &tokens[*i] {
+        Token::String(s) => {
+            let s = s.clone();
+            *i += 1;
+            Expression::String(s)
+        }
+        Token::Number(n) => {
+            let n = *n;
+            *i += 1;
+            Expression::Number(n)
+        }
+        Token::Identifier(name) => {
+            // Peek ahead: is this a nested function call (namespace.func(...))?
+            if *i + 1 < tokens.len() && matches!(tokens[*i + 1], Token::Dot) {
+                let namespace = name.clone();
+                *i += 2; // skip identifier and dot
+
+                let function = match &tokens[*i] {
+                    Token::Identifier(f) => {
+                        let f = f.clone();
+                        *i += 1;
+                        f
+                    }
+                    other => panic!("Expected function name after '.', got {:?}", other),
+                };
+
+                if !matches!(tokens[*i], Token::LeftParen) {
+                    panic!("Expected '(' after {}.{}", namespace, function);
+                }
+                *i += 1; // skip '('
+
+                let arguments = parse_arguments(tokens, i);
+
+                if !matches!(tokens[*i], Token::RightParen) {
+                    panic!("Expected ')' to close {}.{}(...)", namespace, function);
+                }
+                *i += 1; // skip ')'
+
+                Expression::Call { namespace, function, arguments }
+            } else {
+                // Plain variable reference
+                let name = name.clone();
+                *i += 1;
+                Expression::Variable(name)
+            }
+        }
+        other => panic!("Expected expression, got {:?}", other),
+    }
+}
+
+/// Parse a comma-separated list of expressions until a `)` is reached.
+fn parse_arguments(tokens: &[Token], i: &mut usize) -> Vec<Expression> {
+    let mut arguments = Vec::new();
+    while *i < tokens.len() && !matches!(tokens[*i], Token::RightParen) {
+        arguments.push(parse_expression(tokens, i));
+        if *i < tokens.len() && matches!(tokens[*i], Token::Comma) {
+            *i += 1; // skip comma
+        }
+    }
+    arguments
+}
+
+fn parse(tokens: &[Token]) -> Program {
     let mut statements = Vec::new();
     let mut current = 0;
+
     while current < tokens.len() {
+        if current + 1 >= tokens.len() {
+            break;
+        }
         match &tokens[current + 1] {
             Token::Dot => {
+                // Statement-level function call: namespace.function(args)
                 let namespace = match &tokens[current] {
-                   Token::Identifier(name) => name.clone(),
-                    _ => panic!("Expected namespace"),
+                    Token::Identifier(name) => name.clone(),
+                    _ => panic!("Expected namespace identifier"),
                 };
                 let function = match &tokens[current + 2] {
                     Token::Identifier(name) => name.clone(),
-                    _ => panic!("Expected function"),
+                    _ => panic!("Expected function name after '.'"),
                 };
-               let argument = match &tokens[current + 4] {
-                 Token::String(text) => Expression::String(text.clone()),
-                 Token::Identifier(name) => Expression::Variable(name.clone()),
-                 _ => panic!("Expected string or variable"),
-                };
-                statements.push(
-                    Statement::FunctionCall(FunctionCall {
-                        namespace,
-                        function,
-                        argument,
-                    })
-                );
-                current += 6;
+                if !matches!(tokens[current + 3], Token::LeftParen) {
+                    panic!("Expected '(' after {}.{}", namespace, function);
+                }
+                let mut i = current + 4;
+                let arguments = parse_arguments(tokens, &mut i);
+                if !matches!(tokens[i], Token::RightParen) {
+                    panic!("Expected ')' to close {}.{}(...)", namespace, function);
+                }
+                i += 1; // skip ')'
+                statements.push(Statement::FunctionCall(FunctionCall { namespace, function, arguments }));
+                current = i;
             }
             Token::Equals => {
+                // Variable assignment: name = <expression>
                 let variable = match &tokens[current] {
                     Token::Identifier(name) => name.clone(),
-                    _ => panic!("Expected variable"),
+                    _ => panic!("Expected variable name"),
                 };
-                let value = match &tokens[current + 2] {
-                    Token::String(text) => text.clone(),
-                    _ => panic!("Expected string"),
-                };
-                statements.push(
-                    Statement::VariableAssignment(
-                        VariableAssignment {
-                            variable,
-                            value,
-                        }
-                    )
-                );
-                current += 3;
+                let mut i = current + 2;
+                let value = parse_expression(tokens, &mut i);
+                statements.push(Statement::VariableAssignment(VariableAssignment { variable, value }));
+                current = i;
             }
-            _ => panic!("Unknown statement"),
+            other => panic!("Unknown statement — unexpected token {:?}", other),
         }
     }
-    Program {
-        statements,
+
+    Program { statements }
+}
+
+// ─── Interpreter ─────────────────────────────────────────────────────────────
+
+/// Evaluate a single expression, returning its runtime Value.
+fn eval_expression(expr: Expression, variables: &HashMap<String, Value>) -> Value {
+    match expr {
+        Expression::String(s) => Value::String(s),
+        Expression::Number(n) => Value::Number(n),
+        Expression::Variable(name) => variables
+            .get(&name)
+            .unwrap_or_else(|| panic!("Undefined variable: {}", name))
+            .clone(),
+        Expression::Call { namespace, function, arguments } => {
+            eval_call(&namespace, &function, arguments, variables)
+        }
     }
 }
-fn interpret(program: Program) {
-    let mut variables:HashMap<String, String> = HashMap::new();
-    for statement in program.statements {
-        match statement {
-            Statement::FunctionCall(call) => {
-                if call.namespace == "arth"
-                    && call.function == "torsu" {
-                    match call.argument {
-                        Expression::String(text) => {
-                            println!("{}", text);
-                        }
-                        Expression::Variable(name) => {
-                            match variables.get(&name) {
-                                Some(value) => {
-                                    println!("{}", value);
-                                }
-                                None => {
-                                    panic!("Arth couldn't find the variable: {}", name)
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    panic!("Unknown function: {}.{}", call.namespace, call.function);
+
+/// Execute (or evaluate) a built-in function call, returning its Value.
+///
+/// - `a.t(...)` / `a.torsu(...)` — print each arg, returns empty string
+/// - `a.i(...)` / `a.input(...)` — optionally print prompt, read a line of stdin, return it
+/// - `a.r(...)` / `a.random(...)` — return a random number in [min, max]
+fn eval_call(
+    namespace: &str,
+    function: &str,
+    arguments: Vec<Expression>,
+    variables: &HashMap<String, Value>,
+) -> Value {
+    if namespace != "arth" && namespace != "a" {
+        panic!("Unknown namespace: {}", namespace);
+    }
+
+    match function {
+        // ── print ──────────────────────────────────────────────────────────
+        "torsu" | "t" => {
+            for arg in arguments {
+                let value = eval_expression(arg, variables);
+                match value {
+                    Value::String(text) => println!("{}", text),
+                    Value::Number(num) => println!("{}", num),
                 }
             }
+            Value::String(String::new())
+        }
 
+        // ── input ──────────────────────────────────────────────────────────
+        "input" | "i" => {
+            // If a prompt argument is given, print it inline (no newline)
+            if !arguments.is_empty() {
+                let prompt = eval_expression(arguments.into_iter().next().unwrap(), variables);
+                match prompt {
+                    Value::String(s) => print!("{} ", s),
+                    Value::Number(n) => print!("{} ", n),
+                }
+                io::stdout().flush().expect("Failed to flush stdout");
+            }
+            let mut line = String::new();
+            io::stdin().read_line(&mut line).expect("Failed to read input");
+            Value::String(line.trim().to_string())
+        }
+
+        // ── random ─────────────────────────────────────────────────────────
+        // Evaluate args first so nested calls like a.r(a.i("Min:"), 10) work
+        "random" | "r" => {
+            let values: Vec<Value> = arguments
+                .into_iter()
+                .map(|arg| eval_expression(arg, variables))
+                .collect();
+
+            let to_i64 = |v: &Value, default: i64| match v {
+                Value::Number(n) => *n,
+                Value::String(s) => s.parse::<i64>().unwrap_or(default),
+            };
+
+            let min = values.first().map(|v| to_i64(v, 1)).unwrap_or(1);
+            let max = values.get(1).map(|v| to_i64(v, 100)).unwrap_or(100);
+
+            let mut rng = rand::rng();
+            Value::Number(rng.random_range(min..=max))
+        }
+
+        other => panic!("Unknown function: {}.{}", namespace, other),
+    }
+}
+
+fn interpret(program: Program) {
+    let mut variables: HashMap<String, Value> = HashMap::new();
+    for statement in program.statements {
+        match statement {
             Statement::VariableAssignment(var) => {
-                variables.insert(var.variable, var.value,);
+                let value = eval_expression(var.value, &variables);
+                variables.insert(var.variable, value);
+            }
+            Statement::FunctionCall(call) => {
+                eval_call(&call.namespace, &call.function, call.arguments, &variables);
             }
         }
     }
+}
+
+// ─── Entry point ─────────────────────────────────────────────────────────────
+
+fn main() {
+    let source = fs::read_to_string("main.arth")
+        .expect("Could not read main.arth");
+    let tokens = lex(&source);
+    let ast = parse(&tokens);
+    interpret(ast);
 }

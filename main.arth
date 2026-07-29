@@ -1,2 +1,5 @@
-argument = "Achinthya"
-arth.torsu(argument)
+name = a.i("What is your name?")
+a.t(name)
+num = a.r(1, 10)
+a.t(num)
+a.t(a.i("Say something:"))
