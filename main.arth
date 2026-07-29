@@ -1,5 +1,11 @@
+/// Ask for the user's name and greet them
 name = a.i("What is your name?")
 a.t(name)
+
+/// Pick a random number between 1 and 10
 num = a.r(1, 10)
 a.t(num)
+
+/// Inline input directly into print
 a.t(a.i("Say something:"))
+

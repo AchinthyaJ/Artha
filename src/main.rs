@@ -112,6 +112,18 @@ fn lex(source: &str) -> Vec<Token> {
             identifier.clear();
         }
 
+        // Comments: /// skips the rest of the line
+        if ch == '/'
+            && current + 2 < chars.len()
+            && chars[current + 1] == '/'
+            && chars[current + 2] == '/'
+        {
+            while current < chars.len() && chars[current] != '\n' {
+                current += 1;
+            }
+            continue;
+        }
+
         match ch {
             '.' => tokens.push(Token::Dot),
             '(' => tokens.push(Token::LeftParen),
