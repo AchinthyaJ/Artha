@@ -1,6 +1,8 @@
 use std::fs;
 use std::collections::HashMap;
 use std::io::{self, Write};
+use std::thread;
+use std::time::Duration;
 use rand::Rng;
 
 #[derive(Debug)]
@@ -286,6 +288,23 @@ fn eval_call(
     arguments: Vec<Expression>,
     variables: &HashMap<String, Value>,
 ) -> Value {
+    // ── sleep namespace ───────────────────────────────────────────────────
+    if namespace == "s" || namespace == "sleep" {
+        let amount = arguments.into_iter().next()
+            .map(|arg| match eval_expression(arg, variables) {
+                Value::Number(n) => n,
+                Value::String(s) => s.parse::<i64>().unwrap_or(0),
+            })
+            .unwrap_or(0);
+
+        match function {
+            "sec" | "seconds" => thread::sleep(Duration::from_secs(amount as u64)),
+            "ms"  | "millis"  => thread::sleep(Duration::from_millis(amount as u64)),
+            other => panic!("Unknown sleep function: s.{}", other),
+        }
+        return Value::String(String::new());
+    }
+
     if namespace != "arth" && namespace != "a" {
         panic!("Unknown namespace: {}", namespace);
     }
