@@ -8,8 +8,8 @@ use parser::parse;
 use interpret::interpret;
 
 fn main() {
-    let source = fs::read_to_string("main.arth")
-        .expect("Could not read main.arth");
+    let source = fs::read_to_string("main.artha")
+        .expect("Could not read main.artha");
     let tokens = lex(&source);
     let ast = parse(&tokens);
     interpret(ast);

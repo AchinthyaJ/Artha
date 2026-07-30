@@ -1,6 +1,0 @@
-a.t("Starting...")
-s.sec(2)
-a.t("2 seconds later!")
-s.ms(500)
-a.t("500ms later!")
-s.ms(a.i("Delay? in ms"))

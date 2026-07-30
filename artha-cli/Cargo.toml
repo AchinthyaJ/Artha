@@ -1,0 +1,13 @@
+[package]
+name = "artha-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "artha"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+artha-core = { path = "../artha-core" }
+artha-stdlib = { path = "../artha-stdlib" }
