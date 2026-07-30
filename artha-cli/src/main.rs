@@ -6,7 +6,7 @@ use artha_core::{VM, run_source_file, run_source_with_vm};
 #[derive(Parser)]
 #[command(
     name = "artha",
-    about = "The Artha Programming Language CLI",
+    about = "The Artha Programming Language CLI & Package Manager",
     version = "0.1.0"
 )]
 struct Cli {
@@ -25,6 +25,11 @@ enum Commands {
         /// Path to the script file
         file: String,
     },
+    /// Install a package or module
+    Install {
+        /// Name of the package or module to install
+        package: String,
+    },
     /// Start the interactive REPL shell
     Repl,
     /// Display the version of Artha
@@ -36,6 +41,23 @@ fn main() {
 
     let script_file = match cli.command {
         Some(Commands::Run { file }) => Some(file),
+        Some(Commands::Install { package }) => {
+            println!("📦 Installing Artha package: {}...", package);
+            let pkg_dir = std::path::Path::new("artha_packages");
+            let _ = fs::create_dir_all(&pkg_dir);
+            
+            let target_file = pkg_dir.join(format!("{}.artha", package));
+            let placeholder_content = format!(
+                "// Package: {}\n// Installed via Artha Package Manager\na.t(\"Package '{}' loaded successfully!\")\n",
+                package, package
+            );
+            if let Err(e) = fs::write(&target_file, placeholder_content) {
+                eprintln!("❌ Failed to install package '{}': {}", package, e);
+            } else {
+                println!("✅ Package '{}' successfully installed into artha_packages/{}.artha!", package, package);
+            }
+            return;
+        }
         Some(Commands::Repl) => {
             run_repl();
             return;

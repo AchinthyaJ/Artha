@@ -127,8 +127,8 @@ pub fn lex(source: &str) -> Vec<SpannedToken> {
             continue;
         }
 
-        // Identifiers: letters and underscores
-        if ch.is_alphabetic() || ch == '_' {
+        // Identifiers: letters, digits (if not start), and underscores
+        if (identifier.is_empty() && (ch.is_alphabetic() || ch == '_')) || (!identifier.is_empty() && (ch.is_alphanumeric() || ch == '_')) {
             if identifier.is_empty() {
                 id_start_line = line;
                 id_start_col = col;
@@ -138,6 +138,7 @@ pub fn lex(source: &str) -> Vec<SpannedToken> {
             col += 1;
             continue;
         }
+
 
         // Numbers
         if ch.is_ascii_digit() {

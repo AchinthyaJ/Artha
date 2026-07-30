@@ -97,3 +97,31 @@ list.append(my_list, "Shield")
 size = list.len(my_list)
 item = list.get(my_list, 0)
 ```
+
+## Colors and Text Formatting
+Artha supports a built-in `color` namespace for ANSI formatting. You can either pass a string argument to color functions to wrap the text, or call them without arguments to get the raw ANSI code.
+
+```artha
+import namespace color
+
+// 1. Wrapping text
+a.t(color.red("This is red text!"))
+a.t(color.green("This is green text!"))
+
+// 2. Raw ANSI code formatting
+a.t("{}Bold Green Text{}", color.bold() + color.green(), color.reset())
+```
+Supported functions under `color`:
+- `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, `black`
+- `bold`
+- `reset`
+
+## Terminal Utilities
+Use `a.clear()` or `a.c()` to clear the terminal screen and move the cursor to the top-left corner.
+```artha
+a.t("Press Enter to clear screen...")
+a.i()
+a.clear() // Clears the output
+a.t("Fresh start!")
+```
+

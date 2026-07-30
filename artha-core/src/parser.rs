@@ -182,6 +182,7 @@ pub enum Statement {
     },
     Import {
         imports: Vec<ImportItem>,
+        is_namespace: bool,
         line: usize,
         col: usize,
     },
@@ -271,6 +272,15 @@ fn parse_primary(tokens: &[SpannedToken], i: &mut usize) -> Expression {
     let start_col = tokens[*i].col;
 
     let mut left = match &tokens[*i].token {
+        Token::LeftParen => {
+            *i += 1; // skip '('
+            let expr = parse_expression(tokens, i);
+            if *i >= tokens.len() || !matches!(tokens[*i].token, Token::RightParen) {
+                panic!("Expected ')' after expression at line {}:{}", start_line, start_col);
+            }
+            *i += 1; // skip ')'
+            expr
+        }
         Token::LeftBracket => {
             *i += 1; // skip '['
             let mut elements = Vec::new();
@@ -416,7 +426,65 @@ fn parse_primary(tokens: &[SpannedToken], i: &mut usize) -> Expression {
 }
 
 fn parse_expression(tokens: &[SpannedToken], i: &mut usize) -> Expression {
-    let mut left = parse_primary(tokens, i);
+    parse_equality(tokens, i)
+}
+
+fn parse_equality(tokens: &[SpannedToken], i: &mut usize) -> Expression {
+    let mut left = parse_comparison(tokens, i);
+
+    while *i < tokens.len() {
+        let op_line = tokens[*i].line;
+        let op_col = tokens[*i].col;
+        let operator = match &tokens[*i].token {
+            Token::EqualEqual => Operator::Equal,
+            Token::BangEqual => Operator::NotEqual,
+            _ => break,
+        };
+
+        *i += 1;
+        let right = parse_comparison(tokens, i);
+        left = Expression::Binary {
+            left: Box::new(left),
+            operator,
+            right: Box::new(right),
+            line: op_line,
+            col: op_col,
+        };
+    }
+
+    left
+}
+
+fn parse_comparison(tokens: &[SpannedToken], i: &mut usize) -> Expression {
+    let mut left = parse_term(tokens, i);
+
+    while *i < tokens.len() {
+        let op_line = tokens[*i].line;
+        let op_col = tokens[*i].col;
+        let operator = match &tokens[*i].token {
+            Token::Greater => Operator::Greater,
+            Token::GreaterEqual => Operator::GreaterEqual,
+            Token::Less => Operator::Less,
+            Token::LessEqual => Operator::LessEqual,
+            _ => break,
+        };
+
+        *i += 1;
+        let right = parse_term(tokens, i);
+        left = Expression::Binary {
+            left: Box::new(left),
+            operator,
+            right: Box::new(right),
+            line: op_line,
+            col: op_col,
+        };
+    }
+
+    left
+}
+
+fn parse_term(tokens: &[SpannedToken], i: &mut usize) -> Expression {
+    let mut left = parse_factor(tokens, i);
 
     while *i < tokens.len() {
         let op_line = tokens[*i].line;
@@ -424,18 +492,32 @@ fn parse_expression(tokens: &[SpannedToken], i: &mut usize) -> Expression {
         let operator = match &tokens[*i].token {
             Token::Plus => Operator::Add,
             Token::Minus => Operator::Subtract,
+            _ => break,
+        };
+
+        *i += 1;
+        let right = parse_factor(tokens, i);
+        left = Expression::Binary {
+            left: Box::new(left),
+            operator,
+            right: Box::new(right),
+            line: op_line,
+            col: op_col,
+        };
+    }
+
+    left
+}
+
+fn parse_factor(tokens: &[SpannedToken], i: &mut usize) -> Expression {
+    let mut left = parse_primary(tokens, i);
+
+    while *i < tokens.len() {
+        let op_line = tokens[*i].line;
+        let op_col = tokens[*i].col;
+        let operator = match &tokens[*i].token {
             Token::Star => Operator::Multiply,
             Token::Slash => Operator::Divide,
-
-            Token::EqualEqual => Operator::Equal,
-            Token::BangEqual => Operator::NotEqual,
-
-            Token::Greater => Operator::Greater,
-            Token::GreaterEqual => Operator::GreaterEqual,
-
-            Token::Less => Operator::Less,
-            Token::LessEqual => Operator::LessEqual,
-
             _ => break,
         };
 
@@ -452,6 +534,7 @@ fn parse_expression(tokens: &[SpannedToken], i: &mut usize) -> Expression {
 
     left
 }
+
 
 fn parse_arguments(tokens: &[SpannedToken], i: &mut usize) -> Vec<Expression> {
     let mut arguments = Vec::new();
@@ -668,18 +751,33 @@ fn parse_statement(tokens: &[SpannedToken], current: &mut usize) -> Statement {
         }
         Token::Import => {
             *current += 1; // skip 'import'
+            let mut is_namespace = false;
             if matches!(tokens[*current].token, Token::Namespace) {
                 *current += 1; // skip optional 'namespace'
+                is_namespace = true;
             }
             let mut imports = Vec::new();
             while *current < tokens.len() {
                 let source = match &tokens[*current].token {
                     Token::Identifier(s) => {
+                        if !is_namespace {
+                            panic!("Standard namespaces must be imported with 'import namespace {}' at line {}:{}", s, line, col);
+                        }
+                        let valid = match s.as_str() {
+                            "a" | "list" | "l" | "string" | "math" | "random" | "r" | "time" | "file" | "f" | "http" | "json" | "color" | "c" | "os" | "sqlite" | "sql" | "template" | "tpl" => true,
+                            _ => false,
+                        };
+                        if !valid {
+                            panic!("Unknown standard namespace: '{}' at line {}:{}", s, line, col);
+                        }
                         let val = s.clone();
                         *current += 1;
                         val
                     }
                     Token::String(s) => {
+                        if is_namespace {
+                            panic!("File paths must be imported with 'import \"{}\"' (no 'namespace' keyword) at line {}:{}", s, line, col);
+                        }
                         let val = s.clone();
                         *current += 1;
                         val
@@ -706,7 +804,7 @@ fn parse_statement(tokens: &[SpannedToken], current: &mut usize) -> Statement {
                     break;
                 }
             }
-            Statement::Import { imports, line, col }
+            Statement::Import { imports, is_namespace, line, col }
         }
         Token::Class => {
             *current += 1;

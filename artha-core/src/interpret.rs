@@ -127,6 +127,7 @@ pub enum OpCode {
     ImportNamespace {
         source: Rc<str>,
         alias: Rc<str>,
+        is_namespace: bool,
     },
 
     Pop,
@@ -522,7 +523,7 @@ impl Compiler {
                     methods: compiled_methods,
                 });
             }
-            Statement::Import { imports, .. } => {
+            Statement::Import { imports, is_namespace, .. } => {
                 for imp in imports {
                     let source: Rc<str> = Rc::<str>::from(imp.source);
                     let alias: Rc<str> = imp.alias.map(Rc::<str>::from).unwrap_or_else(|| {
@@ -533,7 +534,7 @@ impl Compiler {
                             source.clone()
                         }
                     });
-                    chunk.code.push(OpCode::ImportNamespace { source, alias });
+                    chunk.code.push(OpCode::ImportNamespace { source, alias, is_namespace: is_namespace });
                 }
             }
             Statement::IndexAssignment { list, index, value, .. } => {
@@ -647,6 +648,7 @@ pub struct VMState {
     pub imported: HashMap<Rc<str>, Rc<str>>,
     pub imported_files: HashSet<PathBuf>,
     pub call_depth: usize,
+    pub logs: Vec<String>,
 }
 
 /// Maximum call depth before erroring out (prevents stack overflow / RAM exhaustion)
@@ -665,9 +667,12 @@ pub struct VM {
 
 impl Default for VM {
     fn default() -> Self {
+        let mut variables = HashMap::new();
+        variables.insert(Rc::<str>::from("nil"), Value::Nil);
+        variables.insert(Rc::<str>::from("null"), Value::Nil);
         VM {
             stack: Vec::with_capacity(16),
-            variables: HashMap::new(),
+            variables,
             shared: Rc::new(RefCell::new(VMState::default())),
             current_file: String::new(),
             current_line: 0,
@@ -688,9 +693,12 @@ impl VM {
     }
 
     fn spawn_child(&self) -> Self {
+        let mut variables = HashMap::new();
+        variables.insert(Rc::<str>::from("nil"), Value::Nil);
+        variables.insert(Rc::<str>::from("null"), Value::Nil);
         VM {
             stack: Vec::with_capacity(16),
-            variables: HashMap::new(),
+            variables,
             shared: self.shared.clone(),
             current_file: self.current_file.clone(),
             current_line: self.current_line,
@@ -1184,7 +1192,12 @@ impl VM {
                     shared.classes.insert(name.clone(), class_def);
                     pc += 1;
                 }
-                OpCode::ImportNamespace { source, alias } => {
+                OpCode::ImportNamespace { source, alias, is_namespace } => {
+                    if *is_namespace {
+                        self.shared.borrow_mut().imported.insert(alias.clone(), source.clone());
+                        pc += 1;
+                        continue;
+                    }
                     let mut path_str = source.to_string();
                     if !fs::metadata(&path_str).is_ok() {
                         if fs::metadata(format!("{}.artha", path_str)).is_ok() {
@@ -1206,7 +1219,8 @@ impl VM {
                     if !already_imported {
                         self.shared.borrow_mut().imported_files.insert(canonical_path);
 
-                        if fs::metadata(&path_str).is_ok() {
+                        let is_dynamic_lib = path_str.ends_with(".so") || path_str.ends_with(".dylib") || path_str.ends_with(".dll");
+                        if !is_dynamic_lib && fs::metadata(&path_str).is_ok() {
                             let content = fs::read_to_string(&path_str)
                                 .unwrap_or_else(|_| self.raise_error(&format!("Failed to import file '{}'", path_str)));
                             let tokens = lexer::lex(&content);
@@ -1238,7 +1252,7 @@ impl VM {
         let resolved_ns = match imported_map.get(namespace) {
             Some(source) => source.as_ref(),
             None => {
-                if namespace == "a" || namespace == "arth" || namespace == "artha" || namespace == "s" || namespace == "sleep" || namespace == "fn" || namespace == "list" || namespace == "l" || namespace == "random" || namespace == "r" || namespace == "file" || namespace == "f" || namespace == "http" || namespace == "json" {
+                if namespace == "a" || namespace == "arth" || namespace == "artha" || namespace == "s" || namespace == "sleep" || namespace == "fn" || namespace == "list" || namespace == "l" || namespace == "random" || namespace == "r" || namespace == "file" || namespace == "f" || namespace == "http" || namespace == "json" || namespace == "color" || namespace == "c" || namespace == "string" || namespace == "math" || namespace == "time" || namespace == "os" || namespace == "sqlite" || namespace == "sql" || namespace == "template" || namespace == "tpl" {
                     namespace
                 } else {
                     self.raise_error(&format!("Namespace '{}' is not imported", namespace));
@@ -1285,6 +1299,183 @@ impl VM {
                     }
                 }
                 other => self.raise_error(&format!("Unknown list function: list.{}", other)),
+            }
+        }
+
+        if resolved_ns == "string" {
+            match function {
+                "len" | "length" => {
+                    let s_val = args.first().expect("Expected string argument");
+                    let val_str = format_value(s_val);
+                    return Value::Number(val_str.chars().count() as i64);
+                }
+                "lower" => {
+                    let s_val = args.first().expect("Expected string argument");
+                    let val_str = format_value(s_val);
+                    return Value::String(Rc::<str>::from(val_str.to_lowercase()));
+                }
+                "upper" => {
+                    let s_val = args.first().expect("Expected string argument");
+                    let val_str = format_value(s_val);
+                    return Value::String(Rc::<str>::from(val_str.to_uppercase()));
+                }
+                "trim" => {
+                    let s_val = args.first().expect("Expected string argument");
+                    let val_str = format_value(s_val);
+                    return Value::String(Rc::<str>::from(val_str.trim().to_string()));
+                }
+                "split" => {
+                    let s_val = args.first().expect("Expected string argument");
+                    let sep_val = args.get(1).expect("Expected separator argument");
+                    let val_str = format_value(s_val);
+                    let sep_str = format_value(sep_val);
+                    let parts: Vec<Value> = val_str.split(&sep_str).map(|s| Value::String(Rc::<str>::from(s))).collect();
+                    return Value::List(Rc::new(RefCell::new(parts)));
+                }
+                "contains" => {
+                    let s_val = args.first().expect("Expected string argument");
+                    let sub_val = args.get(1).expect("Expected substring argument");
+                    let val_str = format_value(s_val);
+                    let sub_str = format_value(sub_val);
+                    return Value::Number(if val_str.contains(&sub_str) { 1 } else { 0 });
+                }
+                "replace" => {
+                    let s_val = args.first().expect("Expected string argument");
+                    let old_val = args.get(1).expect("Expected old value argument");
+                    let new_val = args.get(2).expect("Expected new value argument");
+                    let val_str = format_value(s_val);
+                    let old_str = format_value(old_val);
+                    let new_str = format_value(new_val);
+                    return Value::String(Rc::<str>::from(val_str.replace(&old_str, &new_str)));
+                }
+                other => self.raise_error(&format!("Unknown string function: {}", other)),
+            }
+        }
+
+        if resolved_ns == "math" {
+            match function {
+                "abs" => {
+                    let val = args.first().expect("Expected number argument");
+                    match val {
+                        Value::Number(n) => return Value::Number(n.abs()),
+                        _ => self.raise_error("Expected number for math.abs"),
+                    }
+                }
+                "min" => {
+                    let val1 = args.first().expect("Expected first number argument");
+                    let val2 = args.get(1).expect("Expected second number argument");
+                    match (val1, val2) {
+                        (Value::Number(n1), Value::Number(n2)) => return Value::Number((*n1).min(*n2)),
+                        _ => self.raise_error("Expected numbers for math.min"),
+                    }
+                }
+                "max" => {
+                    let val1 = args.first().expect("Expected first number argument");
+                    let val2 = args.get(1).expect("Expected second number argument");
+                    match (val1, val2) {
+                        (Value::Number(n1), Value::Number(n2)) => return Value::Number((*n1).max(*n2)),
+                        _ => self.raise_error("Expected numbers for math.max"),
+                    }
+                }
+                "pow" => {
+                    let val1 = args.first().expect("Expected base number argument");
+                    let val2 = args.get(1).expect("Expected exponent number argument");
+                    match (val1, val2) {
+                        (Value::Number(n1), Value::Number(n2)) => return Value::Number((*n1).pow(*n2 as u32)),
+                        _ => self.raise_error("Expected numbers for math.pow"),
+                    }
+                }
+                "sqrt" => {
+                    let val = args.first().expect("Expected number argument");
+                    match val {
+                        Value::Number(n) => return Value::Number((*n as f64).sqrt() as i64),
+                        _ => self.raise_error("Expected number for math.sqrt"),
+                    }
+                }
+                other => self.raise_error(&format!("Unknown math function: {}", other)),
+            }
+        }
+
+        if resolved_ns == "time" {
+            match function {
+                "now" => {
+                    let start = std::time::SystemTime::now();
+                    let since_the_epoch = start.duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or(std::time::Duration::from_secs(0));
+                    return Value::Number(since_the_epoch.as_secs() as i64);
+                }
+                "sleep_ms" | "sleep" => {
+                    let val = args.first().expect("Expected milliseconds argument");
+                    let ms = match val {
+                        Value::Number(n) => *n,
+                        Value::String(s) => s.parse::<i64>().unwrap_or(0),
+                        _ => 0,
+                    };
+                    thread::sleep(Duration::from_millis(ms as u64));
+                    return Value::Nil;
+                }
+                "sleep_sec" => {
+                    let val = args.first().expect("Expected seconds argument");
+                    let sec = match val {
+                        Value::Number(n) => *n,
+                        Value::String(s) => s.parse::<i64>().unwrap_or(0),
+                        _ => 0,
+                    };
+                    thread::sleep(Duration::from_secs(sec as u64));
+                    return Value::Nil;
+                }
+                other => self.raise_error(&format!("Unknown time function: {}", other)),
+            }
+        }
+
+        if resolved_ns == "os" {
+            match function {
+                "exit" => {
+                    let code = args.first().map(|v| match v {
+                        Value::Number(n) => *n,
+                        _ => 0,
+                    }).unwrap_or(0);
+                    std::process::exit(code as i32);
+                }
+                "env" => {
+                    let val = args.first().expect("Expected env variable name argument");
+                    let name = format_value(val);
+                    let env_val = std::env::var(&name).unwrap_or_default();
+                    return Value::String(Rc::<str>::from(env_val));
+                }
+                "args" => {
+                    let rust_args: Vec<Value> = std::env::args().map(|s| Value::String(Rc::<str>::from(s))).collect();
+                    return Value::List(Rc::new(RefCell::new(rust_args)));
+                }
+                "clear" => {
+                    print!("\x1B[2J\x1B[1;1H");
+                    let _ = io::stdout().flush();
+                    return Value::String(Rc::<str>::from(""));
+                }
+                other => self.raise_error(&format!("Unknown os function: {}", other)),
+            }
+        }
+
+        if resolved_ns == "color" || resolved_ns == "c" {
+            let ansi_code = match function {
+                "red" => "\x1b[31m",
+                "green" => "\x1b[32m",
+                "yellow" => "\x1b[33m",
+                "blue" => "\x1b[34m",
+                "magenta" => "\x1b[35m",
+                "cyan" => "\x1b[36m",
+                "white" => "\x1b[37m",
+                "black" => "\x1b[30m",
+                "bold" => "\x1b[1m",
+                "reset" => "\x1b[0m",
+                other => self.raise_error(&format!("Unknown color function: {}", other)),
+            };
+
+            if let Some(arg) = args.first() {
+                let val_str = format_value(arg);
+                return Value::String(Rc::<str>::from(format!("{}{}\x1b[0m", ansi_code, val_str)));
+            } else {
+                return Value::String(Rc::<str>::from(ansi_code));
             }
         }
 
@@ -1447,6 +1638,117 @@ impl VM {
             }
         }
 
+        if resolved_ns == "sqlite" || resolved_ns == "sql" {
+            match function {
+                "execute" | "exec" => {
+                    let db_path = match args.first().expect("Expected db_path") {
+                        Value::String(s) => s.as_ref(),
+                        _ => self.raise_error("Expected string for db_path"),
+                    };
+                    let sql = match args.get(1).expect("Expected sql query") {
+                        Value::String(s) => s.as_ref(),
+                        _ => self.raise_error("Expected string for sql query"),
+                    };
+                    let conn = rusqlite::Connection::open(db_path).unwrap_or_else(|e| self.raise_error(&format!("SQLite connection error: {}", e)));
+                    let count = conn.execute(sql, []).unwrap_or_else(|e| self.raise_error(&format!("SQLite execute error: {}", e)));
+                    return Value::Number(count as i64);
+                }
+                "query" => {
+                    let db_path = match args.first().expect("Expected db_path") {
+                        Value::String(s) => s.as_ref(),
+                        _ => self.raise_error("Expected string for db_path"),
+                    };
+                    let sql = match args.get(1).expect("Expected sql query") {
+                        Value::String(s) => s.as_ref(),
+                        _ => self.raise_error("Expected string for sql query"),
+                    };
+                    let conn = rusqlite::Connection::open(db_path).unwrap_or_else(|e| self.raise_error(&format!("SQLite connection error: {}", e)));
+                    let mut stmt = conn.prepare(sql).unwrap_or_else(|e| self.raise_error(&format!("SQLite query prepare error: {}", e)));
+                    let column_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+                    let rows = stmt.query_map([], |row| {
+                        let mut map = serde_json::Map::new();
+                        for (idx, col_name) in column_names.iter().enumerate() {
+                            let val: rusqlite::types::Value = row.get(idx)?;
+                            let jval = match val {
+                                rusqlite::types::Value::Null => serde_json::Value::Null,
+                                rusqlite::types::Value::Integer(i) => serde_json::Value::Number(i.into()),
+                                rusqlite::types::Value::Real(f) => serde_json::Number::from_f64(f).map(serde_json::Value::Number).unwrap_or(serde_json::Value::Null),
+                                rusqlite::types::Value::Text(t) => serde_json::Value::String(t),
+                                rusqlite::types::Value::Blob(b) => serde_json::Value::String(format!("<blob {}b>", b.len())),
+                            };
+                            map.insert(col_name.clone(), jval);
+                        }
+                        Ok(serde_json::Value::Object(map))
+                    }).unwrap_or_else(|e| self.raise_error(&format!("SQLite query map error: {}", e)));
+                    
+                    let mut res_list = Vec::new();
+                    for r in rows {
+                        if let Ok(v) = r {
+                            res_list.push(v);
+                        }
+                    }
+                    let res_str = serde_json::to_string(&serde_json::Value::Array(res_list)).unwrap_or_else(|_| "[]".to_string());
+                    let jv: serde_json::Value = serde_json::from_str(&res_str).unwrap_or(serde_json::Value::Array(vec![]));
+                    return json_value_to_value(jv);
+                }
+                other => self.raise_error(&format!("Unknown sqlite function: {}", other)),
+            }
+        }
+
+        if resolved_ns == "template" || resolved_ns == "tpl" {
+            match function {
+                "render" => {
+                    let template_str = match args.first().expect("Expected template string") {
+                        Value::String(s) => s.to_string(),
+                        _ => self.raise_error("Expected string for template.render"),
+                    };
+                    let data_val = args.get(1).cloned().unwrap_or(Value::Nil);
+                    let json_data = value_to_json_value(data_val);
+
+                    let mut rendered = template_str;
+                    if let serde_json::Value::Object(map) = json_data {
+                        for (k, v) in map {
+                            let placeholder = format!("{{{{ {} }}}}", k);
+                            let alt_placeholder = format!("{{{{{}}}}}", k);
+                            let val_str = match v {
+                                serde_json::Value::String(s) => s,
+                                _ => v.to_string(),
+                            };
+                            rendered = rendered.replace(&placeholder, &val_str);
+                            rendered = rendered.replace(&alt_placeholder, &val_str);
+                        }
+                    }
+                    return Value::String(Rc::<str>::from(rendered));
+                }
+                "render_file" => {
+                    let file_path = match args.first().expect("Expected file path") {
+                        Value::String(s) => s.as_ref(),
+                        _ => self.raise_error("Expected string for template.render_file"),
+                    };
+                    let content = std::fs::read_to_string(file_path).unwrap_or_else(|e| self.raise_error(&format!("Template file error: {}", e)));
+                    let data_val = args.get(1).cloned().unwrap_or(Value::Nil);
+                    let json_data = value_to_json_value(data_val);
+
+                    let mut rendered = content;
+                    if let serde_json::Value::Object(map) = json_data {
+                        for (k, v) in map {
+                            let placeholder = format!("{{{{ {} }}}}", k);
+                            let alt_placeholder = format!("{{{{{}}}}}", k);
+                            let val_str = match v {
+                                serde_json::Value::String(s) => s,
+                                _ => v.to_string(),
+                            };
+                            rendered = rendered.replace(&placeholder, &val_str);
+                            rendered = rendered.replace(&alt_placeholder, &val_str);
+                        }
+                    }
+                    return Value::String(Rc::<str>::from(rendered));
+                }
+                other => self.raise_error(&format!("Unknown template function: {}", other)),
+            }
+        }
+
+
         if resolved_ns != "arth" && resolved_ns != "a" && resolved_ns != "artha" {
             return unsafe { call_dynamic_lib(resolved_ns, function, args) };
         }
@@ -1456,24 +1758,33 @@ impl VM {
                 if !args.is_empty() {
                     let mut args_iter = args.into_iter();
                     let first_val = args_iter.next().unwrap();
-                    match first_val {
+                    let t_str = match first_val {
                         Value::String(template) if template.contains("{}") => {
-                            let mut t_str = template.to_string();
+                            let mut res = template.to_string();
                             for arg in args_iter {
                                 let val_str = format_value(&arg);
-                                t_str = t_str.replacen("{}", &val_str, 1);
+                                res = res.replacen("{}", &val_str, 1);
                             }
-                            println!("{}", t_str);
+                            res
                         }
                         other => {
-                            println!("{}", format_value(&other));
+                            let mut res = format_value(&other);
                             for arg in args_iter {
-                                println!("{}", format_value(&arg));
+                                res.push_str(" ");
+                                res.push_str(&format_value(&arg));
                             }
+                            res
                         }
-                    }
+                    };
+                    println!("{}", t_str);
+                    self.shared.borrow_mut().logs.push(t_str);
                 }
                 Value::String(Rc::<str>::from(""))
+            }
+            "get_logs" | "gl" => {
+                let mut shared = self.shared.borrow_mut();
+                let logs_vec: Vec<Value> = shared.logs.drain(..).map(|s| Value::String(Rc::<str>::from(s))).collect();
+                Value::List(Rc::new(RefCell::new(logs_vec)))
             }
             "input" | "i" => {
                 if let Some(prompt) = args.first() {
@@ -1498,6 +1809,11 @@ impl VM {
                 let max = args.get(1).map(|v| to_i64(v, 100)).unwrap_or(100);
                 let mut rng = rand::rng();
                 Value::Number(rng.random_range(min..=max))
+            }
+            "clear" | "c" => {
+                print!("\x1B[2J\x1B[1;1H");
+                let _ = io::stdout().flush();
+                Value::String(Rc::<str>::from(""))
             }
             other => self.raise_error(&format!("Unknown function '{}.{}'", namespace, other)),
         }
