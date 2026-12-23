@@ -1,8 +1,12 @@
 // Private compiler prelude. A null owner denotes static UTF-8 bytes.
 extern "C":
+    fn *mut u8 malloc(usize size)
     fn free(*mut u8 ptr)
     fn abort()
     fn int putchar(int byte)
+    fn i64 strtoll(*const u8 nptr, *mut *mut u8 endptr, int base)
+    fn u64 strtoull(*const u8 nptr, *mut *mut u8 endptr, int base)
+    fn f64 strtod(*const u8 nptr, *mut *mut u8 endptr)
 
 struct __Str:
     *const u8 __bytes
@@ -37,3 +41,253 @@ fn __write(__Str text):
             if(putchar((*(text.__bytes.add(i))) as int) < 0):
                 abort()
         i += 1usize
+
+fn __Str __str_from_bytes(*const u8 src, usize len):
+    usize header = size_of::[usize]()
+    unsafe:
+        *mut u8 buf = malloc(header + len + 1usize)
+        if(buf.is_null()):
+            abort()
+        *mut usize owner = buf as *mut usize
+        *owner = 1usize
+        usize i = 0usize
+        while(i < len):
+            *(buf.add(header + i)) = *(src.add(i))
+            i += 1usize
+        *(buf.add(header + len)) = 0u8
+        return __Str(__bytes: buf.add(header) as *const u8, __len: len, __owner: owner)
+
+fn __Str __str_from_u64(u64 val):
+    u8[32] tmp = [0u8; 32]
+    int pos = 31
+    u64 v = val
+    if(v == 0u64):
+        tmp[pos] = 48u8
+        pos -= 1
+    else:
+        while(v > 0u64):
+            tmp[pos] = ((v % 10u64) + 48u64) as u8
+            v = v / 10u64
+            pos -= 1
+    int start = pos + 1
+    usize len = (32 - start) as usize
+    usize header = size_of::[usize]()
+    unsafe:
+        *mut u8 buf = malloc(header + len + 1usize)
+        if(buf.is_null()):
+            abort()
+        *mut usize owner = buf as *mut usize
+        *owner = 1usize
+        usize i = 0usize
+        while(i < len):
+            *(buf.add(header + i)) = tmp[start + (i as int)]
+            i += 1usize
+        *(buf.add(header + len)) = 0u8
+        return __Str(__bytes: buf.add(header) as *const u8, __len: len, __owner: owner)
+
+fn __Str __str_from_i64(i64 val):
+    if(val >= 0i64):
+        return __str_from_u64(val as u64)
+    u8[32] tmp = [0u8; 32]
+    int pos = 31
+    // Handle i64::MIN safely in unsigned space: 0u64.wrapping_sub(val as u64)
+    u64 v = 0u64.wrapping_sub(val as u64)
+    while(v > 0u64):
+        tmp[pos] = ((v % 10u64) + 48u64) as u8
+        v = v / 10u64
+        pos -= 1
+    tmp[pos] = 45u8
+    pos -= 1
+    int start = pos + 1
+    usize len = (32 - start) as usize
+    usize header = size_of::[usize]()
+    unsafe:
+        *mut u8 buf = malloc(header + len + 1usize)
+        if(buf.is_null()):
+            abort()
+        *mut usize owner = buf as *mut usize
+        *owner = 1usize
+        usize i = 0usize
+        while(i < len):
+            *(buf.add(header + i)) = tmp[start + (i as int)]
+            i += 1usize
+        *(buf.add(header + len)) = 0u8
+        return __Str(__bytes: buf.add(header) as *const u8, __len: len, __owner: owner)
+
+fn __Str __str_from_bool(bool b):
+    if(b):
+        return __literal("true", 4usize)
+    return __literal("false", 5usize)
+
+fn __Str __str_from_char(char c):
+    u32 cp = c as u32
+    u8[4] buf = [0u8; 4]
+    usize len = 0usize
+    if(cp <= 127u32):
+        buf[0] = cp as u8
+        len = 1usize
+    elif(cp <= 2047u32):
+        buf[0] = (192u32 | (cp >> 6u32)) as u8
+        buf[1] = (128u32 | (cp & 63u32)) as u8
+        len = 2usize
+    elif(cp <= 65535u32):
+        buf[0] = (224u32 | (cp >> 12u32)) as u8
+        buf[1] = (128u32 | ((cp >> 6u32) & 63u32)) as u8
+        buf[2] = (128u32 | (cp & 63u32)) as u8
+        len = 3usize
+    else:
+        buf[0] = (240u32 | (cp >> 18u32)) as u8
+        buf[1] = (128u32 | ((cp >> 12u32) & 63u32)) as u8
+        buf[2] = (128u32 | ((cp >> 6u32) & 63u32)) as u8
+        buf[3] = (128u32 | (cp & 63u32)) as u8
+        len = 4usize
+    usize header = size_of::[usize]()
+    unsafe:
+        *mut u8 out = malloc(header + len + 1usize)
+        if(out.is_null()):
+            abort()
+        *mut usize owner = out as *mut usize
+        *owner = 1usize
+        usize i = 0usize
+        while(i < len):
+            *(out.add(header + i)) = buf[i as int]
+            i += 1usize
+        *(out.add(header + len)) = 0u8
+        return __Str(__bytes: out.add(header) as *const u8, __len: len, __owner: owner)
+
+fn __Str __str_from_f64(f64 val):
+    if(val != val):
+        return __literal("nan", 3usize)
+    f64 abs_v = val
+    bool neg = false
+    if(val < 0.0):
+        neg = true
+        abs_v = -val
+    if(abs_v > 9000000000000000.0):
+        if(neg):
+            return __literal("-inf", 4usize)
+        return __literal("inf", 3usize)
+    i64 int_part = abs_v as i64
+    f64 frac_f = (abs_v - (int_part as f64)) * 1000000.0 + 0.5
+    i64 frac_i = frac_f as i64
+    if(frac_i >= 1000000i64):
+        int_part += 1i64
+        frac_i -= 1000000i64
+    u8[48] tmp = [0u8; 48]
+    int pos = 47
+    if(frac_i > 0i64):
+        i64 f = frac_i
+        int digits = 0
+        bool nonzero = false
+        while(digits < 6):
+            i64 d = f % 10i64
+            if(d != 0i64 or nonzero):
+                nonzero = true
+                tmp[pos] = (d + 48i64) as u8
+                pos -= 1
+            f = f / 10i64
+            digits += 1
+        tmp[pos] = 46u8
+        pos -= 1
+    if(int_part == 0i64):
+        tmp[pos] = 48u8
+        pos -= 1
+    else:
+        i64 ip = int_part
+        while(ip > 0i64):
+            tmp[pos] = ((ip % 10i64) + 48i64) as u8
+            ip = ip / 10i64
+            pos -= 1
+    if(neg):
+        tmp[pos] = 45u8
+        pos -= 1
+    int start = pos + 1
+    usize len = (48 - start) as usize
+    usize header = size_of::[usize]()
+    unsafe:
+        *mut u8 out = malloc(header + len + 1usize)
+        if(out.is_null()):
+            abort()
+        *mut usize owner = out as *mut usize
+        *owner = 1usize
+        usize i = 0usize
+        while(i < len):
+            *(out.add(header + i)) = tmp[start + (i as int)]
+            i += 1usize
+        *(out.add(header + len)) = 0u8
+        return __Str(__bytes: out.add(header) as *const u8, __len: len, __owner: owner)
+
+fn i64 __parse_i64(__Str s):
+    if(s.__len == 0usize):
+        unsafe:
+            abort()
+    unsafe:
+        *mut u8 cbuf = malloc(s.__len + 1usize)
+        if(cbuf.is_null()):
+            abort()
+        usize i = 0usize
+        while(i < s.__len):
+            u8 ch = *(s.__bytes.add(i))
+            if(ch == 0u8):
+                free(cbuf)
+                abort()
+            *(cbuf.add(i)) = ch
+            i += 1usize
+        *(cbuf.add(s.__len)) = 0u8
+        *mut u8 endp = 0 as *mut u8
+        i64 res = strtoll(cbuf as *const u8, addr_of_mut(endp), 10)
+        usize consumed = (endp as usize) - (cbuf as usize)
+        free(cbuf)
+        if(consumed == 0usize or consumed != s.__len):
+            abort()
+        return res
+
+fn u64 __parse_u64(__Str s):
+    if(s.__len == 0usize):
+        unsafe:
+            abort()
+    unsafe:
+        *mut u8 cbuf = malloc(s.__len + 1usize)
+        if(cbuf.is_null()):
+            abort()
+        usize i = 0usize
+        while(i < s.__len):
+            u8 ch = *(s.__bytes.add(i))
+            if(ch == 0u8 or (i == 0usize and ch == 45u8)):
+                free(cbuf)
+                abort()
+            *(cbuf.add(i)) = ch
+            i += 1usize
+        *(cbuf.add(s.__len)) = 0u8
+        *mut u8 endp = 0 as *mut u8
+        u64 res = strtoull(cbuf as *const u8, addr_of_mut(endp), 10)
+        usize consumed = (endp as usize) - (cbuf as usize)
+        free(cbuf)
+        if(consumed == 0usize or consumed != s.__len):
+            abort()
+        return res
+
+fn f64 __parse_f64(__Str s):
+    if(s.__len == 0usize):
+        unsafe:
+            abort()
+    unsafe:
+        *mut u8 cbuf = malloc(s.__len + 1usize)
+        if(cbuf.is_null()):
+            abort()
+        usize i = 0usize
+        while(i < s.__len):
+            u8 ch = *(s.__bytes.add(i))
+            if(ch == 0u8):
+                free(cbuf)
+                abort()
+            *(cbuf.add(i)) = ch
+            i += 1usize
+        *(cbuf.add(s.__len)) = 0u8
+        *mut u8 endp = 0 as *mut u8
+        f64 res = strtod(cbuf as *const u8, addr_of_mut(endp))
+        usize consumed = (endp as usize) - (cbuf as usize)
+        free(cbuf)
+        if(consumed == 0usize or consumed != s.__len):
+            abort()
+        return res

@@ -710,8 +710,21 @@ fn lower_module(
                             sys::LLVMBuildStore(builder.raw, sys::LLVMConstInt(i64_ty, *len, 0), p1);
                             sys::LLVMBuildLoad2(builder.raw, sl_ty, tmp, empty.as_ptr())
                         }
+                        InstKind::SliceFromPtrLen { ptr, len } => {
+                            let mut els = [ptr_ty, i64_ty];
+                            let sl_ty = sys::LLVMStructTypeInContext(ctx.raw, els.as_mut_ptr(), 2, 0);
+                            let tmp = entry_alloca(sl_ty);
+                            let p0 = sys::LLVMBuildStructGEP2(builder.raw, sl_ty, tmp, 0, empty.as_ptr());
+                            let p1 = sys::LLVMBuildStructGEP2(builder.raw, sl_ty, tmp, 1, empty.as_ptr());
+                            sys::LLVMBuildStore(builder.raw, vals[ptr.0 as usize], p0);
+                            sys::LLVMBuildStore(builder.raw, vals[len.0 as usize], p1);
+                            sys::LLVMBuildLoad2(builder.raw, sl_ty, tmp, empty.as_ptr())
+                        }
                         InstKind::SliceLen(sl) => {
                             sys::LLVMBuildExtractValue(builder.raw, vals[sl.0 as usize], 1, empty.as_ptr())
+                        }
+                        InstKind::SlicePtr(sl) => {
+                            sys::LLVMBuildExtractValue(builder.raw, vals[sl.0 as usize], 0, empty.as_ptr())
                         }
                         InstKind::SliceLoad { slice, elem_ty, index } => {
                             let ety = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, *elem_ty);

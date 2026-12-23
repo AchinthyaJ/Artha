@@ -1,0 +1,28 @@
+// Safe bounds-checked binary buffer helpers over `u8[]` and `Slice[u8]`.
+
+pub fn push_u16_le(inout u8[] buf, u16 v):
+    buf.add((v & 255u16) as u8)
+    buf.add(((v >> 8u16) & 255u16) as u8)
+
+pub fn push_u32_le(inout u8[] buf, u32 v):
+    buf.add((v & 255u32) as u8)
+    buf.add(((v >> 8u32) & 255u32) as u8)
+    buf.add(((v >> 16u32) & 255u32) as u8)
+    buf.add(((v >> 24u32) & 255u32) as u8)
+
+pub fn u32 read_u32_le(Slice[u8] buf, usize off):
+    u32 b0 = buf[off] as u32
+    u32 b1 = buf[off + 1usize] as u32
+    u32 b2 = buf[off + 2usize] as u32
+    u32 b3 = buf[off + 3usize] as u32
+    return b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+
+pub fn bool eq_bytes(Slice[u8] a, Slice[u8] b):
+    if(a.length != b.length):
+        return false
+    usize i = 0usize
+    while(i < a.length):
+        if(a[i] != b[i]):
+            return false
+        i += 1usize
+    return true

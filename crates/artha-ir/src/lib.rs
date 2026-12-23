@@ -138,7 +138,12 @@ pub enum InstKind {
         elem_ty: TypeId,
         len: u64,
     },
+    SliceFromPtrLen {
+        ptr: ValueId,
+        len: ValueId,
+    },
     SliceLen(ValueId),
+    SlicePtr(ValueId),
     SliceLoad {
         slice: ValueId,
         elem_ty: TypeId,
@@ -817,6 +822,24 @@ impl<'a> FnLower<'a> {
             HirExprKind::SliceFromArray { local, elem, len, .. } => {
                 self.emit(InstKind::SliceFromLocal { local: *local, elem_ty: *elem, len: *len }, e.ty)
             }
+            HirExprKind::SliceFromGrow { local, struct_id, .. } => {
+                let gv = self.emit(InstKind::LoadLocal(*local), self.f.locals[local.0 as usize].ty);
+                let ptr_ty = self.structs[struct_id.0 as usize].fields[0].ty;
+                let ptr = self.emit(InstKind::ExtractField(gv, *struct_id, 0), ptr_ty);
+                let len = self.emit(InstKind::ExtractField(gv, *struct_id, 1), TypeInterner::USIZE);
+                self.emit(InstKind::SliceFromPtrLen { ptr, len }, e.ty)
+            }
+            HirExprKind::SliceFromStr { str_expr, struct_id } => {
+                let sv = self.lower_expr(str_expr);
+                let ptr_ty = self.structs[struct_id.0 as usize].fields[0].ty;
+                let ptr = self.emit(InstKind::ExtractField(sv, *struct_id, 0), ptr_ty);
+                let len = self.emit(InstKind::ExtractField(sv, *struct_id, 1), TypeInterner::USIZE);
+                self.emit(InstKind::SliceFromPtrLen { ptr, len }, e.ty)
+            }
+            HirExprKind::SlicePtr { slice } => {
+                let sv = self.lower_expr(slice);
+                self.emit(InstKind::SlicePtr(sv), e.ty)
+            }
             HirExprKind::SliceLen { slice } => {
                 let sv = self.lower_expr(slice);
                 self.emit(InstKind::SliceLen(sv), TypeInterner::USIZE)
@@ -1111,6 +1134,24 @@ impl<'a> FnLower<'a> {
                     }
                 } else if from == TypeInterner::BOOL && self.types.is_int(*to) {
                     self.emit(InstKind::ZExt(v), *to)
+                } else if from == TypeInterner::CHAR && self.types.is_int(*to) {
+                    let tb = int_bits(self.types.kind(*to));
+                    if tb < 32 {
+                        self.emit(InstKind::Trunc(v), *to)
+                    } else if tb > 32 {
+                        self.emit(InstKind::ZExt(v), *to)
+                    } else {
+                        v
+                    }
+                } else if self.types.is_int(from) && *to == TypeInterner::CHAR {
+                    let fb = int_bits(self.types.kind(from));
+                    if fb > 32 {
+                        self.emit(InstKind::Trunc(v), *to)
+                    } else if fb < 32 {
+                        self.emit(InstKind::ZExt(v), *to)
+                    } else {
+                        v
+                    }
                 } else if self.types.is_int(from) && self.types.is_float(*to) {
                     self.emit(InstKind::IntToFloat(v, self.types.is_signed_int(from)), *to)
                 } else if self.types.is_float(from) && self.types.is_int(*to) {

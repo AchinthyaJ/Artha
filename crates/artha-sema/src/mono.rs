@@ -38,7 +38,13 @@ enum CanonTy {
 impl CanonTy {
     fn mangle(&self, interner: &Interner) -> String {
         match self {
-            CanonTy::Named(s) => interner.get(*s).to_owned(),
+            CanonTy::Named(s) => match interner.get(*s) {
+                "int" => "i32".to_owned(),
+                "uint" => "u32".to_owned(),
+                "float" => "f64".to_owned(),
+                "str" => "$Str".to_owned(),
+                other => other.to_owned(),
+            },
             CanonTy::Generic(s, args) => {
                 let mut out = interner.get(*s).to_owned();
                 for a in args {
@@ -104,6 +110,7 @@ pub fn monomorphize(src: &Ast, interner: &mut Interner, diags: &mut DiagSink) ->
     if !any_gen_use {
         let mut out = Ast {
             imports: Vec::new(),
+            module_aliases: src.module_aliases.clone(),
             type_aliases: src.type_aliases.clone(),
             consts: src.consts.clone(),
             structs: src.structs.clone(),
@@ -136,6 +143,7 @@ pub fn monomorphize(src: &Ast, interner: &mut Interner, diags: &mut DiagSink) ->
         inst_types: HashSet::new(),
         inst_fns: HashSet::new(),
         enum_base_names: HashMap::new(),
+        locals: Vec::new(),
         raw_requests: 0,
         unique_insts: 0,
     };
@@ -217,6 +225,7 @@ pub fn monomorphize(src: &Ast, interner: &mut Interner, diags: &mut DiagSink) ->
         }
     }
 
+    m.out.module_aliases = src.module_aliases.clone();
     MonoResult {
         ast: m.out,
         enum_base_names: m.enum_base_names,
@@ -237,6 +246,7 @@ struct Mono<'a> {
     inst_types: HashSet<Symbol>,
     inst_fns: HashSet<Symbol>,
     enum_base_names: HashMap<Symbol, Symbol>,
+    locals: Vec<HashMap<Symbol, CanonTy>>,
     raw_requests: u64,
     unique_insts: u64,
 }
@@ -274,6 +284,12 @@ impl<'a> Mono<'a> {
                 self.out.add_type(TypeAstKind::Array { elem: inner, len: *len }, span)
             }
             CanonTy::GrowArray(el) => {
+                if let Some(grow_sym) = self.interner.lookup("$Grow") {
+                    if self.gen_structs.contains_key(&grow_sym) {
+                        let mangled = self.request_type(grow_sym, std::slice::from_ref(el), span, depth);
+                        return self.out.add_type(TypeAstKind::Named(mangled), span);
+                    }
+                }
                 let inner = self.emit_canon_type(el, span, depth);
                 self.out.add_type(TypeAstKind::GrowArray { elem: inner }, span)
             }
@@ -360,6 +376,15 @@ impl<'a> Mono<'a> {
                 span: sd.span,
             });
             self.instantiate_impls(name, mangled, args, depth + 1);
+            if self.interner.get(name) == "$Grow" {
+                for helper in ["$empty", "$length", "$get", "$set", "$push"] {
+                    if let Some(hsym) = self.interner.lookup(helper) {
+                        if self.gen_fns.contains_key(&hsym) {
+                            let _ = self.request_fn(hsym, args, span, depth + 1);
+                        }
+                    }
+                }
+            }
             return mangled;
         }
 
@@ -402,6 +427,15 @@ impl<'a> Mono<'a> {
                 span: ed.span,
             });
             self.instantiate_impls(name, mangled, args, depth + 1);
+            if self.interner.get(name) == "$Grow" {
+                for helper in ["$empty", "$length", "$get", "$set", "$push"] {
+                    if let Some(hsym) = self.interner.lookup(helper) {
+                        if self.gen_fns.contains_key(&hsym) {
+                            let _ = self.request_fn(hsym, args, span, depth + 1);
+                        }
+                    }
+                }
+            }
             return mangled;
         }
 
@@ -495,7 +529,141 @@ impl<'a> Mono<'a> {
         mangled
     }
 
+    fn lookup_local_canon(&self, sym: Symbol) -> Option<CanonTy> {
+        for sc in self.locals.iter().rev() {
+            if let Some(c) = sc.get(&sym) {
+                return Some(c.clone());
+            }
+        }
+        None
+    }
+
+    fn canonicalize_named(&self, sym: Symbol) -> CanonTy {
+        let s = self.interner.get(sym);
+        match s {
+            "int" => CanonTy::Named(self.interner.lookup("i32").unwrap_or(sym)),
+            "uint" => CanonTy::Named(self.interner.lookup("u32").unwrap_or(sym)),
+            "float" => CanonTy::Named(self.interner.lookup("f64").unwrap_or(sym)),
+            "str" => CanonTy::Named(self.interner.lookup("$Str").unwrap_or(sym)),
+            _ => CanonTy::Named(sym),
+        }
+    }
+
+    fn apply_width_canon(&self, base: CanonTy, width_override: Option<Symbol>) -> CanonTy {
+        if let Some(ov) = width_override {
+            CanonTy::Named(ov)
+        } else {
+            base
+        }
+    }
+
+    fn infer_expr_canon(&mut self, eid: ExprId, env: &HashMap<Symbol, CanonTy>) -> Option<CanonTy> {
+        let e = self.src.exprs[eid.0 as usize].clone();
+        match e.kind {
+            ExprKind::IntLit(_, suf) => {
+                let s = suf.unwrap_or_else(|| self.interner.intern("i32"));
+                Some(CanonTy::Named(s))
+            }
+            ExprKind::FloatLit(_, suf) => {
+                let s = suf.unwrap_or_else(|| self.interner.intern("f64"));
+                Some(CanonTy::Named(s))
+            }
+            ExprKind::BoolLit(_) => Some(CanonTy::Named(self.interner.intern("bool"))),
+            ExprKind::CharLit(_) => Some(CanonTy::Named(self.interner.intern("char"))),
+            ExprKind::StrLit(_) | ExprKind::InterpStr(_) => {
+                let sym = self.interner.lookup("$Str").unwrap_or_else(|| self.interner.intern("str"));
+                Some(CanonTy::Named(sym))
+            }
+            ExprKind::UnitLit => Some(CanonTy::Unit),
+            ExprKind::Ident(sym) => self.lookup_local_canon(sym),
+            ExprKind::Cast { ty, .. } => Some(self.to_canon(ty, env)),
+            ExprKind::StructLit { name, type_args, .. } => {
+                if type_args.is_empty() {
+                    Some(CanonTy::Named(name))
+                } else {
+                    let cargs = type_args.iter().map(|&t| self.to_canon(t, env)).collect();
+                    Some(CanonTy::Generic(name, cargs))
+                }
+            }
+            ExprKind::ArrayLit(els) => {
+                let first = els.first().and_then(|&x| self.infer_expr_canon(x, env))?;
+                Some(CanonTy::Array(Box::new(first), els.len() as u64))
+            }
+            ExprKind::ArrayRepeat { value, len } => {
+                let et = self.infer_expr_canon(value, env)?;
+                Some(CanonTy::Array(Box::new(et), len))
+            }
+            ExprKind::Unary { op: UnaryOp::Not, .. } => Some(CanonTy::Named(self.interner.intern("bool"))),
+            ExprKind::Unary { expr, .. } => self.infer_expr_canon(expr, env),
+            ExprKind::Binary { op, lhs, .. } => match op {
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or => {
+                    Some(CanonTy::Named(self.interner.intern("bool")))
+                }
+                _ => self.infer_expr_canon(lhs, env),
+            },
+            ExprKind::Call { callee, .. } => {
+                let ret_tid = self.src.fns.iter().find(|f| f.name == callee && f.type_params.is_empty()).and_then(|f| f.ret);
+                ret_tid.map(|r| self.to_canon(r, env))
+            }
+            _ => None,
+        }
+    }
+
+    fn unify_canon(&self, pat: &CanonTy, val: &CanonTy, tparams: &[Symbol], out: &mut HashMap<Symbol, CanonTy>) {
+        match pat {
+            CanonTy::Named(tp) if tparams.contains(tp) => {
+                let norm = match val {
+                    CanonTy::Named(s) => self.canonicalize_named(*s),
+                    other => other.clone(),
+                };
+                out.entry(*tp).or_insert(norm);
+            }
+            CanonTy::Array(p_el, p_len) => {
+                if let CanonTy::Array(v_el, v_len) = val {
+                    if p_len == v_len {
+                        self.unify_canon(p_el, v_el, tparams, out);
+                    }
+                }
+            }
+            CanonTy::GrowArray(p_el) => {
+                if let CanonTy::GrowArray(v_el) = val {
+                    self.unify_canon(p_el, v_el, tparams, out);
+                }
+            }
+            CanonTy::Slice(p_el, p_m) => {
+                if let CanonTy::Slice(v_el, v_m) = val {
+                    if p_m == v_m {
+                        self.unify_canon(p_el, v_el, tparams, out);
+                    }
+                }
+            }
+            CanonTy::RawPtr(p_el, p_m) => {
+                if let CanonTy::RawPtr(v_el, v_m) = val {
+                    if p_m == v_m {
+                        self.unify_canon(p_el, v_el, tparams, out);
+                    }
+                }
+            }
+            CanonTy::Generic(pn, pa) => {
+                if let CanonTy::Generic(vn, va) = val {
+                    if pn == vn && pa.len() == va.len() {
+                        for (p, v) in pa.iter().zip(va.iter()) {
+                            self.unify_canon(p, v, tparams, out);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn rewrite_fn(&mut self, fd: &FnDecl, new_name: Symbol, env: &HashMap<Symbol, CanonTy>, depth: u32) -> FnDecl {
+        let mut fn_scope = HashMap::new();
+        for p in &fd.params {
+            let pc = self.to_canon(p.ty, env);
+            fn_scope.insert(p.name, pc);
+        }
+        self.locals.push(fn_scope);
         let params = fd
             .params
             .iter()
@@ -508,6 +676,7 @@ impl<'a> Mono<'a> {
             .collect();
         let ret = fd.ret.map(|r| self.rewrite_type(r, env, depth));
         let body = fd.body.map(|b| self.rewrite_block(b, env, depth));
+        self.locals.pop();
         FnDecl {
             is_pub: fd.is_pub,
             is_extern_c: fd.is_extern_c,
@@ -523,21 +692,32 @@ impl<'a> Mono<'a> {
 
     fn rewrite_block(&mut self, bid: BlockId, env: &HashMap<Symbol, CanonTy>, depth: u32) -> BlockId {
         let b = self.src.blocks[bid.0 as usize].clone();
+        self.locals.push(HashMap::new());
         let stmts = b.stmts.into_iter().map(|s| self.rewrite_stmt(s, env, depth)).collect();
         let tail = b.tail.map(|e| self.rewrite_expr(e, env, depth));
+        self.locals.pop();
         self.out.add_block(BlockAst { stmts, tail, span: b.span })
     }
 
     fn rewrite_stmt(&mut self, sid: StmtId, env: &HashMap<Symbol, CanonTy>, depth: u32) -> StmtId {
         let s = self.src.stmts[sid.0 as usize].clone();
         let kind = match s.kind {
-            StmtKind::VarDecl { is_const, ty, name, width_override, init } => StmtKind::VarDecl {
-                is_const,
-                ty: ty.map(|t| self.rewrite_type(t, env, depth)),
-                name,
-                width_override,
-                init: init.map(|e| self.rewrite_expr(e, env, depth)),
-            },
+            StmtKind::VarDecl { is_const, ty, name, width_override, init } => {
+                let c_ty = ty.map(|t| {
+                    let base = self.to_canon(t, env);
+                    self.apply_width_canon(base, width_override)
+                }).or_else(|| init.and_then(|e| self.infer_expr_canon(e, env)));
+                if let (Some(c), Some(sc)) = (c_ty, self.locals.last_mut()) {
+                    sc.insert(name, c);
+                }
+                StmtKind::VarDecl {
+                    is_const,
+                    ty: ty.map(|t| self.rewrite_type(t, env, depth)),
+                    name,
+                    width_override,
+                    init: init.map(|e| self.rewrite_expr(e, env, depth)),
+                }
+            }
             StmtKind::IncDec { target, fields, index, is_inc } => StmtKind::IncDec {
                 target,
                 fields,
@@ -549,14 +729,22 @@ impl<'a> Mono<'a> {
                 ty: ty.map(|t| self.rewrite_type(t, env, depth)),
                 init: self.rewrite_expr(init, env, depth),
             },
-            StmtKind::Assign { target, ty, fields, index, op, value } => StmtKind::Assign {
-                target,
-                ty: ty.map(|t| self.rewrite_type(t, env, depth)),
-                fields,
-                index: index.map(|e| self.rewrite_expr(e, env, depth)),
-                op,
-                value: self.rewrite_expr(value, env, depth),
-            },
+            StmtKind::Assign { target, ty, fields, index, op, value } => {
+                if fields.is_empty() && index.is_none() && op == AssignOp::Assign {
+                    let c_ty = ty.map(|t| self.to_canon(t, env)).or_else(|| self.infer_expr_canon(value, env));
+                    if let (Some(c), Some(sc)) = (c_ty, self.locals.last_mut()) {
+                        sc.entry(target).or_insert(c);
+                    }
+                }
+                StmtKind::Assign {
+                    target,
+                    ty: ty.map(|t| self.rewrite_type(t, env, depth)),
+                    fields,
+                    index: index.map(|e| self.rewrite_expr(e, env, depth)),
+                    op,
+                    value: self.rewrite_expr(value, env, depth),
+                }
+            }
             StmtKind::DerefAssign { ptr, op, value } => StmtKind::DerefAssign {
                 ptr: self.rewrite_expr(ptr, env, depth),
                 op,
@@ -605,6 +793,23 @@ impl<'a> Mono<'a> {
                 let final_name = if !type_args.is_empty() {
                     let cargs: Vec<CanonTy> = type_args.iter().map(|&t| self.to_canon(t, env)).collect();
                     self.request_type(name, &cargs, sp, depth)
+                } else if let Some(&s_idx) = self.gen_structs.get(&name) {
+                    let sd = self.src.structs[s_idx].clone();
+                    let mut inferred = HashMap::new();
+                    for fi in &fields {
+                        if let Some(fd) = sd.fields.iter().find(|f| f.name == fi.name) {
+                            let pat = self.to_canon(fd.ty, &HashMap::new());
+                            if let Some(val_c) = self.infer_expr_canon(fi.expr, env) {
+                                self.unify_canon(&pat, &val_c, &sd.type_params, &mut inferred);
+                            }
+                        }
+                    }
+                    if sd.type_params.iter().all(|tp| inferred.contains_key(tp)) {
+                        let cargs: Vec<CanonTy> = sd.type_params.iter().map(|tp| inferred[tp].clone()).collect();
+                        self.request_type(name, &cargs, sp, depth)
+                    } else {
+                        name
+                    }
                 } else {
                     name
                 };
@@ -657,7 +862,7 @@ impl<'a> Mono<'a> {
                 ty: self.rewrite_type(ty, env, depth),
             },
             ExprKind::Call { callee, type_args, args } => {
-                let raw_name = self.interner.get(callee);
+                let raw_name = self.interner.get(callee).to_owned();
                 let is_layout_builtin = raw_name == "size_of" || raw_name == "align_of";
                 let (final_callee, final_targs) = if !type_args.is_empty() {
                     if is_layout_builtin {
@@ -666,6 +871,26 @@ impl<'a> Mono<'a> {
                     } else {
                         let cargs: Vec<CanonTy> = type_args.iter().map(|&t| self.to_canon(t, env)).collect();
                         (self.request_fn(callee, &cargs, sp, depth), Vec::new())
+                    }
+                } else if let Some(&f_idx) = self.gen_fns.get(&callee) {
+                    let fd = self.src.fns[f_idx].clone();
+                    let mut inferred = HashMap::new();
+                    for (p, a) in fd.params.iter().zip(args.iter()) {
+                        let pat = self.to_canon(p.ty, &HashMap::new());
+                        if let Some(val_c) = self.infer_expr_canon(a.expr, env) {
+                            self.unify_canon(&pat, &val_c, &fd.type_params, &mut inferred);
+                        }
+                    }
+                    if fd.type_params.iter().all(|tp| inferred.contains_key(tp)) {
+                        let cargs: Vec<CanonTy> = fd.type_params.iter().map(|tp| inferred[tp].clone()).collect();
+                        (self.request_fn(callee, &cargs, sp, depth), Vec::new())
+                    } else {
+                        self.diags.error(
+                            "E0282",
+                            format!("cannot infer generic type arguments for '{}'; specify `{}::[...]`", raw_name, raw_name),
+                            sp,
+                        );
+                        (callee, Vec::new())
                     }
                 } else {
                     (callee, Vec::new())

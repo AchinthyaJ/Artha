@@ -185,9 +185,9 @@ fn load_prelude(
         !ast.fns.iter().any(|f| f.name == name)
             && ast.exprs.iter().any(|e| matches!(e.kind, ExprKind::Call { callee, .. } if callee == name))
     });
-    let strings = input || ast.types.iter().any(|t| {
-        matches!(t.kind, TypeAstKind::Named(name) if interner.get(name) == "str")
-    });
+    let strings = input
+        || ast.types.iter().any(|t| matches!(t.kind, TypeAstKind::Named(name) if interner.get(name) == "str"))
+        || ast.exprs.iter().any(|e| matches!(e.kind, ExprKind::Call { callee, .. } if matches!(interner.get(callee), "str" | "int" | "uint" | "float" | "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" | "f32" | "f64")));
     let arrays = ast.types.iter().any(|t| matches!(t.kind, TypeAstKind::GrowArray { .. }));
     for (needed, path, src) in [
         (strings, "<prelude/str>", include_str!("prelude/str.artha")),
@@ -295,6 +295,10 @@ fn load_module_graph(
         let parts: Vec<String> = imp.path.iter().map(|&s| interner.get(s).to_owned()).collect();
         match resolve_import_path(base_dir, stdlib_roots, &parts) {
             Some(imp_path) => {
+                let imp_file_id = sources.load_file(&imp_path)?;
+                if let Some(alias_sym) = imp.alias {
+                    merged.module_aliases.push((file_id, alias_sym, imp_file_id));
+                }
                 let sub = load_module_graph(
                     &imp_path,
                     stdlib_roots,

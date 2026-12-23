@@ -1,6 +1,6 @@
 //! Arena-backed AST (ADR-005, ADR-006, ADR-007).
 
-use crate::{Span, Symbol};
+use crate::{FileId, Span, Symbol};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ExprId(pub u32);
@@ -412,6 +412,7 @@ pub struct ImportDecl {
 #[derive(Debug, Default)]
 pub struct Ast {
     pub imports: Vec<ImportDecl>,
+    pub module_aliases: Vec<(FileId, Symbol, FileId)>,
     pub type_aliases: Vec<TypeAliasDecl>,
     pub consts: Vec<ConstDecl>,
     pub structs: Vec<StructDecl>,
@@ -473,6 +474,8 @@ impl Ast {
         let ms = |id: StmtId| StmtId(id.0 + so);
         let me = |id: ExprId| ExprId(id.0 + eo);
         let mt = |id: TypeAstId| TypeAstId(id.0 + to);
+
+        self.module_aliases.extend(other.module_aliases);
 
         for mut sd in other.structs {
             for f in &mut sd.fields {

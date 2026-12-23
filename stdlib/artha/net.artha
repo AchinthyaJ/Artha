@@ -1,0 +1,98 @@
+// Safe TCP networking foundation for Linux x86-64 (POSIX sockets).
+
+import artha.core.option
+
+extern "C":
+    fn int socket(int domain, int sock_type, int protocol)
+    fn int setsockopt(int sockfd, int level, int optname, *const u8 optval, u32 optlen)
+    fn int bind(int sockfd, *const u8 addr, u32 addrlen)
+    fn int listen(int sockfd, int backlog)
+    fn int accept(int sockfd, *mut u8 addr, *mut u32 addrlen)
+    fn int connect(int sockfd, *const u8 addr, u32 addrlen)
+    fn isize send(int sockfd, *const u8 buf, usize len, int flags)
+    fn isize recv(int sockfd, *mut u8 buf, usize len, int flags)
+    fn int close(int fd)
+
+pub enum NetError:
+    SocketFailed
+    BindFailed
+    ListenFailed
+    ConnectFailed
+    AcceptFailed
+    IoFailed
+
+#[repr(C)]
+struct SockAddrIn:
+    u16 sin_family
+    u16 sin_port
+    u32 sin_addr
+    u8[8] sin_zero
+
+fn SockAddrIn make_loopback_addr(u16 port):
+    u16 net_port = ((port & 255u16) << 8u16) | ((port >> 8u16) & 255u16)
+    return SockAddrIn(
+        sin_family: 2u16,
+        sin_port: net_port,
+        sin_addr: 16777343u32,
+        sin_zero: [0u8; 8]
+    )
+
+pub fn Result[int, NetError] tcp_listen_loopback(u16 port):
+    unsafe:
+        int fd = socket(2, 1, 0)
+        if(fd < 0):
+            return Result::[int, NetError].Err(NetError.SocketFailed)
+        int one = 1
+        setsockopt(fd, 1, 2, addr_of(one) as *const u8, 4u32)
+        SockAddrIn sa = make_loopback_addr(port)
+        if(bind(fd, addr_of(sa) as *const u8, 16u32) != 0):
+            close(fd)
+            return Result::[int, NetError].Err(NetError.BindFailed)
+        if(listen(fd, 16) != 0):
+            close(fd)
+            return Result::[int, NetError].Err(NetError.ListenFailed)
+        return Result::[int, NetError].Ok(fd)
+
+pub fn Result[int, NetError] tcp_accept(int listener_fd):
+    unsafe:
+        int cfd = accept(listener_fd, 0 as *mut u8, 0 as *mut u32)
+        if(cfd < 0):
+            return Result::[int, NetError].Err(NetError.AcceptFailed)
+        return Result::[int, NetError].Ok(cfd)
+
+pub fn Result[int, NetError] tcp_connect_loopback(u16 port):
+    unsafe:
+        int fd = socket(2, 1, 0)
+        if(fd < 0):
+            return Result::[int, NetError].Err(NetError.SocketFailed)
+        SockAddrIn sa = make_loopback_addr(port)
+        if(connect(fd, addr_of(sa) as *const u8, 16u32) != 0):
+            close(fd)
+            return Result::[int, NetError].Err(NetError.ConnectFailed)
+        return Result::[int, NetError].Ok(fd)
+
+pub fn Result[usize, NetError] tcp_write_all(int fd, Slice[u8] data):
+    unsafe:
+        usize sent = 0usize
+        while(sent < data.length):
+            *const u8 p = data.as_ptr().add(sent)
+            isize n = send(fd, p, data.length - sent, 0)
+            if(n <= 0isize):
+                return Result::[usize, NetError].Err(NetError.IoFailed)
+            sent += n as usize
+        return Result::[usize, NetError].Ok(sent)
+
+pub fn Result[usize, NetError] tcp_read_some(int fd, MutSlice[u8] buf):
+    if(buf.length == 0usize):
+        return Result::[usize, NetError].Ok(0usize)
+    unsafe:
+        *mut u8 p = buf.as_mut_ptr()
+        isize n = recv(fd, p, buf.length, 0)
+        if(n < 0isize):
+            return Result::[usize, NetError].Err(NetError.IoFailed)
+        return Result::[usize, NetError].Ok(n as usize)
+
+pub fn tcp_close(int fd):
+    if(fd >= 0):
+        unsafe:
+            close(fd)

@@ -3,12 +3,12 @@ extern "C":
     fn free(*mut u8 ptr)
     fn abort()
 
-struct __Ints:
-    *mut int __data
+struct __Grow[T]:
+    *mut T __data
     usize __len
     usize __cap
 
-    pub fn add(inout self, int value):
+    pub fn add(inout self, T value):
         // SAFETY: the array uniquely owns its allocation. Limit length to
         // i32::MAX so loop indices and byte sizes fit on x86-64.
         unsafe:
@@ -18,40 +18,54 @@ struct __Ints:
                 usize cap = 4usize
                 if(self.__cap != 0usize):
                     cap = self.__cap * 2usize
-                ptr = realloc(self.__data as *mut u8, cap * size_of::[int]())
+                ptr = realloc(self.__data as *mut u8, cap * size_of::[T]())
                 if(ptr.is_null()):
                     abort()
-                self.__data = ptr as *mut int
+                self.__data = ptr as *mut T
                 self.__cap = cap
             *(self.__data.add(self.__len)) = value
         self.__len += 1usize
 
+    pub fn T remove(inout self, int idx):
+        // SAFETY: bounds checked before shifting initialized elements left.
+        unsafe:
+            if(idx < 0 or (idx as usize) >= self.__len):
+                abort()
+            T removed = *(self.__data.add(idx as usize))
+            usize i = (idx as usize) + 1usize
+            while(i < self.__len):
+                *(self.__data.add(i - 1usize)) = *(self.__data.add(i))
+                i += 1usize
+            self.__len -= 1usize
+            return removed
+
     pub fn clear(inout self):
         self.__len = 0usize
 
-    pub fn bool contains(self, int value):
-        for i in (self.__len as int):
-            if(__get(self, i) == value):
-                return true
-        return false
-
-    fn drop(inout self):
+    pub fn drop(inout self):
         // SAFETY: free accepts null and this is the unique owner.
         unsafe:
             free(self.__data as *mut u8)
 
-fn __Ints __empty():
-    return __Ints(__data: 0 as *mut int, __len: 0usize, __cap: 0usize)
+fn __Grow[T] __empty[T]():
+    return __Grow::[T](__data: 0 as *mut T, __len: 0usize, __cap: 0usize)
 
-fn int __length(__Ints xs):
+fn int __length[T](__Grow[T] xs):
     return xs.__len as int
 
-fn int __get(__Ints xs, int i):
+fn T __get[T](__Grow[T] xs, int i):
     // SAFETY: both bounds are checked before reading initialized storage.
     unsafe:
         if(i < 0 or (i as usize) >= xs.__len):
             abort()
         return *(xs.__data.add(i as usize))
 
-fn __push(inout __Ints xs, int value):
+fn __set[T](inout __Grow[T] xs, int i, T val):
+    // SAFETY: both bounds are checked before writing initialized storage.
+    unsafe:
+        if(i < 0 or (i as usize) >= xs.__len):
+            abort()
+        *(xs.__data.add(i as usize)) = val
+
+fn __push[T](inout __Grow[T] xs, T value):
     xs.add(value)

@@ -1,0 +1,87 @@
+// Safe filesystem foundation for Linux x86-64.
+
+import artha.core.option
+
+extern "C":
+    fn *mut u8 malloc(usize size)
+    fn free(*mut u8 ptr)
+    fn int access(*const u8 pathname, int mode)
+    fn *mut u8 fopen(*const u8 pathname, *const u8 mode)
+    fn usize fwrite(*const u8 ptr, usize size, usize nmemb, *mut u8 stream)
+    fn usize fread(*mut u8 ptr, usize size, usize nmemb, *mut u8 stream)
+    fn int fclose(*mut u8 stream)
+
+pub enum IoError:
+    InvalidPath
+    OpenFailed
+    IoFailed
+
+fn *mut u8 to_cstr_checked(str path):
+    Slice[u8] s = path.as_slice()
+    unsafe:
+        *mut u8 buf = malloc(s.length + 1usize)
+        if(buf.is_null()):
+            return 0 as *mut u8
+        usize i = 0usize
+        while(i < s.length):
+            u8 b = s[i]
+            if(b == 0u8):
+                free(buf)
+                return 0 as *mut u8
+            *(buf.add(i)) = b
+            i += 1usize
+        *(buf.add(s.length)) = 0u8
+        return buf
+
+pub fn bool exists(str path):
+    unsafe:
+        *mut u8 cpath = to_cstr_checked(path)
+        if(cpath.is_null()):
+            return false
+        int rc = access(cpath as *const u8, 0)
+        free(cpath)
+        return rc == 0
+
+pub fn Result[usize, IoError] write_bytes(str path, Slice[u8] data):
+    unsafe:
+        *mut u8 cpath = to_cstr_checked(path)
+        if(cpath.is_null()):
+            return Result::[usize, IoError].Err(IoError.InvalidPath)
+        *mut u8 f = fopen(cpath as *const u8, "wb")
+        free(cpath)
+        if(f.is_null()):
+            return Result::[usize, IoError].Err(IoError.OpenFailed)
+        usize total = 0usize
+        if(data.length > 0usize):
+            *const u8 dp = data.as_ptr()
+            total = fwrite(dp, 1usize, data.length, f)
+        int crc = fclose(f)
+        if(total != data.length or crc != 0):
+            return Result::[usize, IoError].Err(IoError.IoFailed)
+        return Result::[usize, IoError].Ok(total)
+
+pub fn Result[usize, IoError] read_into(str path, inout u8[] out):
+    out.clear()
+    unsafe:
+        *mut u8 cpath = to_cstr_checked(path)
+        if(cpath.is_null()):
+            return Result::[usize, IoError].Err(IoError.InvalidPath)
+        *mut u8 f = fopen(cpath as *const u8, "rb")
+        free(cpath)
+        if(f.is_null()):
+            return Result::[usize, IoError].Err(IoError.OpenFailed)
+        u8[1024] chunk = [0u8; 1024]
+        usize total = 0usize
+        loop:
+            usize n = fread(chunk.as_mut_ptr(), 1usize, 1024usize, f)
+            if(n == 0usize):
+                break
+            usize i = 0usize
+            while(i < n):
+                out.add(chunk[i as int])
+                i += 1usize
+            total += n
+        int crc = fclose(f)
+        if(crc != 0):
+            return Result::[usize, IoError].Err(IoError.IoFailed)
+        return Result::[usize, IoError].Ok(total)

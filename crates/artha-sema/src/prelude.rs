@@ -209,14 +209,21 @@ impl FnChecker<'_> {
         block(stmts, None, span)
     }
 
-    pub(super) fn int_array(&mut self, elems: &[ExprId], span: Span) -> HirExpr {
+    pub(super) fn grow_array_lit(
+        &mut self,
+        elem_ty: TypeId,
+        suf: &str,
+        elems: &[ExprId],
+        span: Span,
+    ) -> HirExpr {
         let mut stmts = Vec::with_capacity(elems.len() + 1);
-        let empty = self.builtin("$empty", vec![], span);
+        let empty = self.builtin(&format!("$empty__{suf}"), vec![], span);
         let array = self.temp(empty, &mut stmts);
         for &el in elems {
-            let item = self.check_expr(el, Some(TypeInterner::I32));
+            let item = self.check_expr(el, Some(elem_ty));
+            self.expect_ty(elem_ty, item.ty, item.span);
             stmts.push(HirStmt::Expr(self.builtin(
-                "$push",
+                &format!("$push__{suf}"),
                 vec![array.clone(), item],
                 span,
             )));
@@ -231,6 +238,234 @@ impl FnChecker<'_> {
             span,
         };
         block(stmts, Some(result), span)
+    }
+
+    pub(super) fn grow_contains(
+        &mut self,
+        recv: HirExpr,
+        elem_ty: TypeId,
+        suf: &str,
+        target_eid: ExprId,
+        span: Span,
+    ) -> HirExpr {
+        let target = self.check_expr(target_eid, Some(elem_ty));
+        self.expect_ty(elem_ty, target.ty, target.span);
+
+        let mut stmts = Vec::new();
+        let arr_val = if matches!(recv.kind, HirExprKind::Local(_)) {
+            recv
+        } else {
+            self.temp(recv, &mut stmts)
+        };
+        let target_val = self.temp(target, &mut stmts);
+        let found = self.temp(
+            HirExpr { kind: HirExprKind::BoolLit(false), ty: TypeInterner::BOOL, span },
+            &mut stmts,
+        );
+        let found_lid = match found.kind {
+            HirExprKind::Local(id) => id,
+            _ => unreachable!(),
+        };
+        let idx = self.temp(
+            HirExpr { kind: HirExprKind::IntLit(0), ty: TypeInterner::I32, span },
+            &mut stmts,
+        );
+        let idx_lid = match idx.kind {
+            HirExprKind::Local(id) => id,
+            _ => unreachable!(),
+        };
+        let len_expr = self.builtin(&format!("$length__{suf}"), vec![arr_val.clone()], span);
+        let len_val = self.temp(len_expr, &mut stmts);
+
+        let cond = HirExpr {
+            kind: HirExprKind::Binary {
+                op: BinOp::And,
+                lhs: Box::new(HirExpr {
+                    kind: HirExprKind::Unary {
+                        op: UnaryOp::Not,
+                        expr: Box::new(found.clone()),
+                    },
+                    ty: TypeInterner::BOOL,
+                    span,
+                }),
+                rhs: Box::new(HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: BinOp::Lt,
+                        lhs: Box::new(idx.clone()),
+                        rhs: Box::new(len_val),
+                    },
+                    ty: TypeInterner::BOOL,
+                    span,
+                }),
+            },
+            ty: TypeInterner::BOOL,
+            span,
+        };
+        let elem_expr = self.builtin(&format!("$get__{suf}"), vec![arr_val, idx.clone()], span);
+        let eq_expr = self.check_binary_types(BinOp::Eq, elem_expr, target_val, span);
+        let then_block = HirBlock {
+            stmts: vec![HirStmt::Assign {
+                local: found_lid,
+                field_path: Vec::new(),
+                index: None,
+                value: HirExpr { kind: HirExprKind::BoolLit(true), ty: TypeInterner::BOOL, span },
+                span,
+            }],
+            tail: None,
+            ty: TypeInterner::UNIT,
+        };
+        let if_stmt = HirStmt::Expr(HirExpr {
+            kind: HirExprKind::If {
+                cond: Box::new(eq_expr),
+                then_block,
+                else_block: None,
+            },
+            ty: TypeInterner::UNIT,
+            span,
+        });
+        let inc_stmt = HirStmt::Assign {
+            local: idx_lid,
+            field_path: Vec::new(),
+            index: None,
+            value: HirExpr {
+                kind: HirExprKind::Binary {
+                    op: BinOp::Add,
+                    lhs: Box::new(idx),
+                    rhs: Box::new(HirExpr { kind: HirExprKind::IntLit(1), ty: TypeInterner::I32, span }),
+                },
+                ty: TypeInterner::I32,
+                span,
+            },
+            span,
+        };
+        stmts.push(HirStmt::Expr(HirExpr {
+            kind: HirExprKind::While {
+                cond: Box::new(cond),
+                body: HirBlock {
+                    stmts: vec![if_stmt, inc_stmt],
+                    tail: None,
+                    ty: TypeInterner::UNIT,
+                },
+            },
+            ty: TypeInterner::UNIT,
+            span,
+        }));
+        block(stmts, Some(found), span)
+    }
+
+    pub(super) fn checked_convert(
+        &mut self,
+        target_ty: TypeId,
+        target_name: &str,
+        args: &[CallArg],
+        span: Span,
+    ) -> HirExpr {
+        if args.len() != 1 {
+            self.diags.error(
+                "E0061",
+                format!("conversion `{target_name}(...)` expects 1 argument, found {}", args.len()),
+                span,
+            );
+            return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span };
+        }
+        let arg_exp = if matches!(self.ast.exprs[args[0].expr.0 as usize].kind, ExprKind::StrLit(_)) {
+            self.types.string
+        } else {
+            None
+        };
+        let val = self.check_expr(args[0].expr, arg_exp);
+        if val.ty == TypeInterner::ERROR {
+            return HirExpr { kind: HirExprKind::Error, ty: target_ty, span };
+        }
+
+        if Some(target_ty) == self.types.string {
+            if Some(val.ty) == self.types.string {
+                return self.own_string(val);
+            }
+            if val.ty == TypeInterner::BOOL {
+                return self.builtin("$str_from_bool", vec![val], span);
+            }
+            if val.ty == TypeInterner::CHAR {
+                return self.builtin("$str_from_char", vec![val], span);
+            }
+            if self.types.is_float(val.ty) {
+                let f64_val = if val.ty == TypeInterner::F64 {
+                    val
+                } else {
+                    HirExpr { kind: HirExprKind::Cast { expr: Box::new(val), to: TypeInterner::F64 }, ty: TypeInterner::F64, span }
+                };
+                return self.builtin("$str_from_f64", vec![f64_val], span);
+            }
+            if self.types.is_signed_int(val.ty) {
+                let i64_val = if val.ty == TypeInterner::I64 {
+                    val
+                } else {
+                    HirExpr { kind: HirExprKind::Cast { expr: Box::new(val), to: TypeInterner::I64 }, ty: TypeInterner::I64, span }
+                };
+                return self.builtin("$str_from_i64", vec![i64_val], span);
+            }
+            if self.types.is_unsigned_int(val.ty) {
+                let u64_val = if val.ty == TypeInterner::U64 {
+                    val
+                } else {
+                    HirExpr { kind: HirExprKind::Cast { expr: Box::new(val), to: TypeInterner::U64 }, ty: TypeInterner::U64, span }
+                };
+                return self.builtin("$str_from_u64", vec![u64_val], span);
+            }
+            self.diags.error("E0605", format!("cannot convert {} to str", self.types.display(val.ty)), span);
+            return HirExpr { kind: HirExprKind::Error, ty: target_ty, span };
+        }
+
+        if Some(val.ty) == self.types.string {
+            let mut stmts = Vec::new();
+            let s_arg = if matches!(val.kind, HirExprKind::Local(_) | HirExprKind::Field { .. }) {
+                val
+            } else {
+                self.temp(val, &mut stmts)
+            };
+            let parsed = if self.types.is_float(target_ty) {
+                let f = self.builtin("$parse_f64", vec![s_arg], span);
+                if target_ty == TypeInterner::F64 {
+                    f
+                } else {
+                    HirExpr { kind: HirExprKind::Cast { expr: Box::new(f), to: target_ty }, ty: target_ty, span }
+                }
+            } else if self.types.is_signed_int(target_ty) {
+                let i = self.builtin("$parse_i64", vec![s_arg], span);
+                if target_ty == TypeInterner::I64 {
+                    i
+                } else {
+                    HirExpr { kind: HirExprKind::Cast { expr: Box::new(i), to: target_ty }, ty: target_ty, span }
+                }
+            } else if self.types.is_unsigned_int(target_ty) {
+                let u = self.builtin("$parse_u64", vec![s_arg], span);
+                if target_ty == TypeInterner::U64 {
+                    u
+                } else {
+                    HirExpr { kind: HirExprKind::Cast { expr: Box::new(u), to: target_ty }, ty: target_ty, span }
+                }
+            } else {
+                self.diags.error("E0605", format!("cannot parse str as {}", self.types.display(target_ty)), span);
+                return HirExpr { kind: HirExprKind::Error, ty: target_ty, span };
+            };
+            return block(stmts, Some(parsed), span);
+        }
+
+        let numeric_ok = (self.types.is_int(val.ty) || self.types.is_float(val.ty) || val.ty == TypeInterner::BOOL || val.ty == TypeInterner::CHAR)
+            && (self.types.is_int(target_ty) || self.types.is_float(target_ty) || target_ty == TypeInterner::CHAR);
+        if !numeric_ok {
+            self.diags.error(
+                "E0605",
+                format!("invalid conversion from {} to {}", self.types.display(val.ty), self.types.display(target_ty)),
+                span,
+            );
+            return HirExpr { kind: HirExprKind::Error, ty: target_ty, span };
+        }
+        HirExpr {
+            kind: HirExprKind::Cast { expr: Box::new(val), to: target_ty },
+            ty: target_ty,
+            span,
+        }
     }
 }
 
