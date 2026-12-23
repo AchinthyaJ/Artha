@@ -2,9 +2,9 @@
 
 **December 23, 2026 · `arthac 0.2.0-dev` · x86-64 Linux**
 
-**Artha can compile and run native programs, including the complete [player example](../tests/run/player.artha).** The December 29 prototype still has correctness and validation work open. Two reproducible issues affect ordinary programs. A conditional assignment can leave a variable uninitialized, and `continue` can stall a counted loop. The January 20 performance goals remain unverified on this build.
+**Artha can compile and run native programs, including the complete [player example](../tests/run/player.artha).** The December 29 prototype still has correctness and validation work open. Two reproducible issues affect ordinary programs. A conditional assignment can leave a variable uninitialized, and `continue` can stall a counted loop. The five optimized workloads now pass output checks. The full January 20 evaluation remains open.
 
-This audit covers the **local working tree** on `main` at `e538cc5`, including uncommitted changes and new files. That commit alone does not contain everything tested here.
+The language audit covered the working tree subsequently committed as `a52c274`. The benchmark update uses that compiler plus the v0.2 workload and runner changes.
 
 ## What the numbers measure
 
@@ -14,7 +14,7 @@ This audit covers the **local working tree** on `main` at `e538cc5`, including u
 | Workspace tests | **38 passed, 0 failed, 0 ignored** | Rust test functions, including integration tests. A single function can exercise many Artha programs. |
 | Player example | **4 of 4 modes** | `dev`, `lean`, `o2` and `o3` produced identical expected output for `Alex` with IR verification enabled. |
 | Benchmark families with sources or a generator | **4 of 9** | B1, B2, B6 and B9 have initial workloads. B2 contributes two sizes. |
-| Current benchmark inputs that compile | **0 of 5** | All five Artha inputs failed with `E0014` before code generation. No current speed or runtime ratio follows from these checks. |
+| Current benchmark inputs that compile | **5 of 5** | All five passed IR verification and matched the output of both optimized Rust builds. See the [comparison](RUST_COMPARISON.md). |
 
 The [roadmap](ROADMAP.md) defines milestones with different sizes and overlapping requirements. It supplies no weighted list of all tasks. An overall completion percentage would therefore be arbitrary. The counts above each have a specific denominator.
 
@@ -93,20 +93,20 @@ fn main():
 
 ## Performance and milestone readiness
 
-The [benchmark plan](BENCHMARKS.md) calls for both Cargo and controlled `rustc` comparisons. The current toolchain uses **Artha LLVM 23.1.5** and **rustc 1.98.1 with LLVM 22.1.8**. The checks below tested Artha source compatibility only.
+The [benchmark plan](BENCHMARKS.md) calls for both Cargo and controlled `rustc` comparisons. The current toolchain uses **Artha LLVM 23.1.5** and **rustc 1.98.1 with LLVM 22.1.8**. The [benchmark report](RUST_COMPARISON.md) separates optimized and development builds.
 
 | Family | Source availability | Result with `--opt=o3 --verify-ir` |
 |---|---|---|
-| B1, B6, B9 | `IMPLEMENTED` initial [workloads](../benchmarks/workloads/) | All three failed on old parameter syntax at line 5, `E0014`. |
-| B2 | `IMPLEMENTED` [generator](../benchmarks/gen_multimod.py) | Both 20 × 70 and 100 × 70 builds failed on `fn main() -> i32:`, `E0014`. |
+| B1, B6, B9 | `IMPLEMENTED` initial [workloads](../benchmarks/workloads/) | All three compiled and ran after migration to type-first syntax. |
+| B2 | `IMPLEMENTED` [generator](../benchmarks/gen_multimod.py) | The 20 × 70 and 100 × 70 generated projects both compiled and ran. |
 | B3, B4, B5, B7, B8 | `PROPOSED` | No paired workloads for generic-heavy code, threading, memory churn, SIMD or file scanning. |
 
 | Roadmap target | Evidence and remaining work |
 |---|---|
 | Dec 29 · native prototype | `IMPLEMENTED` native execution and the player example. `ACCEPTED` safety and control-flow requirements still have the failures above. |
-| Dec 30–Jan 5 · measurement | `IMPLEMENTED` timing counters and dual-track harness. The workload sources need a syntax migration and fresh checksum comparisons. |
+| Dec 30–Jan 5 · measurement | `IMPLEMENTED` timing counters and dual-track harness. Checksums match for all five optimized inputs. |
 | Jan 6–12 · optimization | `IMPLEMENTED` parallel LLVM code generation. Frontend parallelism, AIR optimization passes and incremental caches remain `PROPOSED`. |
-| Jan 13–20 · evaluation | `ACCEPTED` goals of ≥4× clean release compilation speed and ≤1.01× Rust runtime remain unverified. The historical [README measurements](../README.md) predate this syntax migration. |
+| Jan 13–20 · evaluation | `ACCEPTED` targets remain open across B1–B9. The five release medians all met the runtime threshold, while none reached 4× clean compilation speed against controlled Rust. |
 | After Jan 20 · ecosystem | `DEFERRED` additional targets, Cranelift, full debug info, language server, formatter, package manager and self-hosting. |
 
 ## Reproduce the checks
@@ -123,15 +123,4 @@ for mode in dev lean o2 o3; do
 done
 ```
 
-To reproduce the benchmark compilation failures without changing the checked-in workloads, run the following in Bash. It creates a temporary directory and checks every input independently.
-
-```bash
-work=$(mktemp -d)
-python3 benchmarks/gen_multimod.py "$work/b2_10k" --mods 20 --fns 70
-python3 benchmarks/gen_multimod.py "$work/b2_50k" --mods 100 --fns 70
-for src in benchmarks/workloads/*/main.artha "$work"/b2_*/main.artha; do
-    echo "$src"
-    target/release/arthac "$src" --opt=o3 --verify-ir --verbose-errors \
-        -o "$work/program" || echo "Compilation failed for $src"
-done
-```
+For the five workloads and both Rust tracks, follow the [benchmark reproduction steps](BENCHMARKS.md#running-the-five-inputs).

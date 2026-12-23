@@ -192,6 +192,7 @@
 - **Rationale:** Track A reflects what real Rust developers experience out of the box; Track B isolates true compiler/IR/runtime engineering speed without apples-to-oranges flags. Reporting both prevents misleading claims!
 - **Trade-offs:** Roughly doubles benchmark runtime (still fast on 12-core local machine).
 - **Consequences:** `benchmarks/run.py` implements both tracks and fails if metadata or checksum verification is missing.
+- **`IMPLEMENTED` measurement details (2026-12-23)** — The runner rotates clean build and execution order, isolates Cargo configuration, matches controlled code generation units and disables controlled LTO. It checks every executable against the same output bytes and records CPU time and peak RSS per invocation. See [reproduction steps](BENCHMARKS.md#running-the-five-inputs).
 - **Evidence:** [BENCHMARKS.md](BENCHMARKS.md).
 - **Reconsider if:** New `rustc` release changes default release profile settings (record versioned profile diff).
 

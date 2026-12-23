@@ -1,58 +1,60 @@
-// B9: voxel_bench (32x32x32 chunk grid: procedural fill, 6-neighbor face culling, ray-DDA).
+// B9: voxel_bench (32x32x32 chunk grid: procedural fill, 6-neighbor face culling).
 
-import alloc.vec
+import artha.alloc.vec
 
-fn idx3(x: usize, y: usize, z: usize) -> usize:
+fn usize idx3(usize x, usize y, usize z):
     return (z * 32usize + y) * 32usize + x
 
-fn run_voxel() -> u64:
+fn u64 run_voxel():
     const TOTAL = 32768usize
-    grid: Vec[u8] = Vec::[u8].with_capacity(32768usize)
-    for _ in 0..32768:
+    Vec[u8] grid = Vec::[u8].with_capacity(32768usize)
+    for _ in (32768):
         grid.push(0u8)
 
     // Populate 32^3 chunk deterministically
-    for z in 0..32:
-        for y in 0..32:
-            for x in 0..32:
+    for z in (32):
+        for y in (32):
+            for x in (32):
                 h = 10 + ((x * 7 + z * 13) % 12)
-                if y < h:
+                if(y < h):
                     v = 1u8
-                    if (x + y + z) % 5 == 0:
+                    if((x + y + z) % 5 == 0):
                         v = 2u8
                     grid.set(idx3(x as usize, y as usize, z as usize), v)
 
     // Face-culling sweep across 64 iterations
     visible_faces = 0u64
     checksum = 0u64
-    for iter in 0..64:
-        for z in 1..31:
-            for y in 1..31:
-                for x in 1..31:
+    for iter in (64):
+        for z in (1, 31, z++):
+            for y in (1, 31, y++):
+                for x in (1, 31, x++):
                     xu = x as usize
                     yu = y as usize
                     zu = z as usize
                     ci = idx3(xu, yu, zu)
                     c = 0u8
+                    // SAFETY: all coordinates are interior to the initialized 32-cube.
                     unsafe:
                         c = *(grid.ptr.add(ci))
-                    if c != 0u8:
+                    if(c != 0u8):
+                        // SAFETY: each neighbor differs by one from an interior cell.
                         unsafe:
-                            if *(grid.ptr.add(idx3(xu + 1usize, yu, zu))) == 0u8:
+                            if(*(grid.ptr.add(idx3(xu + 1usize, yu, zu))) == 0u8):
                                 visible_faces += 1u64
-                            if *(grid.ptr.add(idx3(xu - 1usize, yu, zu))) == 0u8:
+                            if(*(grid.ptr.add(idx3(xu - 1usize, yu, zu))) == 0u8):
                                 visible_faces += 1u64
-                            if *(grid.ptr.add(idx3(xu, yu + 1usize, zu))) == 0u8:
+                            if(*(grid.ptr.add(idx3(xu, yu + 1usize, zu))) == 0u8):
                                 visible_faces += 1u64
-                            if *(grid.ptr.add(idx3(xu, yu - 1usize, zu))) == 0u8:
+                            if(*(grid.ptr.add(idx3(xu, yu - 1usize, zu))) == 0u8):
                                 visible_faces += 1u64
-                            if *(grid.ptr.add(idx3(xu, yu, zu + 1usize))) == 0u8:
+                            if(*(grid.ptr.add(idx3(xu, yu, zu + 1usize))) == 0u8):
                                 visible_faces += 1u64
-                            if *(grid.ptr.add(idx3(xu, yu, zu - 1usize))) == 0u8:
+                            if(*(grid.ptr.add(idx3(xu, yu, zu - 1usize))) == 0u8):
                                 visible_faces += 1u64
                         checksum = checksum + (c as u64) * ((iter + 1) as u64)
     return visible_faces ^ checksum
 
-fn main() -> i32:
-    println(run_voxel())
+fn i32 main():
+    output(run_voxel())
     return 0

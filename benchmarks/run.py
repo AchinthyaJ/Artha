@@ -4,7 +4,7 @@
 Tracks:
   - Track A: Standard Cargo release defaults (`cargo build --release`).
   - Track B: Controlled `rustc` parity (`-C opt-level=3 -C panic=abort
-             -C linker=clang -C link-arg=-fuse-ld=mold -C codegen-units=1
+             -C linker=clang -C link-arg=-fuse-ld=mold -C codegen-units=<matched> -C lto=off
              -C target-cpu=x86-64`).
 
 Mandatory disclosures logged to JSONL:
@@ -18,7 +18,6 @@ import hashlib
 import json
 import os
 import random
-import resource
 import shutil
 import statistics
 import subprocess
@@ -54,32 +53,45 @@ def env_metadata():
     gov_p = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
     if gov_p.exists():
         governor = gov_p.read_text().strip()
+    llvm = cmd_out(["llvm-config", "--version"])
+    rustc = cmd_out(["rustc", "-vV"])
+    rust_llvm = next(line.split(": ", 1)[1] for line in rustc.splitlines()
+                     if line.startswith("LLVM version: "))
     return {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "git_sha": cmd_out(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"]),
-        "rustc_vv": cmd_out(["rustc", "-vV"]),
+        "git_changes": cmd_out(["git", "-C", str(ROOT), "status", "--short"]),
+        "arthac": cmd_out([str(ARTHAC), "--version"]),
+        "rustc_vv": rustc,
         "cargo_v": cmd_out(["cargo", "--version"]),
-        "llvm_config_v": cmd_out(["llvm-config", "--version"]),
+        "llvm_config_v": llvm,
         "clang_v": cmd_out(["clang", "--version"]).splitlines()[0],
         "mold_v": cmd_out(["mold", "--version"]),
         "cpu_model": cpu_model,
         "governor": governor,
-        "artha_llvm_delta_note": "Artha links system libLLVM-23.so (23.1.5); rustc 1.98.1 embeds LLVM 22.1.8",
+        "cpu_flags": next(line.split(":", 1)[1].strip() for line in
+                          Path("/proc/cpuinfo").read_text().splitlines() if line.startswith("flags")),
+        "artha_llvm_delta_note": f"Artha LLVM {llvm} vs {rustc.splitlines()[0]} LLVM {rust_llvm}",
     }
 
 
 def measure_cmd(cmd, cwd=None, env=None):
-    ru0 = resource.getrusage(resource.RUSAGE_CHILDREN)
-    t0 = time.perf_counter()
-    r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
-    wall_ms = (time.perf_counter() - t0) * 1000.0
-    ru1 = resource.getrusage(resource.RUSAGE_CHILDREN)
-    user_ms = (ru1.ru_utime - ru0.ru_utime) * 1000.0
-    sys_ms = (ru1.ru_stime - ru0.ru_stime) * 1000.0
-    return r, {
+    # wait4 gives this invocation's peak RSS, unlike cumulative RUSAGE_CHILDREN.
+    # File-backed capture avoids pipe buffer deadlocks with large timing traces.
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        t0 = time.perf_counter()
+        with subprocess.Popen(cmd, cwd=cwd, env=env, stdout=out, stderr=err) as proc:
+            _, status, usage = os.wait4(proc.pid, 0)
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            wall_ms = (time.perf_counter() - t0) * 1000.0
+        out.seek(0)
+        err.seek(0)
+        result = subprocess.CompletedProcess(cmd, proc.returncode, out.read(), err.read())
+    return result, {
         "wall_ms": round(wall_ms, 3),
-        "user_ms": round(max(0.0, user_ms), 3),
-        "sys_ms": round(max(0.0, sys_ms), 3),
+        "user_ms": round(usage.ru_utime * 1000, 3),
+        "sys_ms": round(usage.ru_stime * 1000, 3),
+        "peak_rss_kib": usage.ru_maxrss,
     }
 
 
@@ -112,165 +124,120 @@ def summarize(samples):
         "iqr_ms": round(q3 - q1, 3),
         "ci95_ms": bootstrap_ci(walls),
         "raw_wall_ms": walls,
+        "median_cpu_ms": round(statistics.median(s["user_ms"] + s["sys_ms"] for s in samples), 3),
+        "median_peak_rss_kib": statistics.median(s["peak_rss_kib"] for s in samples),
+        "samples": samples,
     }
 
 
-def sha256_text(s):
-    return hashlib.sha256(s.encode("utf-8")).hexdigest()
+def rotated(keys, i):
+    offset = i % len(keys)
+    return keys[offset:] + keys[:offset]
 
 
 def run_workload(name, wdir, compile_reps, run_reps_override, artha_opt, target_cpu):
+    wdir = wdir.resolve()
     artha_src = wdir / "main.artha"
-    rs_src = (wdir / "src" / "main.rs") if (wdir / "src" / "main.rs").exists() else (wdir / "main.rs")
-    cargo_toml = wdir / "Cargo.toml"
-
-    print(f"\n=== Workload: {name} (artha={artha_opt}, cpu={target_cpu}) ===")
-    bin_dir = Path(tempfile.mkdtemp(prefix=f"artha_bench_{name}_"))
-    artha_bin = bin_dir / f"{name}_artha"
-    rustc_bin = bin_dir / f"{name}_rustc"
-    cargo_target = bin_dir / "cargo_target"
-
+    rs_src = wdir / "src/main.rs" if (wdir / "src/main.rs").exists() else wdir / "main.rs"
+    # The generated B2 projects have thousands of functions. Use the same
+    # parallelism on both controlled compilers. Keep small kernels single-unit.
+    cgu = min(12, len(os.sched_getaffinity(0))) if any(wdir.glob("mod_*.artha")) else 1
+    print(f"\n=== Workload: {name} (artha={artha_opt}, cpu={target_cpu}, units={cgu}) ===")
     record = {
-        "workload": name,
-        "artha_opt": artha_opt,
-        "target_cpu": target_cpu,
-        "compile": {},
-        "runtime": {},
-        "binary_bytes": {},
-        "checksum": {},
-        "status": "OK",
+        "workload": name, "artha_opt": artha_opt, "target_cpu": target_cpu,
+        "controlled_cgu": cgu, "compile": {}, "runtime": {}, "binary_bytes": {},
+        "checksum": {}, "status": "OK",
     }
-
     env = os.environ.copy()
     env["ARTHA_STDLIB"] = str(ROOT / "stdlib")
+    with tempfile.TemporaryDirectory(prefix=f"artha_bench_{name}_") as tmp:
+        root = Path(tmp)
+        cargo_target = root / "cargo_target"
+        # Isolate default Cargo from the compiler workspace's linker override
+        # and user configuration. The paired workloads have no dependencies.
+        env["CARGO_HOME"] = str(root / "cargo_home")
+        for var in list(env):
+            if var.startswith(("CARGO_PROFILE_", "CARGO_TARGET_", "CARGO_BUILD_")) or var in (
+                "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER", "CARGO_INCREMENTAL",
+            ):
+                del env[var]
+        bins = {"artha": root / "artha", "track_b_rustc": root / "rust"}
+        rust_opt = {"o3": 3, "o2": 2, "lean": 1, "dev": 0}[artha_opt]
+        commands = {
+            "artha": [str(ARTHAC), str(artha_src), "-o", str(bins["artha"]),
+                      f"--opt={artha_opt}", f"--target-cpu={target_cpu}", f"--cgu={cgu}",
+                      "--timings-json"],
+            "track_b_rustc": [
+                "rustc", "--edition=2021", str(rs_src), "-o", str(bins["track_b_rustc"]),
+                "-C", f"opt-level={rust_opt}", "-C", "panic=abort", "-C", "linker=clang",
+                "-C", "link-arg=-fuse-ld=mold", "-C", f"codegen-units={cgu}",
+                "-C", "lto=off", "-C", f"target-cpu={target_cpu}",
+            ],
+        }
+        if (wdir / "Cargo.toml").exists():
+            profile = "debug" if artha_opt == "dev" else "release"
+            bins["track_a_cargo"] = cargo_target / profile / name
+            commands["track_a_cargo"] = [
+                "cargo", "build", *([] if profile == "debug" else ["--release"]), "--offline",
+                "--manifest-path", str(wdir / "Cargo.toml"), "--target-dir", str(cargo_target),
+            ]
+        record["commands"] = commands
+        tracks = list(commands)
+        builds = {track: [] for track in tracks}
+        runs = {track: [] for track in tracks}
+        timings = []
+        for i in range(-1, compile_reps):
+            for track in rotated(tracks, i):
+                if track == "track_a_cargo" and cargo_target.exists():
+                    shutil.rmtree(cargo_target)
+                bins[track].unlink(missing_ok=True)
+                result, sample = measure_cmd(commands[track], cwd=root, env=env)
+                if result.returncode or not bins[track].is_file():
+                    record["status"] = f"{track.upper()}_COMPILE_FAIL"
+                    record["error"] = result.stderr.decode(errors="replace")
+                    print(f"  [FAIL] {track}: {record['error']}")
+                    return record
+                if i >= 0:
+                    builds[track].append(sample)
+                    if track == "artha":
+                        timings.append(json.loads(result.stderr.splitlines()[-1]))
+            print(f"  Clean build round {i + 1}/{compile_reps}" if i >= 0 else "  Warmup built")
+        for track in tracks:
+            record["compile"][track] = summarize(builds[track])
+            record["binary_bytes"][track] = bins[track].stat().st_size
+        artha_timings_sample = timings[0]
+        record["compile"]["artha_timings_sample"] = artha_timings_sample
+        record["artha_timings"] = timings
 
-    # 1. Compile Artha (1 warmup + N measured)
-    artha_cmd = [
-        str(ARTHAC),
-        str(artha_src),
-        "-o",
-        str(artha_bin),
-        f"--opt={artha_opt}",
-        f"--target-cpu={target_cpu}",
-        "--timings-json",
-    ]
-    r_w, _ = measure_cmd(artha_cmd, env=env)
-    if r_w.returncode != 0:
-        print(f"  [FAIL] artha compile failed:\n{r_w.stderr}")
-        record["status"] = "ARTHA_COMPILE_FAIL"
-        shutil.rmtree(bin_dir, ignore_errors=True)
-        return record
-    artha_timings_sample = None
-    artha_c = []
-    for _ in range(compile_reps):
-        if artha_bin.exists():
-            artha_bin.unlink()
-        r, m = measure_cmd(artha_cmd, env=env)
-        if r.returncode != 0:
-            raise RuntimeError(f"artha compile failed: {r.stderr}")
-        artha_c.append(m)
-        if artha_timings_sample is None and r.stderr.strip().startswith("{"):
-            try:
-                artha_timings_sample = json.loads(r.stderr.strip().splitlines()[-1])
-            except Exception:
-                pass
-    record["compile"]["artha"] = summarize(artha_c)
-    record["compile"]["artha_timings_sample"] = artha_timings_sample
-    record["binary_bytes"]["artha"] = artha_bin.stat().st_size
-
-    # 2. Compile Track B: Controlled rustc
-    rustc_cmd = [
-        "rustc",
-        "--edition=2021",
-        str(rs_src),
-        "-o",
-        str(rustc_bin),
-        "-C", "opt-level=3",
-        "-C", "panic=abort",
-        "-C", "linker=clang",
-        "-C", "link-arg=-fuse-ld=mold",
-        "-C", "codegen-units=1",
-        "-C", f"target-cpu={target_cpu}",
-    ]
-    r_rw, _ = measure_cmd(rustc_cmd)
-    if r_rw.returncode != 0:
-        print(f"  [FAIL] rustc compile failed:\n{r_rw.stderr}")
-        record["status"] = "RUSTC_COMPILE_FAIL"
-        shutil.rmtree(bin_dir, ignore_errors=True)
-        return record
-    rustc_c = []
-    for _ in range(compile_reps):
-        if rustc_bin.exists():
-            rustc_bin.unlink()
-        r, m = measure_cmd(rustc_cmd)
-        if r.returncode != 0:
-            raise RuntimeError(f"rustc compile failed: {r.stderr}")
-        rustc_c.append(m)
-    record["compile"]["track_b_rustc"] = summarize(rustc_c)
-    record["binary_bytes"]["track_b_rustc"] = rustc_bin.stat().st_size
-
-    # 3. Compile Track A: Unmodified Cargo release defaults (if Cargo.toml exists)
-    cargo_bin = None
-    if cargo_toml.exists():
-        cargo_cmd = [
-            "cargo", "build", "--release", "--offline",
-            "--manifest-path", str(cargo_toml),
-            "--target-dir", str(cargo_target),
-        ]
-        if cargo_target.exists():
-            shutil.rmtree(cargo_target)
-        r_cw, _ = measure_cmd(cargo_cmd)
-        if r_cw.returncode != 0:
-            print(f"  [WARN] cargo compile failed:\n{r_cw.stderr}")
-        else:
-            cargo_c = []
-            for _ in range(compile_reps):
-                shutil.rmtree(cargo_target, ignore_errors=True)
-                r, m = measure_cmd(cargo_cmd)
-                if r.returncode != 0:
-                    raise RuntimeError(f"cargo compile failed: {r.stderr}")
-                cargo_c.append(m)
-            record["compile"]["track_a_cargo"] = summarize(cargo_c)
-            cand = cargo_target / "release" / name
-            if cand.exists():
-                cargo_bin = cand
-                record["binary_bytes"]["track_a_cargo"] = cand.stat().st_size
-
-    # 4. Correctness checksum parity check
-    ra = subprocess.run([str(artha_bin)], capture_output=True, text=True)
-    rr = subprocess.run([str(rustc_bin)], capture_output=True, text=True)
-    ha = sha256_text(ra.stdout)
-    hr = sha256_text(rr.stdout)
-    record["checksum"] = {
-        "artha_rc": ra.returncode,
-        "rustc_rc": rr.returncode,
-        "artha_stdout": ra.stdout.strip(),
-        "rustc_stdout": rr.stdout.strip(),
-        "artha_sha256": ha,
-        "rustc_sha256": hr,
-        "match": (ra.returncode == rr.returncode == 0 and ha == hr),
-    }
-    if not record["checksum"]["match"]:
-        print(f"  [FAIL] CHECKSUM MISMATCH! artha={ra.stdout!r} rustc={rr.stdout!r}")
-        record["status"] = "CHECKSUM_MISMATCH"
-        shutil.rmtree(bin_dir, ignore_errors=True)
-        return record
-
-    # 5. Runtime measurement (2 warmups + N reps, symmetric subprocess timing)
-    _, probe = measure_cmd([str(rustc_bin)])
-    run_reps = run_reps_override if run_reps_override else (7 if probe["wall_ms"] >= 1000.0 else 15)
-    for _ in range(2):
-        subprocess.run([str(artha_bin)], capture_output=True)
-        subprocess.run([str(rustc_bin)], capture_output=True)
-
-    artha_r = [measure_cmd([str(artha_bin)])[1] for _ in range(run_reps)]
-    rustc_r = [measure_cmd([str(rustc_bin)])[1] for _ in range(run_reps)]
-    record["runtime"]["artha"] = summarize(artha_r)
-    record["runtime"]["track_b_rustc"] = summarize(rustc_r)
-
-    if cargo_bin is not None:
-        cargo_r = [measure_cmd([str(cargo_bin)])[1] for _ in range(run_reps)]
-        record["runtime"]["track_a_cargo"] = summarize(cargo_r)
+        # Check exit status and byte-exact stdout on both warmups and every run.
+        expected = None
+        run_reps = run_reps_override or 15
+        i = -2
+        while i < run_reps:
+            for track in rotated(tracks, i):
+                result, sample = measure_cmd([str(bins[track])], cwd=root)
+                if expected is None:
+                    expected = result.stdout
+                if i == -2:
+                    record["checksum"][track] = {
+                        "sha256": hashlib.sha256(result.stdout).hexdigest(),
+                        "stdout": result.stdout.decode(errors="replace"), "rc": result.returncode,
+                    }
+                if result.returncode or result.stdout != expected:
+                    record["status"] = "CHECKSUM_MISMATCH"
+                    record["checksum"]["match"] = False
+                    record["error"] = f"{track} round {i}: exit {result.returncode}, stdout {result.stdout!r}"
+                    print(f"  [FAIL] {record['error']}")
+                    return record
+                if i == -2 and track == "track_b_rustc" and not run_reps_override and sample["wall_ms"] >= 1000:
+                    run_reps = 7
+                if i >= 0:
+                    runs[track].append(sample)
+            i += 1
+        record["checksum"]["match"] = True
+        ha = record["checksum"]["artha"]["sha256"]
+        for track in tracks:
+            record["runtime"][track] = summarize(runs[track])
 
     # Derived ratios
     c_artha = record["compile"]["artha"]["median_ms"]
@@ -305,7 +272,6 @@ def run_workload(name, wdir, compile_reps, run_reps_override, artha_opt, target_
             st[s["name"]] = round(st.get(s["name"], 0.0) + s["wall_us"] / 1000.0, 2)
         print(f"  artha stages (ms): {st} rss={artha_timings_sample.get('peak_rss_kib')}KiB")
 
-    shutil.rmtree(bin_dir, ignore_errors=True)
     return record
 
 
@@ -320,6 +286,8 @@ def main():
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
+    if args.compile_reps < 1 or args.run_reps < 0:
+        ap.error("compile repetitions must be positive and run repetitions nonnegative")
     if not ARTHAC.exists():
         print(f"missing release arthac at {ARTHAC}; run `cargo build --release --bin arthac --offline`", file=sys.stderr)
         sys.exit(1)
@@ -333,7 +301,7 @@ def main():
     targets = []
     if WORKLOADS_DIR.exists():
         for d in sorted(WORKLOADS_DIR.iterdir()):
-            if d.is_dir() and (not args.workloads or d.name in args.workloads):
+            if d.is_dir() and (args.workloads is None or d.name in args.workloads):
                 targets.append((d.name, d))
     for ed in args.extra_dir:
         p = Path(ed)
@@ -342,15 +310,16 @@ def main():
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     out_path = Path(args.out) if args.out else RESULTS_DIR / f"bench_{time.strftime('%Y%m%d_%H%M%S')}.jsonl"
 
+    if not targets:
+        ap.error("no workloads selected")
     records = []
-    for name, wdir in targets:
-        rec = run_workload(name, wdir, args.compile_reps, args.run_reps, args.artha_opt, args.target_cpu)
-        rec["meta"] = meta
-        records.append(rec)
-
     with out_path.open("w") as f:
-        for rec in records:
+        for name, wdir in targets:
+            rec = run_workload(name, wdir, args.compile_reps, args.run_reps, args.artha_opt, args.target_cpu)
+            rec["meta"] = meta
+            records.append(rec)
             f.write(json.dumps(rec) + "\n")
+            f.flush()
     print(f"\nWrote raw JSONL results to {out_path}")
 
     if any(r["status"] != "OK" for r in records):

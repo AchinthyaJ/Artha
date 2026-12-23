@@ -17,7 +17,9 @@ Prototype target: **December 29, 2026**. Evaluation target: **January 20, 2027**
 
 **[Implementation status and known gaps](docs/STATUS.md)** · December 23, 2026
 
-The local v0.2 build passes **38 workspace tests**. The player example runs in all four optimization modes. The audit also found failures in definite initialization and counted-loop `continue`, and all five current benchmark inputs need a syntax update.
+The local v0.2 build passes **38 workspace tests**. The player example runs in all four optimization modes. The audit also found failures in definite initialization and counted-loop `continue`.
+
+**[Artha vs Rust benchmarks](docs/RUST_COMPARISON.md)** · All five optimized workloads produced matching output. Median clean build speedups ranged from **1.42× to 2.13×** against controlled `rustc` and **1.77× to 2.25×** against standard Cargo. The 4× target remains open. Artha used LLVM 23.1.5 and rustc 1.98.1 used LLVM 22.1.8.
 
 ### Run the player example (`IMPLEMENTED`, ADR-018)
 
@@ -43,7 +45,7 @@ This example uses `input`, owned `str` fields, interpolated `output`, and an `in
 
 ### Historical baseline before the v0.2 syntax migration (i7-10850H 6C/12T, `powersave`, `o3` parity; Artha LLVM 23.1.5 vs `rustc 1.98.1` LLVM 22.1.8)
 
-These results describe an earlier build. See [current benchmark compatibility](docs/STATUS.md#performance-and-milestone-readiness) before using them for comparisons.
+These results describe an earlier build. The [current comparison](docs/RUST_COMPARISON.md) uses matched code generation settings and checks all three executables.
 
 - `b1_nbody_primes`: compile `216.0 ms` (`1.59×` vs Track B / `2.17×` vs Track A); runtime `115.2 ms` (`0.977×` vs Track B / `1.058×` vs Track A)
 - `b6_datastructs`: compile `294.7 ms` (`1.19×` / `1.68×`); runtime `16.2 ms` (`0.921×` / `0.912×`)

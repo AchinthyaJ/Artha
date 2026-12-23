@@ -1,7 +1,7 @@
 # Benchmarking Methodology (`BENCHMARKS.md`)
 
-> **Status:** **`ACCEPTED` (ADR-015)** dual-track methodology. `benchmarks/run.py`, `benchmarks/gen_multimod.py`, and workloads **B1** (`b1_nbody_primes`), **B2** (10 KLOC generator), **B6** (`b6_datastructs`), and **B9** (`b9_voxel_bench`) are **`IMPLEMENTED`**; B3, B4, B5, B7, B8 remain `PROPOSED`.
-> **Compatibility check, December 23, 2026** · [All five Artha inputs](STATUS.md#performance-and-milestone-readiness) failed to compile with `E0014` after the v0.2 syntax migration. The `IMPLEMENTED` label above describes the harness and source availability. Fresh performance comparisons require migrated inputs and renewed checksum parity.
+> **Status:** **`ACCEPTED` (ADR-015)** dual-track methodology. `benchmarks/run.py`, `benchmarks/gen_multimod.py`, and workloads **B1** (`b1_nbody_primes`), **B2** (two generated sizes), **B6** (`b6_datastructs`), and **B9** (`b9_voxel_bench`) are **`IMPLEMENTED`**; B3, B4, B5, B7, B8 remain `PROPOSED`.
+> **`IMPLEMENTED` v0.2 migration** · The three kernels and both generated sizes now use type-first syntax. See the [local Artha and Rust measurements](RUST_COMPARISON.md) for results and limits.
 > Cross-references: [PERFORMANCE.md](PERFORMANCE.md), [CODEGEN.md](CODEGEN.md), [TESTING.md](TESTING.md), [DECISIONS.md](DECISIONS.md).
 
 ---
@@ -65,6 +65,27 @@ Paired `benchmarks/workloads/<name>/main.artha` + `main.rs` (`Cargo.toml` for Tr
 - **Mandatory correctness check:** SHA-256 / exact stdout + exit code match before recording timing. Any mismatch marks the workload `FAILED`.
 - **Mandatory metadata logged per JSONL record:** timestamp, git SHA, `artha --version`, `rustc -vV` (incl. LLVM 22.1.8), `llvm-config --version` (23.1.5), `mold --version`, exact CLI flags, `opt-level`, `lto`, `codegen-units`, `panic` mode, `target-cpu`, linker config, dependency count/time vs workspace-only time, CPU model, governor, wall/user/sys ms, peak RSS KiB, `.o` & binary bytes, Artha `--timings` breakdown.
 - **Statistics:** Compile speedup = `median(rustc) / median(artha)` (target ≥ 4.0×); runtime ratio = `median(artha) / median(rustc)` (target ≤ 1.01×); bootstrap 95% CI with fixed RNG seed.
+
+---
+
+### Running the five inputs
+
+**`IMPLEMENTED`** — From the repository root, use fresh generated projects outside the workspace. The runner changes build order between rounds and uses separate temporary targets. No compiler build time is included in the workload timings.
+
+```bash
+cargo build --release --offline -p artha-cli
+work=$(mktemp -d)
+python3 benchmarks/gen_multimod.py "$work/b2_10k" --mods 20 --fns 70
+python3 benchmarks/gen_multimod.py "$work/b2_50k" --mods 100 --fns 70
+python3 -u benchmarks/run.py --artha-opt o3 --compile-reps 9 --run-reps 15 \
+    --extra-dir "$work/b2_10k" --extra-dir "$work/b2_50k"
+```
+
+For a separate development run use `--artha-opt dev` in the last command. Each run writes JSONL under `benchmarks/results/`. An unsuccessful compile or output mismatch produces a failure record and a nonzero runner exit. Exclude failed rows from ratios and disclose them in the report.
+
+The controlled compilers use one code generation unit per small workload and up to 12 on generated projects, limited by CPU affinity. Controlled Rust explicitly disables LTO. Cargo runs from a fresh directory with an isolated `CARGO_HOME` to avoid inheriting the compiler project's linker override. Its default profile remains separate from the controlled baseline.
+
+The runner records byte-level output hashes and checks the exit status and exact output in every warmup and measured execution. On Linux, `wait4` supplies user time, system time and peak RSS per invocation. For very small executables, RSS may reflect the inherited process image before `exec`. Use the build figures for compiler memory comparisons.
 
 ---
 
