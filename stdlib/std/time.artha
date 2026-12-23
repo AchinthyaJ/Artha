@@ -1,0 +1,15 @@
+// Monotonic clock via POSIX clock_gettime (Linux x86_64 CLOCK_MONOTONIC = 1).
+
+#[repr(C)]
+struct Timespec:
+    sec: i64
+    nsec: i64
+
+extern "C":
+    fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32
+
+fn monotonic_ns() -> u64:
+    ts = Timespec(sec: 0i64, nsec: 0i64)
+    unsafe:
+        clock_gettime(1, addr_of_mut(ts))
+    return (ts.sec as u64) * 1000000000u64 + (ts.nsec as u64)

@@ -27,8 +27,9 @@ Core architectural decisions (`ADR-001`–`ADR-006`, `ADR-008`–`ADR-012`, `ADR
 - `unsafe`-gated raw pointers (`*p`, `*p = v`, `addr_of`/`addr_of_mut`, `p.add`/`p.offset`, `p.is_null`, ptr/int casts), unified `struct`/`enum`/array recursive cycle detection (`E0072`), `extern "C"` payload-enum/slice rejection (`E0099`), saturating `float as int` (`llvm.fptosi.sat`/`llvm.fptoui.sat`), and `MIN` negated integer literals (masked `LLVMConstInt`).
 - Inherent `impl` blocks (`self`/`inout self`/`sink self`, `Self`, associated `Type.new`), deterministic `Drop` (reverse declaration order, nested struct fields, `bool` drop flags for conditional moves & loops, `E0040`/`E0185`/`E0099`), and explicit `move` enforcement on non-`Copy` values (`E0401`).
 - Demand-driven, canonical-deduplicated generics (`[T]`, `::[T]`, `impl[T]`, `MAX_MONO_DEPTH = 128` / `E0275`, `E0107`, `mono_raw`/`mono_dedup` counters), `size_of::[T]()` / `align_of::[T]()`, and call-site `byval`/`sret` + zero-init `MakeEnum` soundness fixes (supports heap-backed `Box[T]`, `Vec[T]`, `Option[T]`).
+- Multi-file `import` (`Ast::merge_from`, canonical-path circular dedup, matching `extern "C"` dedup, `E0030`/`E0428`) and minimal pure-Artha `stdlib/` (`core/option`, `alloc/box`, `alloc/vec`, `std/time`).
 
-*Still unimplemented (`PROPOSED`/`DEFERRED`):* `interface` bounds, multi-file `import`, layered `core`/`alloc`/`std` files, incremental caching, parallelism, and full B1–B9 benchmark suite.
+*Still unimplemented (`PROPOSED`/`DEFERRED`):* `interface` bounds, `Send`/`Sync` + threads, `HashMap`/FS/net, incremental caching, parallelism, `AIR` optimizations, and full B1–B9 benchmark suite.
 
 ## Documentation Index
 

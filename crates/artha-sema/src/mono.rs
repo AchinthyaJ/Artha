@@ -101,6 +101,7 @@ pub fn monomorphize(src: &Ast, interner: &mut Interner, diags: &mut DiagSink) ->
 
     if !any_gen_use {
         let mut out = Ast {
+            imports: Vec::new(),
             structs: src.structs.clone(),
             enums: src.enums.clone(),
             impls: src.impls.clone(),

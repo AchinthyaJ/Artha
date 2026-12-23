@@ -273,8 +273,23 @@ impl<'a> Parser<'a> {
                     self.sync_item();
                 }
             }
+            TokenKind::KwImport => {
+                let (_, _, sp) = self.bump();
+                let mut path = Vec::new();
+                if let Some((idx, _)) = self.expect(TokenKind::Ident, "module path") {
+                    path.push(self.interner.intern(self.text(idx)));
+                    while self.eat(TokenKind::Dot) {
+                        if let Some((sidx, _)) = self.expect(TokenKind::Ident, "module segment") {
+                            path.push(self.interner.intern(self.text(sidx)));
+                        } else {
+                            break;
+                        }
+                    }
+                    self.ast.imports.push(ImportDecl { path, span: sp });
+                }
+                self.expect_end_of_line();
+            }
             TokenKind::KwInterface
-            | TokenKind::KwImport
             | TokenKind::KwConst
             | TokenKind::KwType => {
                 let sp = self.span();

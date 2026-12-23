@@ -43,24 +43,21 @@ pub fn run_llvm_smoke(timings: &mut Timings) -> Result<usize, String> {
 }
 
 pub fn compile_file(opts: &CompileOptions, timings: &mut Timings) -> Result<CompileResult, String> {
-    // Stage 1: Source management
+    // Stage 1-4: Load module graph (root + transitive `import`s), lex, and parse into merged AST
     let mut sources = SourceMap::new();
     let mut diags = DiagSink::new();
-    let file_id = timings.measure("1_source_load", || sources.load_file(&opts.input))?;
-    let source = sources.file(file_id).source.clone();
-    timings.counters.source_bytes = source.len();
-
-    // Stage 2: Lexing
-    let tokens = timings.measure("2_lex", || {
-        artha_syntax::lexer::lex(file_id, &source, &mut diags)
-    });
-    timings.counters.tokens = tokens.len();
-
-    // Stage 3 & 4: Parsing -> AST
     let mut interner = Interner::new();
-    let ast = timings.measure("3_4_parse_ast", || {
-        artha_syntax::parser::parse(&tokens, &source, &mut interner, &mut diags)
-    });
+    let mut visited = std::collections::HashSet::new();
+    let stdlib_roots = discover_stdlib_roots();
+    let ast = load_module_graph(
+        &opts.input,
+        &stdlib_roots,
+        &mut visited,
+        &mut sources,
+        &mut interner,
+        &mut diags,
+        timings,
+    )?;
     timings.counters.ast_nodes = ast.node_count();
     if diags.has_errors() {
         return Err(diags.render(&sources));
@@ -150,6 +147,121 @@ pub fn compile_file(opts: &CompileOptions, timings: &mut Timings) -> Result<Comp
         air_text,
         llvm_ir_text: artifact.llvm_ir_text,
     })
+}
+
+fn discover_stdlib_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(env_dir) = std::env::var_os("ARTHA_STDLIB") {
+        roots.push(PathBuf::from(env_dir));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let p = cwd.join("stdlib");
+        if p.is_dir() {
+            roots.push(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(4) {
+            let p = anc.join("stdlib");
+            if p.is_dir() && !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+    }
+    roots
+}
+
+fn resolve_import_path(base_dir: &Path, stdlib_roots: &[PathBuf], parts: &[String]) -> Option<PathBuf> {
+    let mut rel = PathBuf::new();
+    for part in parts {
+        rel.push(part);
+    }
+    let mut file_rel = rel.clone();
+    file_rel.set_extension("artha");
+    let mod_rel = rel.join("mod.artha");
+
+    let try_root = |root: &Path| -> Option<PathBuf> {
+        let c1 = root.join(&file_rel);
+        if c1.is_file() {
+            return Some(c1);
+        }
+        let c2 = root.join(&mod_rel);
+        if c2.is_file() {
+            return Some(c2);
+        }
+        None
+    };
+
+    if let Some(p) = try_root(base_dir) {
+        return Some(p);
+    }
+    for root in stdlib_roots {
+        if let Some(p) = try_root(root) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn load_module_graph(
+    path: &Path,
+    stdlib_roots: &[PathBuf],
+    visited: &mut std::collections::HashSet<PathBuf>,
+    sources: &mut SourceMap,
+    interner: &mut Interner,
+    diags: &mut DiagSink,
+    timings: &mut Timings,
+) -> Result<artha_syntax::ast::Ast, String> {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canon) {
+        return Ok(artha_syntax::ast::Ast::default());
+    }
+
+    let file_id = timings.measure("1_source_load", || sources.load_file(path))?;
+    let source = sources.file(file_id).source.clone();
+    timings.counters.source_bytes += source.len();
+
+    let tokens = timings.measure("2_lex", || {
+        artha_syntax::lexer::lex(file_id, &source, diags)
+    });
+    timings.counters.tokens += tokens.len();
+
+    let mut ast = timings.measure("3_4_parse_ast", || {
+        artha_syntax::parser::parse(&tokens, &source, interner, diags)
+    });
+    if diags.has_errors() {
+        return Err(diags.render(sources));
+    }
+
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let imports = std::mem::take(&mut ast.imports);
+    let mut merged = artha_syntax::ast::Ast::default();
+    for imp in imports {
+        let parts: Vec<String> = imp.path.iter().map(|&s| interner.get(s).to_owned()).collect();
+        match resolve_import_path(base_dir, stdlib_roots, &parts) {
+            Some(imp_path) => {
+                let sub = load_module_graph(
+                    &imp_path,
+                    stdlib_roots,
+                    visited,
+                    sources,
+                    interner,
+                    diags,
+                    timings,
+                )?;
+                merged.merge_from(sub);
+            }
+            None => {
+                diags.error(
+                    "E0030",
+                    format!("cannot find imported module '{}'", parts.join(".")),
+                    imp.span,
+                );
+            }
+        }
+    }
+    merged.merge_from(ast);
+    Ok(merged)
 }
 
 fn temp_obj_path(out: &Path) -> PathBuf {

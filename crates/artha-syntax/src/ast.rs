@@ -323,8 +323,15 @@ pub enum ExprKind {
     Error,
 }
 
+#[derive(Clone, Debug)]
+pub struct ImportDecl {
+    pub path: Vec<Symbol>,
+    pub span: Span,
+}
+
 #[derive(Debug, Default)]
 pub struct Ast {
+    pub imports: Vec<ImportDecl>,
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
     pub impls: Vec<ImplDecl>,
@@ -361,7 +368,8 @@ impl Ast {
     }
 
     pub fn node_count(&self) -> usize {
-        self.structs.len()
+        self.imports.len()
+            + self.structs.len()
             + self.enums.len()
             + self.impls.len()
             + self.fns.len()
@@ -369,5 +377,171 @@ impl Ast {
             + self.stmts.len()
             + self.exprs.len()
             + self.types.len()
+    }
+
+    /// Appends another parsed module's declarations into `self`, rebasing all arena IDs.
+    pub fn merge_from(&mut self, other: Ast) {
+        let bo = self.blocks.len() as u32;
+        let so = self.stmts.len() as u32;
+        let eo = self.exprs.len() as u32;
+        let to = self.types.len() as u32;
+        let mb = |id: BlockId| BlockId(id.0 + bo);
+        let ms = |id: StmtId| StmtId(id.0 + so);
+        let me = |id: ExprId| ExprId(id.0 + eo);
+        let mt = |id: TypeAstId| TypeAstId(id.0 + to);
+
+        for mut sd in other.structs {
+            for f in &mut sd.fields {
+                f.ty = mt(f.ty);
+            }
+            self.structs.push(sd);
+        }
+        for mut ed in other.enums {
+            for v in &mut ed.variants {
+                for ft in &mut v.fields {
+                    *ft = mt(*ft);
+                }
+            }
+            self.enums.push(ed);
+        }
+        let rebase_fn = |fd: &mut FnDecl| {
+            for p in &mut fd.params {
+                p.ty = mt(p.ty);
+            }
+            if let Some(r) = &mut fd.ret {
+                *r = mt(*r);
+            }
+            if let Some(b) = &mut fd.body {
+                *b = mb(*b);
+            }
+        };
+        for mut imp in other.impls {
+            for ta in &mut imp.target_args {
+                *ta = mt(*ta);
+            }
+            for m in &mut imp.methods {
+                rebase_fn(m);
+            }
+            self.impls.push(imp);
+        }
+        for mut fd in other.fns {
+            rebase_fn(&mut fd);
+            self.fns.push(fd);
+        }
+        for mut b in other.blocks {
+            for s in &mut b.stmts {
+                *s = ms(*s);
+            }
+            if let Some(t) = &mut b.tail {
+                *t = me(*t);
+            }
+            self.blocks.push(b);
+        }
+        for mut s in other.stmts {
+            match &mut s.kind {
+                StmtKind::Const { ty, init, .. } => {
+                    if let Some(t) = ty { *t = mt(*t); }
+                    *init = me(*init);
+                }
+                StmtKind::Assign { ty, index, value, .. } => {
+                    if let Some(t) = ty { *t = mt(*t); }
+                    if let Some(i) = index { *i = me(*i); }
+                    *value = me(*value);
+                }
+                StmtKind::DerefAssign { ptr, value, .. } => {
+                    *ptr = me(*ptr);
+                    *value = me(*value);
+                }
+                StmtKind::Expr(e) => *e = me(*e),
+                StmtKind::Return(eo) => {
+                    if let Some(e) = eo { *e = me(*e); }
+                }
+                StmtKind::Break | StmtKind::Continue => {}
+            }
+            self.stmts.push(s);
+        }
+        for mut e in other.exprs {
+            match &mut e.kind {
+                ExprKind::StructLit { type_args, fields, .. } => {
+                    for ta in type_args { *ta = mt(*ta); }
+                    for f in fields { f.expr = me(f.expr); }
+                }
+                ExprKind::GenericRef { type_args, .. } => {
+                    for ta in type_args { *ta = mt(*ta); }
+                }
+                ExprKind::Field { base, .. } => *base = me(*base),
+                ExprKind::ArrayLit(els) => {
+                    for x in els { *x = me(*x); }
+                }
+                ExprKind::ArrayRepeat { value, .. } => *value = me(*value),
+                ExprKind::Index { base, index } => {
+                    *base = me(*base);
+                    *index = me(*index);
+                }
+                ExprKind::MethodCall { receiver, args, .. } => {
+                    *receiver = me(*receiver);
+                    for a in args { a.expr = me(a.expr); }
+                }
+                ExprKind::Unary { expr, .. } => *expr = me(*expr),
+                ExprKind::Binary { lhs, rhs, .. } => {
+                    *lhs = me(*lhs);
+                    *rhs = me(*rhs);
+                }
+                ExprKind::Cast { expr, ty } => {
+                    *expr = me(*expr);
+                    *ty = mt(*ty);
+                }
+                ExprKind::Call { type_args, args, .. } => {
+                    for ta in type_args { *ta = mt(*ta); }
+                    for a in args { a.expr = me(a.expr); }
+                }
+                ExprKind::If { cond, then_block, else_block } => {
+                    *cond = me(*cond);
+                    *then_block = mb(*then_block);
+                    if let Some(eb) = else_block { *eb = mb(*eb); }
+                }
+                ExprKind::Match { scrutinee, arms } => {
+                    *scrutinee = me(*scrutinee);
+                    for arm in arms {
+                        if let PatternAst::Variant { type_args, .. } = &mut arm.pat {
+                            for ta in type_args { *ta = mt(*ta); }
+                        }
+                        arm.body = mb(arm.body);
+                    }
+                }
+                ExprKind::While { cond, body } => {
+                    *cond = me(*cond);
+                    *body = mb(*body);
+                }
+                ExprKind::Loop { body } | ExprKind::Unsafe { body } | ExprKind::Block(body) => {
+                    *body = mb(*body);
+                }
+                ExprKind::ForRange { start, end, body, .. } => {
+                    *start = me(*start);
+                    *end = me(*end);
+                    *body = mb(*body);
+                }
+                ExprKind::IntLit(..)
+                | ExprKind::FloatLit(..)
+                | ExprKind::BoolLit(_)
+                | ExprKind::StrLit(_)
+                | ExprKind::UnitLit
+                | ExprKind::Ident(_)
+                | ExprKind::Error => {}
+            }
+            self.exprs.push(e);
+        }
+        for mut t in other.types {
+            match &mut t.kind {
+                TypeAstKind::GenericApp { args, .. } => {
+                    for a in args { *a = mt(*a); }
+                }
+                TypeAstKind::Array { elem, .. }
+                | TypeAstKind::Slice { elem, .. }
+                | TypeAstKind::RawPtr { inner: elem, .. } => *elem = mt(*elem),
+                TypeAstKind::Named(_) | TypeAstKind::Unit | TypeAstKind::Never | TypeAstKind::Error => {}
+            }
+            self.types.push(t);
+        }
     }
 }

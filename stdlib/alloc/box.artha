@@ -1,0 +1,28 @@
+// Explicit heap-owning unique pointer (ADR-006, ADR-012).
+
+extern "C":
+    fn malloc(size: usize) -> *mut u8
+    fn free(ptr: *mut u8)
+
+struct Box[T]:
+    ptr: *mut T
+
+impl[T] Box[T]:
+    fn new(val: T) -> Self:
+        sz = size_of::[T]()
+        unsafe:
+            p = malloc(sz) as *mut T
+            *p = val
+            return Self(ptr: p)
+
+    fn get(self) -> T:
+        unsafe:
+            return *(self.ptr)
+
+    fn set(inout self, val: T):
+        unsafe:
+            *(self.ptr) = val
+
+    fn drop(inout self):
+        unsafe:
+            free(self.ptr as *mut u8)

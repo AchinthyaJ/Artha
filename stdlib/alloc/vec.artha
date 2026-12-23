@@ -1,0 +1,54 @@
+// Growable heap vector with deterministic Drop (ADR-006, ADR-012).
+
+import core.option
+
+extern "C":
+    fn realloc(ptr: *mut u8, size: usize) -> *mut u8
+    fn free(ptr: *mut u8)
+
+struct Vec[T]:
+    ptr: *mut T
+    len: usize
+    cap: usize
+
+impl[T] Vec[T]:
+    fn new() -> Self:
+        return Self(ptr: 0 as *mut T, len: 0usize, cap: 0usize)
+
+    fn with_capacity(cap: usize) -> Self:
+        if cap == 0usize:
+            return Self.new()
+        bytes = cap * size_of::[T]()
+        unsafe:
+            p = realloc(0 as *mut u8, bytes) as *mut T
+            return Self(ptr: p, len: 0usize, cap: cap)
+
+    fn push(inout self, val: T):
+        if self.len == self.cap:
+            new_cap = 4usize
+            if self.cap > 0usize:
+                new_cap = self.cap * 2usize
+            bytes = new_cap * size_of::[T]()
+            unsafe:
+                self.ptr = realloc(self.ptr as *mut u8, bytes) as *mut T
+            self.cap = new_cap
+        unsafe:
+            *(self.ptr.add(self.len)) = val
+        self.len += 1usize
+
+    fn get(self, idx: usize) -> Option[T]:
+        if idx >= self.len:
+            return Option::[T].None
+        unsafe:
+            return Option::[T].Some(*(self.ptr.add(idx)))
+
+    fn set(inout self, idx: usize, val: T):
+        if idx >= self.len:
+            return
+        unsafe:
+            *(self.ptr.add(idx)) = val
+
+    fn drop(inout self):
+        if !self.ptr.is_null():
+            unsafe:
+                free(self.ptr as *mut u8)

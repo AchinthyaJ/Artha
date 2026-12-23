@@ -656,11 +656,6 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
     let mut all_decls: Vec<(String, &FnDecl, Option<TypeId>)> = Vec::with_capacity(ast.fns.len());
 
     for decl in &ast.fns {
-        let id = FuncId(all_decls.len() as u32);
-        if fn_map.contains_key(&decl.name) {
-            diags.error("E0428", format!("duplicate function definition '{}'", interner.get(decl.name)), decl.span);
-            continue;
-        }
         let mut params = Vec::with_capacity(decl.params.len());
         for p in &decl.params {
             let mode = match p.mode {
@@ -675,6 +670,14 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
             Some(r) => resolve_type_ast(ast, r, interner, &mut types, &struct_map, &enum_map, diags),
             None => TypeInterner::UNIT,
         };
+        if let Some(existing) = fn_map.get(&decl.name) {
+            if existing.is_extern_c && decl.is_extern_c && existing.params == params && existing.ret == ret {
+                continue;
+            }
+            diags.error("E0428", format!("duplicate function definition '{}'", interner.get(decl.name)), decl.span);
+            continue;
+        }
+        let id = FuncId(all_decls.len() as u32);
         if decl.is_extern_c || decl.no_mangle {
             for (_, pty) in &params {
                 reject_non_c_abi_type(*pty, &types, &enums, decl.span, diags);
