@@ -126,6 +126,13 @@ pub enum InstKind {
         len: u64,
         index: ValueId,
     },
+    LoadLocalElem {
+        local: LocalId,
+        field_path: Vec<(StructId, usize)>,
+        elem_ty: TypeId,
+        len: u64,
+        index: ValueId,
+    },
     SliceFromLocal {
         local: LocalId,
         elem_ty: TypeId,
@@ -721,7 +728,31 @@ impl<'a> FnLower<'a> {
                 len,
                 index,
             } => {
-                let bv = self.lower_expr(base);
+                // Zero-copy path: peel `Local(.field)*` so we GEP directly into `local_slots` instead of copying the whole array!
+                let mut place: Option<(LocalId, Vec<(StructId, usize)>)> = None;
+                {
+                    let mut path = Vec::new();
+                    let mut cur: &HirExpr = base;
+                    loop {
+                        match &cur.kind {
+                            HirExprKind::Local(lid) => {
+                                path.reverse();
+                                place = Some((*lid, path));
+                                break;
+                            }
+                            HirExprKind::Field { base: b, struct_id, field_idx } => {
+                                path.push((*struct_id, *field_idx));
+                                cur = b;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                let bv = if place.is_none() {
+                    Some(self.lower_expr(base))
+                } else {
+                    None
+                };
                 let iv = self.lower_expr(index);
                 let idx_u64 = if index.ty == TypeInterner::U64 || index.ty == TypeInterner::USIZE {
                     iv
@@ -738,15 +769,28 @@ impl<'a> FnLower<'a> {
                 self.cur_bb = trap_bb;
                 self.set_term(self.cur_bb, Terminator::Trap);
                 self.cur_bb = ok_bb;
-                self.emit(
-                    InstKind::LoadElem {
-                        base: bv,
-                        elem_ty: *elem,
-                        len: *len,
-                        index: idx_u64,
-                    },
-                    e.ty,
-                )
+                if let Some((local, field_path)) = place {
+                    self.emit(
+                        InstKind::LoadLocalElem {
+                            local,
+                            field_path,
+                            elem_ty: *elem,
+                            len: *len,
+                            index: idx_u64,
+                        },
+                        e.ty,
+                    )
+                } else {
+                    self.emit(
+                        InstKind::LoadElem {
+                            base: bv.unwrap(),
+                            elem_ty: *elem,
+                            len: *len,
+                            index: idx_u64,
+                        },
+                        e.ty,
+                    )
+                }
             }
             HirExprKind::SliceFromArray { local, elem, len, .. } => {
                 self.emit(InstKind::SliceFromLocal { local: *local, elem_ty: *elem, len: *len }, e.ty)

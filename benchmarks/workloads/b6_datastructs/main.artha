@@ -1,0 +1,120 @@
+// B6: datastructs (flat open-addressing hash map + LSD radix sort, identical algorithms).
+
+import alloc.vec
+
+fn hash_u64(x: u64) -> u64:
+    z = (x ^ (x >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    return z ^ (z >> 31u64)
+
+fn run_hashmap(n: usize) -> u64:
+    const CAP = 131072usize
+    const MASK = 131071u64
+    keys: Vec[u64] = Vec::[u64].with_capacity(131072usize)
+    vals: Vec[u64] = Vec::[u64].with_capacity(131072usize)
+    used: Vec[u8] = Vec::[u8].with_capacity(131072usize)
+    for _ in 0..131072:
+        keys.push(0u64)
+        vals.push(0u64)
+        used.push(0u8)
+
+    for i in 0..(n as i32):
+        k = hash_u64((i as u64) + 1u64)
+        v = (i as u64) * 7u64 + 3u64
+        slot = (k & 131071u64) as usize
+        loop:
+            u = 0u8
+            unsafe:
+                u = *(used.ptr.add(slot))
+            if u == 0u8:
+                unsafe:
+                    *(used.ptr.add(slot)) = 1u8
+                    *(keys.ptr.add(slot)) = k
+                    *(vals.ptr.add(slot)) = v
+                break
+            ek = 0u64
+            unsafe:
+                ek = *(keys.ptr.add(slot))
+            if ek == k:
+                unsafe:
+                    *(vals.ptr.add(slot)) = v
+                break
+            slot = (slot + 1usize) & 131071usize
+
+    sum = 0u64
+    for i in 0..(n as i32):
+        k = hash_u64((i as u64) + 1u64)
+        slot = (k & 131071u64) as usize
+        loop:
+            u = 0u8
+            ek = 0u64
+            unsafe:
+                u = *(used.ptr.add(slot))
+                ek = *(keys.ptr.add(slot))
+            if u == 0u8:
+                break
+            if ek == k:
+                unsafe:
+                    sum += *(vals.ptr.add(slot))
+                break
+            slot = (slot + 1usize) & 131071usize
+    return sum
+
+fn run_radix(n: usize) -> u64:
+    a: Vec[u32] = Vec::[u32].with_capacity(n)
+    b: Vec[u32] = Vec::[u32].with_capacity(n)
+    state = 0x12345678u32
+    for _ in 0..(n as i32):
+        state = state * 1664525u32 + 1013904223u32
+        a.push(state)
+        b.push(0u32)
+
+    counts = [0usize; 256]
+    pass = 0u32
+    while pass < 4u32:
+        shift = pass * 8u32
+        for c in 0..256:
+            counts[c] = 0usize
+        for i in 0..(n as i32):
+            iu = i as usize
+            v = 0u32
+            unsafe:
+                v = *(a.ptr.add(iu))
+            bucket = ((v >> shift) & 255u32) as i32
+            counts[bucket] += 1usize
+        total = 0usize
+        for c in 0..256:
+            old = counts[c]
+            counts[c] = total
+            total += old
+        for i in 0..(n as i32):
+            iu = i as usize
+            v = 0u32
+            unsafe:
+                v = *(a.ptr.add(iu))
+            bucket = ((v >> shift) & 255u32) as i32
+            pos = counts[bucket]
+            counts[bucket] = pos + 1usize
+            unsafe:
+                *(b.ptr.add(pos)) = v
+        // swap buffers (via raw ptrs)
+        tmp_p = a.ptr
+        a.ptr = b.ptr
+        b.ptr = tmp_p
+        pass += 1u32
+
+    acc = 0u64
+    for i in 0..(n as i32):
+        iu = i as usize
+        v = 0u32
+        unsafe:
+            v = *(a.ptr.add(iu))
+        if (i & 255) == 0:
+            acc = acc * 131u64 + (v as u64)
+    return acc
+
+fn main() -> i32:
+    h = run_hashmap(80000usize)
+    r = run_radix(200000usize)
+    println(h, r)
+    return 0

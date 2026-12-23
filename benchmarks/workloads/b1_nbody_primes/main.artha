@@ -1,0 +1,90 @@
+// B1: nbody_primes (numerical loops, Newton sqrt, integer sieve, exact checksum).
+
+import alloc.vec
+
+fn sqrt_f64(x: f64) -> f64:
+    if x <= 0.0:
+        return 0.0
+    g = x
+    if g < 1.0:
+        g = 1.0
+    for _ in 0..12:
+        g = 0.5 * (g + x / g)
+    return g
+
+fn run_primes(limit: usize) -> u64:
+    is_prime: Vec[u8] = Vec::[u8].with_capacity(limit + 1usize)
+    for _ in 0..(limit as i32 + 1):
+        is_prime.push(1u8)
+    is_prime.set(0usize, 0u8)
+    is_prime.set(1usize, 0u8)
+    p = 2usize
+    while p * p <= limit:
+        val = 0u8
+        unsafe:
+            val = *(is_prime.ptr.add(p))
+        if val == 1u8:
+            m = p * p
+            while m <= limit:
+                unsafe:
+                    *(is_prime.ptr.add(m)) = 0u8
+                m += p
+        p += 1usize
+    acc = 0u64
+    count = 0u64
+    for i in 2..(limit as i32 + 1):
+        iu = i as usize
+        v = 0u8
+        unsafe:
+            v = *(is_prime.ptr.add(iu))
+        if v == 1u8:
+            count += 1u64
+            acc = (acc * 131u64 + (iu as u64)) & 0xFFFFFFFFFFFFu64
+    return count ^ acc
+
+fn run_nbody(steps: i32) -> i64:
+    const N = 8usize
+    px = [0.1, -0.5, 1.2, -2.0, 0.7, 1.8, -1.1, 0.4]
+    py = [0.3, 1.4, -0.8, 0.2, -1.6, 0.9, 1.1, -0.7]
+    pz = [-0.2, 0.6, 0.5, -1.3, 0.9, -0.4, 0.8, 1.5]
+    vx = [0.01, -0.02, 0.015, -0.005, 0.02, -0.01, 0.007, -0.012]
+    vy = [-0.01, 0.015, -0.008, 0.02, -0.012, 0.005, -0.015, 0.009]
+    vz = [0.005, 0.008, -0.01, 0.012, -0.006, 0.014, -0.009, 0.003]
+    mass = [1.0, 0.8, 1.3, 0.5, 1.1, 0.9, 0.7, 1.2]
+    dt = 0.01
+    for _ in 0..steps:
+        for i in 0..8:
+            for j in (i + 1)..8:
+                dx = px[i] - px[j]
+                dy = py[i] - py[j]
+                dz = pz[i] - pz[j]
+                dsq = dx * dx + dy * dy + dz * dz + 0.001
+                dist = sqrt_f64(dsq)
+                mag = dt / (dsq * dist)
+                mi = mass[j] * mag
+                mj = mass[i] * mag
+                vx[i] -= dx * mi
+                vy[i] -= dy * mi
+                vz[i] -= dz * mi
+                vx[j] += dx * mj
+                vy[j] += dy * mj
+                vz[j] += dz * mj
+        for i in 0..8:
+            px[i] += dt * vx[i]
+            py[i] += dt * vy[i]
+            pz[i] += dt * vz[i]
+    energy = 0.0
+    for i in 0..8:
+        energy += 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i] + vz[i] * vz[i])
+        for j in (i + 1)..8:
+            dx = px[i] - px[j]
+            dy = py[i] - py[j]
+            dz = pz[i] - pz[j]
+            energy -= (mass[i] * mass[j]) / sqrt_f64(dx * dx + dy * dy + dz * dz + 0.001)
+    return (energy * 1000000.0) as i64
+
+fn main() -> i32:
+    p = run_primes(2000000usize)
+    nb = run_nbody(20000)
+    println(p, nb)
+    return 0

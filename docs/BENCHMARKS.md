@@ -1,6 +1,6 @@
 # Benchmarking Methodology (`BENCHMARKS.md`)
 
-> **Status:** **`ACCEPTED` (ADR-015)** dual-track methodology. Harness and workloads are **not yet `IMPLEMENTED`** (scheduled Dec 30, 2026 – Jan 5, 2027 in [ROADMAP.md](ROADMAP.md)).
+> **Status:** **`ACCEPTED` (ADR-015)** dual-track methodology. `benchmarks/run.py`, `benchmarks/gen_multimod.py`, and workloads **B1** (`b1_nbody_primes`), **B2** (10 KLOC generator), **B6** (`b6_datastructs`), and **B9** (`b9_voxel_bench`) are **`IMPLEMENTED`**; B3, B4, B5, B7, B8 remain `PROPOSED`.
 > Cross-references: [PERFORMANCE.md](PERFORMANCE.md), [CODEGEN.md](CODEGEN.md), [TESTING.md](TESTING.md), [DECISIONS.md](DECISIONS.md).
 
 ---

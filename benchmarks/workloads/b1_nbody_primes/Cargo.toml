@@ -1,0 +1,10 @@
+[package]
+name = "b1_nbody_primes"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "b1_nbody_primes"
+path = "main.rs"
+
+[workspace]

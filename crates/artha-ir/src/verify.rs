@@ -87,6 +87,12 @@ pub fn verify_function(f: &AirFunction, types: &TypeInterner) -> Result<(), Vec<
                     check_val(&mut errs, *base);
                     check_val(&mut errs, *index);
                 }
+                InstKind::LoadLocalElem { local, index, .. } => {
+                    if local.0 as usize >= n_locals {
+                        err(&mut errs, format!("v{} loads invalid local {}", vid.0, local.0));
+                    }
+                    check_val(&mut errs, *index);
+                }
                 InstKind::SliceFromLocal { local, .. } => {
                     if local.0 as usize >= n_locals {
                         err(&mut errs, format!("v{} slices invalid local {}", vid.0, local.0));

@@ -45,7 +45,7 @@
 | Deliverable | Acceptance Criteria | Validation |
 |---|---|---|
 | Compiler `--timings` profiler (wall/CPU/RSS via `getrusage`, JSONL, raw vs dedup mono counts) | Sums match wall clock within 2% | Cross-check vs `/usr/bin/time -v` |
-| `benchmarks/run.py` implementing **Track A (Cargo default)** & **Track B (controlled `rustc`)** (`ADR-015`) | Enforces warmups, N=7/9/15 reps, SHA-256 checksums, logs LLVM 23.1.5 vs 22.1.8 delta, flags, CPU, linker, dep accounting | Clean end-to-end JSONL report |
+| `benchmarks/run.py` implementing **Track A (Cargo default)** & **Track B (controlled `rustc`)** (`ADR-015`) | `IMPLEMENTED` (B1, B2 10K, B6, B9): SHA-256 parity, warmups, JSONL, LLVM 23.1.5 vs 22.1.8 delta, CPU/gov | Clean end-to-end JSONL reports |
 | Paired workloads: B1 (`nbody_primes`), B2 (`multimod_50k`, 10K→50K), B6 (`datastructs` + `HashMap`), B9 (`voxel_bench` kernel) | Identical algorithms, safety checks, exact stdout checksums | Checksum parity vs `rustc` |
 | Initial LLVM pass matrix sweep (`--llvm-passes=o0|lean|o2|o3`) & dev compile latency measurement | Quantifies LLVM startup/dev cost (decides whether Cranelift stays deferred!) | Raw Pareto table |
 

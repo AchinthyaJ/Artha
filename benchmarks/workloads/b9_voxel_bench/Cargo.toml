@@ -1,0 +1,10 @@
+[package]
+name = "b9_voxel_bench"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "b9_voxel_bench"
+path = "main.rs"
+
+[workspace]

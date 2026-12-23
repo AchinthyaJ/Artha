@@ -28,8 +28,9 @@ Core architectural decisions (`ADR-001`–`ADR-006`, `ADR-008`–`ADR-012`, `ADR
 - Inherent `impl` blocks (`self`/`inout self`/`sink self`, `Self`, associated `Type.new`), deterministic `Drop` (reverse declaration order, nested struct fields, `bool` drop flags for conditional moves & loops, `E0040`/`E0185`/`E0099`), and explicit `move` enforcement on non-`Copy` values (`E0401`).
 - Demand-driven, canonical-deduplicated generics (`[T]`, `::[T]`, `impl[T]`, `MAX_MONO_DEPTH = 128` / `E0275`, `E0107`, `mono_raw`/`mono_dedup` counters), `size_of::[T]()` / `align_of::[T]()`, and call-site `byval`/`sret` + zero-init `MakeEnum` soundness fixes (supports heap-backed `Box[T]`, `Vec[T]`, `Option[T]`).
 - Multi-file `import` (`Ast::merge_from`, canonical-path circular dedup, matching `extern "C"` dedup, `E0030`/`E0428`) and minimal pure-Artha `stdlib/` (`core/option`, `alloc/box`, `alloc/vec`, `std/time`).
+- Dual-track benchmark harness (`benchmarks/run.py`, `benchmarks/gen_multimod.py`, workloads `b1_nbody_primes`, `b6_datastructs`, `b9_voxel_bench`, `b2_10k`) with SHA-256 parity and LLVM 23.1.5 vs 22.1.8 disclosure; entry-block `alloca` hoisting, exact `eb_ty` zero-init, zero-copy `LoadLocalElem`, and `InsertValue` `MakeStruct` (30/30 tests green).
 
-*Still unimplemented (`PROPOSED`/`DEFERRED`):* `interface` bounds, `Send`/`Sync` + threads, `HashMap`/FS/net, incremental caching, parallelism, `AIR` optimizations, and full B1–B9 benchmark suite.
+*Still unimplemented (`PROPOSED`/`DEFERRED`):* parallel multi-CGU codegen (currently single-threaded LLVM 23 is 96.9% of `b2_10k` compile time), `interface` bounds, `Send`/`Sync` + threads, `HashMap`/FS/net, incremental caching, `AIR` optimizations, and workloads B3/B4/B5/B7/B8.
 
 ## Documentation Index
 

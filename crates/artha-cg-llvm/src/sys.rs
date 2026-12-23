@@ -151,6 +151,8 @@ extern "C" {
         fn_val: LLVMValueRef,
         name: *const c_char,
     ) -> LLVMBasicBlockRef;
+    pub fn LLVMGetFirstInstruction(bb: LLVMBasicBlockRef) -> LLVMValueRef;
+    pub fn LLVMPositionBuilderBefore(b: LLVMBuilderRef, instr: LLVMValueRef);
 
     pub fn LLVMGetEnumAttributeKindForName(name: *const c_char, s_len: usize) -> c_uint;
     pub fn LLVMCreateEnumAttribute(

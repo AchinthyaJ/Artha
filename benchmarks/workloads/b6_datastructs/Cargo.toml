@@ -1,0 +1,10 @@
+[package]
+name = "b6_datastructs"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "b6_datastructs"
+path = "main.rs"
+
+[workspace]
