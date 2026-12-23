@@ -88,6 +88,7 @@ pub struct TypeAst {
 #[derive(Clone, Debug)]
 pub enum TypeAstKind {
     Named(Symbol),
+    GenericApp { name: Symbol, args: Vec<TypeAstId> },
     Unit,
     Never,
     Array { elem: TypeAstId, len: u64 },
@@ -115,13 +116,16 @@ pub struct VariantDecl {
 pub struct EnumDecl {
     pub is_pub: bool,
     pub name: Symbol,
+    pub type_params: Vec<Symbol>,
     pub variants: Vec<VariantDecl>,
     pub span: Span,
 }
 
 #[derive(Clone, Debug)]
 pub struct ImplDecl {
+    pub type_params: Vec<Symbol>,
     pub target: Symbol,
+    pub target_args: Vec<TypeAstId>,
     pub methods: Vec<FnDecl>,
     pub span: Span,
 }
@@ -133,6 +137,7 @@ pub enum PatternAst {
     Int(i128),
     Variant {
         enum_name: Symbol,
+        type_args: Vec<TypeAstId>,
         variant: Symbol,
         bindings: Vec<Symbol>, // `_` stored as interned "_"
     },
@@ -150,6 +155,7 @@ pub struct StructDecl {
     pub is_pub: bool,
     pub repr: ReprKind,
     pub name: Symbol,
+    pub type_params: Vec<Symbol>,
     pub fields: Vec<FieldDecl>,
     pub span: Span,
 }
@@ -168,6 +174,7 @@ pub struct FnDecl {
     pub is_extern_c: bool,
     pub no_mangle: bool,
     pub name: Symbol,
+    pub type_params: Vec<Symbol>,
     pub params: Vec<ParamAst>,
     pub ret: Option<TypeAstId>,
     pub body: Option<BlockId>,
@@ -241,8 +248,13 @@ pub enum ExprKind {
     StrLit(Symbol),
     UnitLit,
     Ident(Symbol),
+    GenericRef {
+        name: Symbol,
+        type_args: Vec<TypeAstId>,
+    },
     StructLit {
         name: Symbol,
+        type_args: Vec<TypeAstId>,
         fields: Vec<FieldInit>,
     },
     Field {
@@ -278,6 +290,7 @@ pub enum ExprKind {
     },
     Call {
         callee: Symbol,
+        type_args: Vec<TypeAstId>,
         args: Vec<CallArg>,
     },
     If {

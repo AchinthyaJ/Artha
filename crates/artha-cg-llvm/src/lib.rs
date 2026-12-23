@@ -655,6 +655,8 @@ fn lower_module(
                                 sys::LLVMConstInt(tag_ty, *variant_idx as u64, 0)
                             } else {
                                 let tmp = sys::LLVMBuildAlloca(builder.raw, ety, empty.as_ptr());
+                                sys::LLVMSetAlignment(tmp, lay.align.max(1) as u32);
+                                sys::LLVMBuildStore(builder.raw, sys::LLVMConstNull(ety), tmp);
                                 let tag_ty = if lay.enum_tag_size <= 1 { i8_ty } else { i32_ty };
                                 sys::LLVMBuildStore(builder.raw, sys::LLVMConstInt(tag_ty, *variant_idx as u64, 0), tmp);
                                 let vd = &ed.variants[*variant_idx as usize];
@@ -938,9 +940,13 @@ fn lower_module(
                         InstKind::Call(callee, args) => {
                             let (cval, cty, cabi) = fn_vals[callee].clone();
                             let mut llvm_args: Vec<sys::LLVMValueRef> = Vec::new();
+                            let mut call_attrs: Vec<(u32, sys::LLVMAttributeRef)> = Vec::new();
                             let sret_slot = if cabi.ret == PassAbi::IndirectSret {
                                 let slot = sys::LLVMBuildAlloca(builder.raw, ty, empty.as_ptr());
                                 llvm_args.push(slot);
+                                if sret_kind != 0 {
+                                    call_attrs.push((1, sys::LLVMCreateTypeAttribute(ctx.raw, sret_kind, ty)));
+                                }
                                 Some(slot)
                             } else {
                                 None
@@ -959,6 +965,12 @@ fn lower_module(
                                         sys::LLVMSetAlignment(tmp, lay.align as u32);
                                         sys::LLVMBuildStore(builder.raw, a_val, tmp);
                                         llvm_args.push(tmp);
+                                        if byval_kind != 0 {
+                                            call_attrs.push((
+                                                llvm_args.len() as u32,
+                                                sys::LLVMCreateTypeAttribute(ctx.raw, byval_kind, st_ty),
+                                            ));
+                                        }
                                     }
                                     PassAbi::Direct(DirectKind::One(eb)) => {
                                         let eb_ty = llvm_eightbyte_ty(ctx.raw, *eb);
@@ -989,6 +1001,9 @@ fn lower_module(
                                 llvm_args.len() as u32,
                                 empty.as_ptr(),
                             );
+                            for (idx, attr) in call_attrs {
+                                sys::LLVMAddCallSiteAttribute(call_res, idx, attr);
+                            }
                             if let Some(slot) = sret_slot {
                                 sys::LLVMBuildLoad2(builder.raw, ty, slot, empty.as_ptr())
                             } else {

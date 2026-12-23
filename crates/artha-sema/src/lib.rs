@@ -5,6 +5,7 @@
 //! checking (`i32` default, ADR-007), HIR, and MVS Option B checks (ADR-006).
 
 pub mod layout;
+pub mod mono;
 
 use artha_syntax::ast::*;
 use artha_syntax::{DiagSink, Interner, Span, Symbol};
@@ -512,6 +513,8 @@ pub struct HirProgram {
     pub types: TypeInterner,
     pub layouts: LayoutCache,
     pub entry_fn: Option<FuncId>,
+    pub mono_raw: usize,
+    pub mono_dedup: usize,
 }
 
 impl HirProgram {
@@ -528,7 +531,10 @@ struct FnSig {
     ret: TypeId,
 }
 
-pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgram {
+pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> HirProgram {
+    let mono = mono::monomorphize(src_ast, interner, diags);
+    let ast = &mono.ast;
+    let enum_base_names = &mono.enum_base_names;
     let mut types = TypeInterner::new();
     let mut struct_map: HashMap<Symbol, StructId> = HashMap::new();
     let mut structs: Vec<StructDef> = Vec::with_capacity(ast.structs.len());
@@ -854,9 +860,11 @@ pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgr
             enums: &enums,
             struct_map: &struct_map,
             enum_map: &enum_map,
+            enum_base_names,
             fns: &fn_map,
             struct_methods: &struct_methods,
             enum_methods: &enum_methods,
+            layouts: &mut layouts,
             diags,
             ret_ty: sig.ret,
             locals: Vec::new(),
@@ -929,6 +937,8 @@ pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgr
         types,
         layouts,
         entry_fn,
+        mono_raw: mono.raw_requests as usize,
+        mono_dedup: mono.unique_insts as usize,
     }
 }
 
@@ -1081,6 +1091,14 @@ fn resolve_type_ast(
             let elem_ty = resolve_type_ast(ast, elem, interner, types, struct_map, enum_map, diags);
             types.intern(TypeKind::Slice { elem: elem_ty, mutable })
         }
+        TypeAstKind::GenericApp { name, .. } => {
+            diags.error(
+                "E0107",
+                format!("unresolved generic type '{}'", interner.get(name)),
+                t.span,
+            );
+            TypeInterner::ERROR
+        }
     }
 }
 
@@ -1092,9 +1110,11 @@ struct FnChecker<'a> {
     enums: &'a [EnumDef],
     struct_map: &'a HashMap<Symbol, StructId>,
     enum_map: &'a HashMap<Symbol, EnumId>,
+    enum_base_names: &'a HashMap<Symbol, Symbol>,
     fns: &'a HashMap<Symbol, FnSig>,
     struct_methods: &'a HashMap<(StructId, Symbol), FnSig>,
     enum_methods: &'a HashMap<(EnumId, Symbol), FnSig>,
+    layouts: &'a mut LayoutCache,
     diags: &'a mut DiagSink,
     ret_ty: TypeId,
     locals: Vec<HirLocal>,
@@ -1659,7 +1679,15 @@ impl<'a> FnChecker<'a> {
                     span: sp,
                 }
             }
-            ExprKind::StructLit { name, fields } => {
+            ExprKind::GenericRef { name, .. } => {
+                self.diags.error(
+                    "E0107",
+                    format!("unresolved generic reference '{}'", self.interner.get(*name)),
+                    sp,
+                );
+                HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp }
+            }
+            ExprKind::StructLit { name, fields, .. } => {
                 let Some(&sid) = self.struct_map.get(name) else {
                     self.diags.error(
                         "E0422",
@@ -2221,8 +2249,22 @@ impl<'a> FnChecker<'a> {
                 );
                 HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp }
             }
-            ExprKind::Call { callee, args } => {
+            ExprKind::Call { callee, type_args, args } => {
                 let cname = self.interner.get(*callee);
+                if (cname == "size_of" || cname == "align_of") && !self.fns.contains_key(callee) {
+                    if type_args.len() != 1 || !args.is_empty() {
+                        self.diags.error(
+                            "E0107",
+                            format!("`{cname}` expects 1 type arg (`{cname}::[T]()`) and 0 value args"),
+                            sp,
+                        );
+                        return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                    }
+                    let q_ty = resolve_type_ast(self.ast, type_args[0], self.interner, self.types, self.struct_map, self.enum_map, self.diags);
+                    let lay = self.layouts.layout_of_all(q_ty, self.types, self.structs, self.enums);
+                    let val = if cname == "size_of" { lay.size } else { lay.align };
+                    return HirExpr { kind: HirExprKind::IntLit(val as u128), ty: TypeInterner::USIZE, span: sp };
+                }
                 // Safe built-in `print(...)` / `println(...)` (zero unsafe, zero heap alloc!)
                 if (cname == "print" || cname == "println") && !self.fns.contains_key(callee) {
                     let h_args: Vec<HirExpr> = args.iter().map(|a| self.check_expr(a.expr, None)).collect();
@@ -2311,10 +2353,11 @@ impl<'a> FnChecker<'a> {
                             }
                             HirPattern::Int(*v)
                         }
-                        PatternAst::Variant { enum_name, variant, bindings } => {
+                        PatternAst::Variant { enum_name, variant, bindings, .. } => {
                             if let TypeKind::Enum(eid) = self.types.kind(sty).clone() {
                                 let edef = &self.enums[eid.0 as usize];
-                                if edef.name != *enum_name {
+                                let base_ok = self.enum_base_names.get(&edef.name) == Some(enum_name);
+                                if edef.name != *enum_name && !base_ok {
                                     self.diags.error("E0308", format!("expected pattern for enum '{}'", edef.name_str), arm.span);
                                 }
                                 if let Some((vidx, vd)) = edef.variants.iter().enumerate().find(|(_, v)| v.name == *variant) {

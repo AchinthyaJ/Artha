@@ -164,9 +164,11 @@ extern "C" {
         type_ref: LLVMTypeRef,
     ) -> LLVMAttributeRef;
     pub fn LLVMAddAttributeAtIndex(f: LLVMValueRef, idx: c_uint, a: LLVMAttributeRef);
+    pub fn LLVMAddCallSiteAttribute(c: LLVMValueRef, idx: c_uint, a: LLVMAttributeRef);
     pub fn LLVMSetLinkage(global: LLVMValueRef, linkage: c_int);
     pub fn LLVMSetAlignment(v: LLVMValueRef, bytes: c_uint);
 
+    pub fn LLVMConstNull(ty: LLVMTypeRef) -> LLVMValueRef;
     pub fn LLVMConstInt(
         int_ty: LLVMTypeRef,
         n: c_ulonglong,

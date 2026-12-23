@@ -21,6 +21,7 @@ pub fn parse(
         pos: 0,
         depth: 0,
         current_impl_target: None,
+        current_impl_args: Vec::new(),
         ast: Ast::default(),
     };
     p.parse_program();
@@ -35,6 +36,7 @@ struct Parser<'a> {
     pos: usize,
     depth: u32,
     current_impl_target: Option<Symbol>,
+    current_impl_args: Vec<TypeAstId>,
     ast: Ast,
 }
 
@@ -288,14 +290,70 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_type_params(&mut self) -> Vec<Symbol> {
+        let mut params = Vec::new();
+        if !self.eat(TokenKind::LBracket) {
+            return params;
+        }
+        while !matches!(self.peek(), TokenKind::RBracket | TokenKind::Eof) {
+            let Some((p_idx, _)) = self.expect(TokenKind::Ident, "generic type parameter") else {
+                break;
+            };
+            params.push(self.interner.intern(self.text(p_idx)));
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::RBracket, "']'");
+        params
+    }
+
+    fn parse_turbo_type_args(&mut self) -> Vec<TypeAstId> {
+        let mut args = Vec::new();
+        if !self.eat(TokenKind::ColonColon) {
+            return args;
+        }
+        if self.expect(TokenKind::LBracket, "'[' after '::'").is_none() {
+            return args;
+        }
+        while !matches!(self.peek(), TokenKind::RBracket | TokenKind::Eof) {
+            if let Some(tid) = self.parse_type() {
+                args.push(tid);
+            } else {
+                break;
+            }
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::RBracket, "']'");
+        args
+    }
+
+    fn clone_self_type_args(&mut self) -> Vec<TypeAstId> {
+        self.current_impl_args.clone()
+    }
+
     fn parse_impl_decl(&mut self) -> Option<ImplDecl> {
         let (_, _, start) = self.bump(); // `impl`
+        let type_params = self.parse_type_params();
         let (name_idx, _) = self.expect(TokenKind::Ident, "type name for `impl`")?;
         let target = self.interner.intern(self.text(name_idx));
+        let mut target_args = Vec::new();
+        if self.eat(TokenKind::LBracket) {
+            while !matches!(self.peek(), TokenKind::RBracket | TokenKind::Eof) {
+                target_args.push(self.parse_type()?);
+                if !self.eat(TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(TokenKind::RBracket, "']'");
+        }
         self.expect(TokenKind::Colon, "':' (ADR-016)")?;
         self.expect(TokenKind::Newline, "newline")?;
         self.expect(TokenKind::Indent, "indented impl body")?;
         let prev_target = self.current_impl_target.replace(target);
+        let prev_args = std::mem::replace(&mut self.current_impl_args, target_args.clone());
         let mut methods = Vec::new();
         while !matches!(self.peek(), TokenKind::Dedent | TokenKind::Eof) {
             self.skip_newlines();
@@ -322,8 +380,11 @@ impl<'a> Parser<'a> {
         }
         self.expect(TokenKind::Dedent, "dedent");
         self.current_impl_target = prev_target;
+        self.current_impl_args = prev_args;
         Some(ImplDecl {
+            type_params,
             target,
+            target_args,
             methods,
             span: start,
         })
@@ -333,6 +394,7 @@ impl<'a> Parser<'a> {
         let (_, _, start) = self.bump(); // `enum`
         let (name_idx, _) = self.expect(TokenKind::Ident, "enum name")?;
         let name = self.interner.intern(self.text(name_idx));
+        let type_params = self.parse_type_params();
         self.expect(TokenKind::Colon, "':' (ADR-016)")?;
         self.expect(TokenKind::Newline, "newline")?;
         self.expect(TokenKind::Indent, "indented enum body")?;
@@ -363,18 +425,14 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::Newline, "newline");
         }
         self.expect(TokenKind::Dedent, "dedent");
-        Some(EnumDecl { is_pub, name, variants, span: start })
+        Some(EnumDecl { is_pub, name, type_params, variants, span: start })
     }
 
     fn parse_struct_decl(&mut self, is_pub: bool, repr: ReprKind) -> Option<StructDecl> {
         let (_, _, start) = self.bump(); // `struct`
         let (name_idx, _) = self.expect(TokenKind::Ident, "struct name")?;
         let name = self.interner.intern(self.text(name_idx));
-        if self.peek() == TokenKind::LBracket {
-            self.diags.error("E0099", "generic structs `[T]` not yet implemented", self.span());
-            self.sync_item();
-            return None;
-        }
+        let type_params = self.parse_type_params();
         self.expect(TokenKind::Colon, "':' (ADR-016)")?;
         self.expect(TokenKind::Newline, "newline")?;
         self.expect(TokenKind::Indent, "indented struct body")?;
@@ -410,6 +468,7 @@ impl<'a> Parser<'a> {
             is_pub,
             repr,
             name,
+            type_params,
             fields,
             span: start,
         })
@@ -427,12 +486,7 @@ impl<'a> Parser<'a> {
         }
         let (name_idx, _) = self.expect(TokenKind::Ident, "function name")?;
         let name = self.interner.intern(self.text(name_idx));
-
-        if self.peek() == TokenKind::LBracket {
-            self.diags.error("E0099", "generic parameters `[T]` not yet implemented", self.span());
-            self.sync_item();
-            return None;
-        }
+        let type_params = self.parse_type_params();
 
         self.expect(TokenKind::LParen, "'('")?;
         let mut params = Vec::new();
@@ -459,7 +513,12 @@ impl<'a> Parser<'a> {
                 let sty = if self.eat(TokenKind::Colon) {
                     self.parse_type()?
                 } else if let Some(target) = self.current_impl_target {
-                    self.ast.add_type(TypeAstKind::Named(target), ssp)
+                    let args = self.clone_self_type_args();
+                    if args.is_empty() {
+                        self.ast.add_type(TypeAstKind::Named(target), ssp)
+                    } else {
+                        self.ast.add_type(TypeAstKind::GenericApp { name: target, args }, ssp)
+                    }
                 } else {
                     self.diags.error("E0013", "`self` parameter only valid inside `impl` block", ssp);
                     self.ast.add_type(TypeAstKind::Error, ssp)
@@ -510,6 +569,7 @@ impl<'a> Parser<'a> {
             is_extern_c,
             no_mangle,
             name,
+            type_params,
             params,
             ret,
             body,
@@ -526,7 +586,12 @@ impl<'a> Parser<'a> {
             TokenKind::KwSelfUpper => {
                 let (_, _, sp) = self.bump();
                 if let Some(target) = self.current_impl_target {
-                    self.ast.add_type(TypeAstKind::Named(target), sp)
+                    let args = self.clone_self_type_args();
+                    if args.is_empty() {
+                        self.ast.add_type(TypeAstKind::Named(target), sp)
+                    } else {
+                        self.ast.add_type(TypeAstKind::GenericApp { name: target, args }, sp)
+                    }
                 } else {
                     self.diags.error("E0013", "`Self` only valid inside `impl` block", sp);
                     self.ast.add_type(TypeAstKind::Error, sp)
@@ -547,10 +612,19 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 let sym = self.interner.intern(name);
-                if self.peek() == TokenKind::LBracket || self.peek() == TokenKind::ColonColon {
-                    self.diags.error("E0099", "generic type arguments not yet implemented", self.span());
+                if self.eat(TokenKind::LBracket) {
+                    let mut args = Vec::new();
+                    while !matches!(self.peek(), TokenKind::RBracket | TokenKind::Eof) {
+                        args.push(self.parse_type()?);
+                        if !self.eat(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(TokenKind::RBracket, "']'");
+                    self.ast.add_type(TypeAstKind::GenericApp { name: sym, args }, sp)
+                } else {
+                    self.ast.add_type(TypeAstKind::Named(sym), sp)
                 }
-                self.ast.add_type(TypeAstKind::Named(sym), sp)
             }
             TokenKind::LParen => {
                 self.bump();
@@ -1050,19 +1124,18 @@ impl<'a> Parser<'a> {
             }
             TokenKind::KwSelfUpper | TokenKind::Ident => {
                 let (tk, idx, sp) = self.bump();
-                let sym = if tk == TokenKind::KwSelfUpper {
+                let (sym, type_args) = if tk == TokenKind::KwSelfUpper {
                     if let Some(target) = self.current_impl_target {
-                        target
+                        (target, self.clone_self_type_args())
                     } else {
                         self.diags.error("E0013", "`Self` only valid inside `impl` block", sp);
-                        self.interner.intern("Self")
+                        (self.interner.intern("Self"), Vec::new())
                     }
                 } else {
-                    self.interner.intern(self.text(idx))
+                    let s = self.interner.intern(self.text(idx));
+                    let ta = self.parse_turbo_type_args();
+                    (s, ta)
                 };
-                if self.peek() == TokenKind::ColonColon {
-                    self.diags.error("E0099", "explicit generic args `::[T]` not yet implemented", self.span());
-                }
                 if self.eat(TokenKind::LParen) {
                     // ADR-016: `Point(x: 1, y: 2)` is a struct literal when first item is `Ident :`.
                     if self.peek() == TokenKind::Ident && self.peek_at(1) == TokenKind::Colon {
@@ -1087,7 +1160,7 @@ impl<'a> Parser<'a> {
                             }
                         }
                         self.expect(TokenKind::RParen, "')'");
-                        self.ast.add_expr(ExprKind::StructLit { name: sym, fields }, sp)
+                        self.ast.add_expr(ExprKind::StructLit { name: sym, type_args, fields }, sp)
                     } else {
                         let mut args = Vec::new();
                         while !matches!(self.peek(), TokenKind::RParen | TokenKind::Eof) {
@@ -1104,8 +1177,10 @@ impl<'a> Parser<'a> {
                             }
                         }
                         self.expect(TokenKind::RParen, "')'");
-                        self.ast.add_expr(ExprKind::Call { callee: sym, args }, sp)
+                        self.ast.add_expr(ExprKind::Call { callee: sym, type_args, args }, sp)
                     }
+                } else if !type_args.is_empty() {
+                    self.ast.add_expr(ExprKind::GenericRef { name: sym, type_args }, sp)
                 } else {
                     self.ast.add_expr(ExprKind::Ident(sym), sp)
                 }
@@ -1242,6 +1317,7 @@ impl<'a> Parser<'a> {
                         PatternAst::Wildcard
                     } else {
                         let enum_sym = self.interner.intern(name);
+                        let type_args = self.parse_turbo_type_args();
                         if self.expect(TokenKind::Dot, "'.' in enum pattern `Enum.Variant`").is_none() {
                             self.sync_line();
                             continue;
@@ -1267,6 +1343,7 @@ impl<'a> Parser<'a> {
                         }
                         PatternAst::Variant {
                             enum_name: enum_sym,
+                            type_args,
                             variant,
                             bindings,
                         }

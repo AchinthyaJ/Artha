@@ -68,9 +68,11 @@ pub fn compile_file(opts: &CompileOptions, timings: &mut Timings) -> Result<Comp
 
     // Stage 5, 6, 7, 8: Resolve + Typecheck + HIR + MVS checks
     let mut hir = timings.measure("5_8_sema_hir_mvs", || {
-        artha_sema::analyze(&ast, &interner, &mut diags)
+        artha_sema::analyze(&ast, &mut interner, &mut diags)
     });
     timings.counters.hir_nodes = hir.node_count();
+    timings.counters.mono_instantiations_raw = hir.mono_raw;
+    timings.counters.mono_instantiations_dedup = hir.mono_dedup;
     drop(ast); // free AST memory promptly
     if diags.has_errors() {
         return Err(diags.render(&sources));
