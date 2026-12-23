@@ -44,10 +44,10 @@ fn multi_file_import_stdlib_and_extern_dedup() {
     fs::write(
         &main_p,
         r#"import math_util
-import core.option
-import alloc.box
-import alloc.vec
-import std.time
+import artha.core.option
+import artha.alloc.box
+import artha.alloc.vec
+import artha.std.time
 
 fn int main():
     t0 = monotonic_ns()
@@ -62,7 +62,7 @@ fn int main():
             ans = val
         case Option.None:
             return 1
-    println("m6d", ans, v.len, t1 >= t0)
+    output("m6d", ans, v.len, t1 >= t0)
     if(ans == 25 and v.len == 2usize and t1 >= t0):
         return 0
     return 1

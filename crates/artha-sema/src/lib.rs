@@ -6,6 +6,7 @@
 
 pub mod layout;
 pub mod mono;
+mod prelude;
 
 use artha_syntax::ast::*;
 use artha_syntax::{DiagSink, Interner, Span, Symbol};
@@ -81,6 +82,9 @@ pub struct FieldDef {
     pub name: Symbol,
     pub name_str: String,
     pub ty: TypeId,
+    /// ADR-017 §10: default value used when a field is omitted from a named
+    /// struct-literal initializer (e.g. `int health = 100`).
+    pub default: Option<ExprId>,
     pub span: Span,
 }
 
@@ -119,6 +123,8 @@ pub struct TypeInterner {
     kinds: Vec<TypeKind>,
     flags: Vec<TypeFlags>,
     map: HashMap<TypeKind, TypeId>,
+    string: Option<TypeId>,
+    ints: Option<TypeId>,
 }
 
 impl TypeInterner {
@@ -145,6 +151,8 @@ impl TypeInterner {
             kinds: Vec::new(),
             flags: Vec::new(),
             map: HashMap::new(),
+            string: None,
+            ints: None,
         };
         let copy = TypeFlags(TypeFlags::IS_COPY);
         let zst_copy = TypeFlags(TypeFlags::IS_COPY | TypeFlags::IS_ZST);
@@ -262,6 +270,7 @@ impl TypeInterner {
             "f32" => Self::F32,
             "f64" => Self::F64,
             // ADR-017 §2: default beginner-friendly aliases.
+            "str" => self.string?,
             "int" => Self::I32,
             "uint" => Self::U32,
             "float" => Self::F64,
@@ -293,6 +302,8 @@ impl TypeInterner {
             TypeKind::GrowArray { elem } => format!("{}[]", self.display(*elem)),
             TypeKind::Slice { elem, mutable: false } => format!("Slice[{}]", self.display(*elem)),
             TypeKind::Slice { elem, mutable: true } => format!("MutSlice[{}]", self.display(*elem)),
+            TypeKind::Struct(_) if Some(id) == self.string => "str".into(),
+            TypeKind::Struct(_) if Some(id) == self.ints => "int[]".into(),
             TypeKind::Struct(sid) => format!("struct#{}", sid.0),
             TypeKind::Enum(eid) => format!("enum#{}", eid.0),
             TypeKind::Error => "<error>".into(),
@@ -546,6 +557,7 @@ struct FnSig {
 
 pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> HirProgram {
     let mono = mono::monomorphize(src_ast, interner, diags);
+    let temp_name = interner.intern("$temp");
     let ast = &mono.ast;
     let enum_base_names = &mono.enum_base_names;
     let mut types = TypeInterner::new();
@@ -581,6 +593,11 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
             continue;
         }
         let ty_id = types.intern(TypeKind::Struct(sid));
+        match interner.get(sd.name) {
+            "$Str" => types.string = Some(ty_id),
+            "$Ints" => types.ints = Some(ty_id),
+            _ => {}
+        }
         struct_map.insert(sd.name, sid);
         structs.push(StructDef {
             id: sid,
@@ -594,6 +611,13 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
         });
     }
 
+    if diags.has_errors() {
+        return HirProgram {
+            structs, enums, fns: Vec::new(), types, layouts: LayoutCache::new(),
+            entry_fn: None, mono_raw: mono.raw_requests as usize, mono_dedup: mono.unique_insts as usize,
+        };
+    }
+
     // Pass 1b: resolve struct fields & enum variant payloads (enforcing ADR-006 E0410!).
     for (idx, sd) in ast.structs.iter().enumerate() {
         let Some(&sid) = struct_map.get(&sd.name) else { continue };
@@ -605,7 +629,10 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
                 diags.error("E0124", format!("duplicate field '{}' in struct '{}'", interner.get(fd.name), interner.get(sd.name)), fd.span);
                 continue;
             }
-            let fty = resolve_type_ast(ast, fd.ty, interner, &mut types, &struct_map, &enum_map, diags);
+            let mut fty = resolve_type_ast(ast, fd.ty, interner, &mut types, &struct_map, &enum_map, diags);
+            if let Some(ov) = fd.width_override {
+                fty = apply_width_override(&types, interner, diags, fty, ov, fd.span);
+            }
             if types.flags(fty).has(TypeFlags::IS_NON_ESCAPING) {
                 diags.error(
                     "E0410",
@@ -613,7 +640,7 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
                     fd.span,
                 );
             }
-            fields.push(FieldDef { name: fd.name, name_str: interner.get(fd.name).to_owned(), ty: fty, span: fd.span });
+            fields.push(FieldDef { name: fd.name, name_str: interner.get(fd.name).to_owned(), ty: fty, default: fd.default, span: fd.span });
         }
         structs[sid.0 as usize].fields = fields;
     }
@@ -764,6 +791,53 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
         }
     }
 
+    // ADR-017 §10: methods declared directly inside `struct Name:` (not only via a
+    // separate `impl Name:` block). Same signature-collection logic as above.
+    for sd in &ast.structs {
+        let Some(&sid) = struct_map.get(&sd.name) else { continue };
+        let tname = interner.get(sd.name);
+        let target_ty = structs[sid.0 as usize].ty_id;
+        for mdecl in &sd.methods {
+            let mname = interner.get(mdecl.name);
+            let id = FuncId(all_decls.len() as u32);
+            let mangled = format!("{tname}__{mname}");
+            let mut params = Vec::with_capacity(mdecl.params.len());
+            for p in &mdecl.params {
+                let mode = match p.mode {
+                    ParamPass::Let => ParamMode::Let,
+                    ParamPass::Inout => ParamMode::Inout,
+                    ParamPass::Sink => ParamMode::Sink,
+                };
+                let ty = resolve_type_ast(ast, p.ty, interner, &mut types, &struct_map, &enum_map, diags);
+                params.push((mode, ty));
+            }
+            let ret = match mdecl.ret {
+                Some(r) => resolve_type_ast(ast, r, interner, &mut types, &struct_map, &enum_map, diags),
+                None => TypeInterner::UNIT,
+            };
+            if mname == "drop" {
+                let ok_sig = params.len() == 1
+                    && params[0].0 == ParamMode::Inout
+                    && params[0].1 == target_ty
+                    && ret == TypeInterner::UNIT;
+                if !ok_sig {
+                    diags.error(
+                        "E0185",
+                        format!("`drop` on '{tname}' must have signature `fn drop(inout self)`"),
+                        mdecl.span,
+                    );
+                } else {
+                    structs[sid.0 as usize].drop_fn = Some(id);
+                }
+            }
+            let sig = FnSig { id, is_extern_c: false, params, ret };
+            if struct_methods.insert((sid, mdecl.name), sig).is_some() {
+                diags.error("E0428", format!("duplicate method '{mname}' on '{tname}'"), mdecl.span);
+            }
+            all_decls.push((mangled, mdecl, Some(target_ty)));
+        }
+    }
+
     // Pass 1e: initialize non-cyclic aggregate flags (incorporating `drop_fn`) & fixed-point propagate.
     for i in 0..n_structs {
         if color[i] == 2 {
@@ -889,7 +963,8 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
             moved: HashSet::new(),
             in_unsafe: false,
             loop_depth: 0,
-            temp_counter: 0,
+            temp_name,
+            params: &sig.params,
         };
         let mut hir_params = Vec::with_capacity(decl.params.len());
         for (p, (mode, ty)) in decl.params.iter().zip(sig.params.iter()) {
@@ -1040,6 +1115,9 @@ fn reject_non_c_abi_type(
     diags: &mut DiagSink,
 ) {
     match types.kind(ty) {
+        TypeKind::Struct(_) if Some(ty) == types.string || Some(ty) == types.ints => {
+            diags.error("E0099", format!("{} cannot cross an extern C boundary", types.display(ty)), span);
+        }
         TypeKind::Slice { .. } => {
             diags.error(
                 "E0099",
@@ -1109,18 +1187,11 @@ fn resolve_type_ast(
         }
         TypeAstKind::GrowArray { elem } => {
             let elem_ty = resolve_type_ast(ast, elem, interner, types, struct_map, enum_map, diags);
-            // ADR-017 §9/§25 Phase C: growable arrays type-check but have no backing
-            // allocator/`add`/`remove`/`clear` codegen yet.
-            diags.error(
-                "E0412",
-                format!(
-                    "growable array type {}[] is not yet implemented (ADR-017 Phase C: growable arrays); use a fixed-size array {}[N] instead",
-                    types.display(elem_ty),
-                    types.display(elem_ty)
-                ),
-                t.span,
-            );
-            types.intern(TypeKind::GrowArray { elem: elem_ty })
+            if let (TypeInterner::I32, Some(ty)) = (elem_ty, types.ints) {
+                return ty;
+            }
+            diags.error("E0412", "only int[] growable arrays are supported", t.span);
+            TypeInterner::ERROR
         }
         TypeAstKind::GenericApp { name, .. } => {
             diags.error(
@@ -1218,7 +1289,8 @@ struct FnChecker<'a> {
     moved: HashSet<LocalId>,
     in_unsafe: bool,
     loop_depth: u32,
-    temp_counter: u32,
+    temp_name: Symbol,
+    params: &'a [(ParamMode, TypeId)],
 }
 
 impl<'a> FnChecker<'a> {
@@ -1687,6 +1759,15 @@ impl<'a> FnChecker<'a> {
                     }
 
                     let rhs_hir = self.check_expr(*value, Some(cur_ty));
+                    self.check_move_transfer(&rhs_hir, "assignment");
+                    if !fields.is_empty() && self.types.flags(cur_ty).has(TypeFlags::NEEDS_DROP) {
+                        if !self.initialized.contains(&lid) {
+                            self.diags.error("E0381", "initialize the owner before replacing a field", st.span);
+                        }
+                        if self.moved.contains(&lid) {
+                            self.diags.error("E0401", "cannot replace a field of a moved value", st.span);
+                        }
+                    }
                     let final_val = match op {
                         AssignOp::Assign => {
                             self.expect_ty(cur_ty, rhs_hir.ty, rhs_hir.span);
@@ -1799,7 +1880,14 @@ impl<'a> FnChecker<'a> {
                     if e.ty == TypeInterner::NEVER {
                         diverged = true;
                     }
-                    stmts.push(HirStmt::Expr(e));
+                    if self.types.flags(e.ty).has(TypeFlags::NEEDS_DROP)
+                        && !matches!(e.kind, HirExprKind::Local(_) | HirExprKind::Field { .. } | HirExprKind::Index { .. })
+                    {
+                        // Discarded owned results such as input() still need Drop.
+                        self.temp(e, &mut stmts);
+                    } else {
+                        stmts.push(HirStmt::Expr(e));
+                    }
                 }
                 StmtKind::Return(val_opt) => {
                     let val_hir = val_opt.map(|eid| {
@@ -1861,6 +1949,75 @@ impl<'a> FnChecker<'a> {
 
         self.scopes.pop();
         HirBlock { stmts, tail, ty }
+    }
+
+    fn check_expr_struct_lit_fields(&mut self, sid: StructId, fields: &[FieldInit], sp: Span) -> HirExpr {
+        let sdef = &self.structs[sid.0 as usize];
+        let mut ordered: Vec<Option<HirExpr>> = vec![None; sdef.fields.len()];
+        for fi in fields {
+            if let Some((idx, fdef)) = sdef.fields.iter().enumerate().find(|(_, f)| f.name == fi.name) {
+                if ordered[idx].is_some() {
+                    self.diags.error(
+                        "E0062",
+                        format!("field '{}' specified more than once", fdef.name_str),
+                        fi.span,
+                    );
+                }
+                let val = self.check_expr(fi.expr, Some(fdef.ty));
+                self.expect_ty(fdef.ty, val.ty, fi.span);
+                let val = self.own_string(val);
+                self.check_move_transfer(&val, "struct field");
+                ordered[idx] = Some(val);
+            } else {
+                self.diags.error(
+                    "E0560",
+                    format!(
+                        "struct '{}' has no field '{}'",
+                        sdef.name_str,
+                        self.interner.get(fi.name)
+                    ),
+                    fi.span,
+                );
+            }
+        }
+        let mut out_fields = Vec::with_capacity(sdef.fields.len());
+        for (idx, slot) in ordered.into_iter().enumerate() {
+            if let Some(expr) = slot {
+                out_fields.push(expr);
+            } else if let Some(default_eid) = sdef.fields[idx].default {
+                // ADR-017 §10: a field omitted from the initializer falls back
+                // to its declared default (`int health = 100`).
+                let fty = sdef.fields[idx].ty;
+                let val = self.check_expr(default_eid, Some(fty));
+                self.expect_ty(fty, val.ty, sp);
+                let val = self.own_string(val);
+                self.check_move_transfer(&val, "field default");
+                out_fields.push(val);
+            } else {
+                self.diags.error(
+                    "E0063",
+                    format!(
+                        "missing field '{}' in initializer of '{}'",
+                        sdef.fields[idx].name_str, sdef.name_str
+                    ),
+                    sp,
+                );
+                out_fields.push(HirExpr {
+                    kind: HirExprKind::Error,
+                    ty: sdef.fields[idx].ty,
+                    span: sp,
+                });
+            }
+        }
+        let sdef = &self.structs[sid.0 as usize];
+        HirExpr {
+            kind: HirExprKind::StructLit {
+                struct_id: sid,
+                fields: out_fields,
+            },
+            ty: sdef.ty_id,
+            span: sp,
+        }
     }
 
     fn check_expr(&mut self, eid: ExprId, expected: Option<TypeId>) -> HirExpr {
@@ -1929,17 +2086,7 @@ impl<'a> FnChecker<'a> {
             ExprKind::StrLit(sym) => {
                 let raw = self.interner.get(*sym);
                 match artha_syntax::lexer::decode_str_literal(raw) {
-                    Ok(bytes) => {
-                        let u8_ptr = self.types.intern(TypeKind::RawPtr {
-                            mutable: false,
-                            inner: TypeInterner::U8,
-                        });
-                        HirExpr {
-                            kind: HirExprKind::StrLit(bytes),
-                            ty: u8_ptr,
-                            span: sp,
-                        }
-                    }
+                    Ok(bytes) => self.bytes(bytes, expected, sp),
                     Err(msg) => {
                         self.diags.error("E0009", msg, sp);
                         HirExpr {
@@ -1951,32 +2098,17 @@ impl<'a> FnChecker<'a> {
                 }
             }
             ExprKind::InterpStr(parts) => {
-                // ADR-017 §16/§25 Phase C: string interpolation with dynamic `{expr}`
-                // parts needs the owned `str{ptr,len,cap}` runtime, which is not yet
-                // built. Literal-only interpolated strings (no dynamic parts) still
-                // work today, lowering to a plain byte string exactly like `StrLit`.
-                let mut has_expr = false;
                 let mut bytes = Vec::new();
                 for part in parts {
                     match part {
                         InterpPart::Lit(b) => bytes.extend_from_slice(b),
-                        InterpPart::Expr(eid) => {
-                            has_expr = true;
-                            let _ = self.check_expr(*eid, None);
+                        InterpPart::Expr(_) => {
+                            self.diags.error("E0412", "interpolation is currently supported only inside output(...)", sp);
+                            return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
                         }
                     }
                 }
-                if has_expr {
-                    self.diags.error(
-                        "E0412",
-                        "string interpolation with `{expr}` parts is not yet implemented (ADR-017 Phase C: owned `str` runtime); use literal text or `artha.core` string concatenation instead",
-                        sp,
-                    );
-                    HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp }
-                } else {
-                    let u8_ptr = self.types.intern(TypeKind::RawPtr { mutable: false, inner: TypeInterner::U8 });
-                    HirExpr { kind: HirExprKind::StrLit(bytes), ty: u8_ptr, span: sp }
-                }
+                self.bytes(bytes, expected, sp)
             }
             ExprKind::MapLit(pairs) => {
                 // ADR-017 §17/§25 Phase C: `Map[K, V]` is not implemented yet.
@@ -2050,61 +2182,7 @@ impl<'a> FnChecker<'a> {
                         span: sp,
                     };
                 };
-                let sdef = &self.structs[sid.0 as usize];
-                let mut ordered: Vec<Option<HirExpr>> = vec![None; sdef.fields.len()];
-                for fi in fields {
-                    if let Some((idx, fdef)) = sdef.fields.iter().enumerate().find(|(_, f)| f.name == fi.name) {
-                        if ordered[idx].is_some() {
-                            self.diags.error(
-                                "E0062",
-                                format!("field '{}' specified more than once", fdef.name_str),
-                                fi.span,
-                            );
-                        }
-                        let val = self.check_expr(fi.expr, Some(fdef.ty));
-                        self.expect_ty(fdef.ty, val.ty, fi.span);
-                        self.check_move_transfer(&val, "struct field");
-                        ordered[idx] = Some(val);
-                    } else {
-                        self.diags.error(
-                            "E0560",
-                            format!(
-                                "struct '{}' has no field '{}'",
-                                sdef.name_str,
-                                self.interner.get(fi.name)
-                            ),
-                            fi.span,
-                        );
-                    }
-                }
-                let mut out_fields = Vec::with_capacity(sdef.fields.len());
-                for (idx, slot) in ordered.into_iter().enumerate() {
-                    if let Some(expr) = slot {
-                        out_fields.push(expr);
-                    } else {
-                        self.diags.error(
-                            "E0063",
-                            format!(
-                                "missing field '{}' in initializer of '{}'",
-                                sdef.fields[idx].name_str, sdef.name_str
-                            ),
-                            sp,
-                        );
-                        out_fields.push(HirExpr {
-                            kind: HirExprKind::Error,
-                            ty: sdef.fields[idx].ty,
-                            span: sp,
-                        });
-                    }
-                }
-                HirExpr {
-                    kind: HirExprKind::StructLit {
-                        struct_id: sid,
-                        fields: out_fields,
-                    },
-                    ty: sdef.ty_id,
-                    span: sp,
-                }
+                self.check_expr_struct_lit_fields(sid, fields, sp)
             }
             ExprKind::Field { base, field } => {
                 // Unit enum variant syntax: `Enum.Variant`
@@ -2141,6 +2219,9 @@ impl<'a> FnChecker<'a> {
                     }
                 }
                 let b = self.check_expr(*base, None);
+                if Some(b.ty) == self.types.ints && self.interner.get(*field) == "length" {
+                    return self.builtin("$length", vec![b], sp);
+                }
                 if let TypeKind::Struct(sid) = self.types.kind(b.ty).clone() {
                     let sdef = &self.structs[sid.0 as usize];
                     if let Some((fidx, fd)) = sdef.fields.iter().enumerate().find(|(_, f)| f.name == *field) {
@@ -2259,11 +2340,7 @@ impl<'a> FnChecker<'a> {
                         }
                     }
                     UnaryOp::Move => {
-                        if let HirExprKind::Local(lid) = inner.kind {
-                            if !self.types.flags(inner.ty).has(TypeFlags::IS_COPY) {
-                                self.moved.insert(lid);
-                            }
-                        }
+                        self.record_move(&inner);
                         let ty = inner.ty;
                         HirExpr {
                             kind: HirExprKind::Unary { op: UnaryOp::Move, expr: Box::new(inner) },
@@ -2358,6 +2435,9 @@ impl<'a> FnChecker<'a> {
                 }
             }
             ExprKind::ArrayLit(elems) => {
+                if expected.is_some() && expected == self.types.ints {
+                    return self.int_array(elems, sp);
+                }
                 let elem_hint = expected.and_then(|t| match self.types.kind(t) {
                     TypeKind::Array { elem, .. } => Some(*elem),
                     _ => None,
@@ -2370,6 +2450,9 @@ impl<'a> FnChecker<'a> {
                         elem_ty = Some(he.ty);
                     } else {
                         self.expect_ty(elem_ty.unwrap(), he.ty, he.span);
+                    }
+                    if self.types.flags(he.ty).has(TypeFlags::NEEDS_DROP) {
+                        self.diags.error("E0099", "fixed arrays of owning elements require array drop support", he.span);
                     }
                     h_elems.push(he);
                 }
@@ -2400,6 +2483,9 @@ impl<'a> FnChecker<'a> {
                 });
                 let val_h = self.check_expr(*value, elem_hint);
                 let ety = val_h.ty;
+                if self.types.flags(ety).has(TypeFlags::NEEDS_DROP) {
+                    self.diags.error("E0099", "cannot repeat an owning element in a fixed array", val_h.span);
+                }
                 let mut h_elems = Vec::with_capacity(*len as usize);
                 for _ in 0..*len {
                     h_elems.push(val_h.clone());
@@ -2420,6 +2506,9 @@ impl<'a> FnChecker<'a> {
                         format!("array index must be integer, found {}", self.types.display(idx.ty)),
                         idx.span,
                     );
+                }
+                if Some(b.ty) == self.types.ints {
+                    return self.builtin("$get", vec![b, idx], sp);
                 }
                 if let TypeKind::Array { elem, len } = self.types.kind(b.ty).clone() {
                     HirExpr {
@@ -2615,21 +2704,11 @@ impl<'a> FnChecker<'a> {
                     let val = if cname == "size_of" { lay.size } else { lay.align };
                     return HirExpr { kind: HirExprKind::IntLit(val as u128), ty: TypeInterner::USIZE, span: sp };
                 }
-                // ADR-017 §3: `output(...)` is the standard-prelude I/O function (space-separated
-                // args, trailing newline). It parses as an ordinary `Call` and lowers via this
-                // built-in intrinsic (zero unsafe, zero heap alloc) rather than a special parser
-                // statement, exactly as the spec requires. The legacy `print`/`println` names are
-                // kept recognized for one release to ease migration, but `output` is preferred.
-                if (cname == "output" || cname == "print" || cname == "println") && !self.fns.contains_key(callee) {
-                    let h_args: Vec<HirExpr> = args.iter().map(|a| self.check_expr(a.expr, None)).collect();
-                    return HirExpr {
-                        kind: HirExprKind::Print {
-                            args: h_args,
-                            newline: cname != "print",
-                        },
-                        ty: TypeInterner::UNIT,
-                        span: sp,
-                    };
+                if matches!(cname, "input" | "output") && !self.fns.contains_key(callee) {
+                    if !type_args.is_empty() {
+                        self.diags.error("E0107", format!("{cname} does not take type arguments"), sp);
+                    }
+                    return if cname == "input" { self.input(args, sp) } else { self.output(args, sp) };
                 }
                 if (cname == "addr_of" || cname == "addr_of_mut") && !self.fns.contains_key(callee) {
                     let want_mut = cname == "addr_of_mut";
@@ -2654,6 +2733,13 @@ impl<'a> FnChecker<'a> {
                     }
                     self.diags.error("E0308", format!("`{cname}` requires a local variable"), sp);
                     return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                }
+                // `Name()` (no fields named) for a struct whose fields all have
+                // defaults is sugar for `Name(...)` with every field defaulted.
+                if args.is_empty() && !self.fns.contains_key(callee) {
+                    if let Some(&sid) = self.struct_map.get(callee) {
+                        return self.check_expr_struct_lit_fields(sid, &[], sp);
+                    }
                 }
                 let Some(sig) = self.fns.get(callee).cloned() else {
                     self.diags.error(
@@ -2871,7 +2957,6 @@ impl<'a> FnChecker<'a> {
                 self.scopes.push(HashMap::new());
                 let v_lid = self.add_local(*var, idx_ty, true, false, sp);
                 self.initialized.insert(v_lid);
-                self.temp_counter += 1;
                 let end_lid = self.add_local(*var, idx_ty, false, false, sp);
                 if let Some(sc) = self.scopes.last_mut() {
                     sc.insert(*var, v_lid);
@@ -2959,7 +3044,8 @@ impl<'a> FnChecker<'a> {
                         let idx_ty = subject.ty;
                         let start_hir = HirExpr { kind: HirExprKind::IntLit(0), ty: idx_ty, span: sp };
                         self.build_ranged_for(*var, start_hir, subject, None, true, *body, sp)
-                    } else if matches!(self.types.kind(subject.ty), TypeKind::Array { .. } | TypeKind::Slice { .. }) {
+                    } else if Some(subject.ty) == self.types.ints
+                        || matches!(self.types.kind(subject.ty), TypeKind::Array { .. } | TypeKind::Slice { .. }) {
                         self.build_collection_for(*var, subject, *body, sp)
                     } else if subject.ty != TypeInterner::ERROR {
                         self.diags.error(
@@ -3120,20 +3206,29 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// Desugars `for item in (collection):` (ADR-017 §8) into an index-based loop
-    /// over a fixed-size array or non-escaping slice. Each element is read (not
-    /// moved) via `Index`/`SliceIndex`; growable-array/`Map` iteration is deferred
-    /// to Phase C alongside those collection types.
+    /// Iterate fixed arrays and slices by value. A growable array stays
+    /// borrowed for the loop so there is only one owner of its allocation.
     fn build_collection_for(&mut self, var: Symbol, subject: HirExpr, body: BlockId, sp: Span) -> HirExpr {
         let subj_ty = subject.ty;
+        let growable = Some(subj_ty) == self.types.ints;
         let elem_ty = match self.types.kind(subj_ty).clone() {
+            _ if growable => TypeInterner::I32,
             TypeKind::Array { elem, .. } => elem,
             TypeKind::Slice { elem, .. } => elem,
             _ => unreachable!("caller only invokes build_collection_for for Array/Slice"),
         };
 
         self.scopes.push(HashMap::new());
-        let subj_lid = self.add_local(var, subj_ty, false, false, sp);
+        let borrowed = match subject.kind {
+            HirExprKind::Local(id) if growable => Some(id),
+            HirExprKind::Field { .. } if growable => {
+                self.diags.error("E0412", "growable array iteration requires a local array", sp);
+                self.scopes.pop();
+                return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+            }
+            _ => None,
+        };
+        let subj_lid = borrowed.unwrap_or_else(|| self.add_local(var, subj_ty, false, false, sp));
         self.initialized.insert(subj_lid);
         let idx_lid = self.add_local(var, TypeInterner::I32, true, false, sp);
         self.initialized.insert(idx_lid);
@@ -3146,6 +3241,7 @@ impl<'a> FnChecker<'a> {
         let subj_local_ref = HirExpr { kind: HirExprKind::Local(subj_lid), ty: subj_ty, span: sp };
         let idx_local_ref = HirExpr { kind: HirExprKind::Local(idx_lid), ty: TypeInterner::I32, span: sp };
         let len_expr = match self.types.kind(subj_ty).clone() {
+            _ if growable => self.builtin("$length", vec![subj_local_ref.clone()], sp),
             TypeKind::Array { len, .. } => HirExpr { kind: HirExprKind::IntLit(len as u128), ty: TypeInterner::I32, span: sp },
             TypeKind::Slice { .. } => HirExpr {
                 kind: HirExprKind::SliceLen { slice: Box::new(subj_local_ref.clone()) },
@@ -3155,6 +3251,7 @@ impl<'a> FnChecker<'a> {
             _ => unreachable!(),
         };
         let elem_read = match self.types.kind(subj_ty).clone() {
+            _ if growable => self.builtin("$get", vec![subj_local_ref, idx_local_ref.clone()], sp),
             TypeKind::Array { elem, len } => HirExpr {
                 kind: HirExprKind::Index {
                     base: Box::new(subj_local_ref.clone()),
@@ -3177,14 +3274,21 @@ impl<'a> FnChecker<'a> {
             _ => unreachable!(),
         };
 
+        let mutable = self.locals[subj_lid.0 as usize].mutable;
+        self.locals[subj_lid.0 as usize].mutable = false;
         self.loop_depth += 1;
         let mut loop_body = self.check_block(body, Some(TypeInterner::UNIT));
         self.loop_depth -= 1;
+        self.locals[subj_lid.0 as usize].mutable = mutable;
+        if growable && self.moved.contains(&subj_lid) {
+            self.diags.error("E0412", "cannot move an array while iterating it", sp);
+        }
         loop_body.stmts.insert(
             0,
             HirStmt::Assign { local: item_lid, field_path: Vec::new(), index: None, value: elem_read, span: sp },
         );
-        loop_body.stmts.push(HirStmt::Assign {
+        // Advance the hidden index before user code so continue makes progress.
+        loop_body.stmts.insert(1, HirStmt::Assign {
             local: idx_lid,
             field_path: Vec::new(),
             index: None,
@@ -3205,17 +3309,23 @@ impl<'a> FnChecker<'a> {
             span: sp,
         };
         self.scopes.pop();
+        let mut stmts = Vec::new();
+        if borrowed.is_none() {
+            stmts.push(HirStmt::Let { local: subj_lid, init: subject, span: sp });
+        }
+        stmts.push(HirStmt::Let {
+            local: idx_lid,
+            init: HirExpr { kind: HirExprKind::IntLit(0), ty: TypeInterner::I32, span: sp },
+            span: sp,
+        });
+        stmts.push(HirStmt::Expr(HirExpr {
+            kind: HirExprKind::While { cond: Box::new(cond), body: loop_body },
+            ty: TypeInterner::UNIT,
+            span: sp,
+        }));
         HirExpr {
             kind: HirExprKind::Block(HirBlock {
-                stmts: vec![
-                    HirStmt::Let { local: subj_lid, init: subject, span: sp },
-                    HirStmt::Let { local: idx_lid, init: HirExpr { kind: HirExprKind::IntLit(0), ty: TypeInterner::I32, span: sp }, span: sp },
-                    HirStmt::Expr(HirExpr {
-                        kind: HirExprKind::While { cond: Box::new(cond), body: loop_body },
-                        ty: TypeInterner::UNIT,
-                        span: sp,
-                    }),
-                ],
+                stmts,
                 tail: None,
                 ty: TypeInterner::UNIT,
             }),
@@ -3251,6 +3361,9 @@ impl<'a> FnChecker<'a> {
                 lhs.ty
             }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                if Some(lhs.ty) == self.types.string || Some(lhs.ty) == self.types.ints {
+                    self.diags.error("E0369", format!("comparison is not implemented for {}", self.types.display(lhs.ty)), sp);
+                }
                 TypeInterner::BOOL
             }
             BinOp::And | BinOp::Or => {
@@ -3266,6 +3379,24 @@ impl<'a> FnChecker<'a> {
             },
             ty,
             span: sp,
+        }
+    }
+
+    fn record_move(&mut self, expr: &HirExpr) {
+        if self.types.flags(expr.ty).has(TypeFlags::IS_COPY) {
+            return;
+        }
+        match expr.kind {
+            HirExprKind::Local(lid) => {
+                if matches!(self.params.get(lid.0 as usize), Some((ParamMode::Let | ParamMode::Inout, _))) {
+                    self.diags.error("E0401", "cannot move a borrowed parameter", expr.span);
+                }
+                self.moved.insert(lid);
+            }
+            HirExprKind::Field { .. } | HirExprKind::Index { .. } | HirExprKind::SliceIndex { .. } => {
+                self.diags.error("E0401", "cannot move an owned value out of a field or index", expr.span);
+            }
+            _ => {}
         }
     }
 
@@ -3395,9 +3526,6 @@ impl<'a> FnChecker<'a> {
                     }
                     let_locals.insert(lid);
                 }
-                if actual_move && !self.types.flags(e.ty).has(TypeFlags::IS_COPY) {
-                    self.moved.insert(lid);
-                }
             } else if expected_mode == ParamMode::Inout {
                 self.diags.error(
                     "E0412",
@@ -3407,6 +3535,7 @@ impl<'a> FnChecker<'a> {
             }
 
             let final_expr = if actual_move {
+                self.record_move(&e);
                 let ety = e.ty;
                 HirExpr {
                     kind: HirExprKind::Unary {

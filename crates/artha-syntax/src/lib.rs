@@ -41,6 +41,7 @@ pub struct Interner {
     bytes: String,
     spans: Vec<(u32, u32)>,
     map: HashMap<String, Symbol>,
+    parsing_builtin: bool,
 }
 
 impl Interner {
@@ -48,7 +49,20 @@ impl Interner {
         Self::default()
     }
 
+    pub fn lookup(&self, name: &str) -> Option<Symbol> {
+        self.map.get(name).copied()
+    }
+
     pub fn intern(&mut self, s: &str) -> Symbol {
+        // Private prelude symbols cannot be spelled by user code, even in
+        // interpolation expressions or when importing a same-named module.
+        let private;
+        let s = if self.parsing_builtin && s.starts_with("__") {
+            private = format!("${}", &s[2..]);
+            &private[..]
+        } else {
+            s
+        };
         if let Some(&sym) = self.map.get(s) {
             return sym;
         }

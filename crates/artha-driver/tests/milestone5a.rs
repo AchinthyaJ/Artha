@@ -39,9 +39,8 @@ fn compile_and_run(name: &str, src: &str, opt: OptLevel) -> Result<std::process:
 #[test]
 fn safe_println_formats_all_primitives() {
     let src = r#"fn int main():
-    println("hi", -42, 1234567890123i64, 99u64, 1.5f32, 2.25, true, false)
-    print("a", "b")
-    println()
+    output("hi", -42, 1234567890123i64, 99u64, 1.5f32, 2.25, true, false)
+    output("a", "b")
     return 0
 "#;
     let out = compile_and_run("println", src, OptLevel::ReleaseO2).expect("compile failed");
@@ -103,7 +102,7 @@ fn fixed_arrays_insertion_sort_and_bounds_traps() {
     for k in (n):
         if(arr[k] != k):
             return 1
-    println("sorted", n, arr[0], arr[9])
+    output("sorted", n, arr[0], arr[9])
     return 0
 "#;
     let out = compile_and_run("sort", sort_src, OptLevel::ReleaseO2).expect("sort compile failed");

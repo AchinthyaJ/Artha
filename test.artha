@@ -1,0 +1,35 @@
+import artha.core
+
+struct Player:
+    str name
+    int level = 1
+    int experience = 0
+    int health:i16 = 100
+
+    fn gain_xp(inout self, int amount):
+        self.experience += amount
+
+        while(self.experience >= 100):
+            self.experience -= 100
+            self.level++
+
+            output("Level up! Level {self.level}")
+
+    fn display(self):
+        output("----- Player Stats -----")
+        output("Name: {self.name}")
+        output("Level: {self.level}")
+        output("Health: {self.health}")
+        output("XP: {self.experience}/100")
+
+fn main():
+    str name = input("Enter player name: ")
+
+    Player player = Player(name: name)
+
+    int[] rewards = [25, 50, 75, 100]
+
+    for reward in (rewards):
+        player.gain_xp(reward)
+
+    player.display()

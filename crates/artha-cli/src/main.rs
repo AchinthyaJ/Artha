@@ -140,7 +140,10 @@ fn main() {
             }
             emit_timings(&timings, want_timings, want_json);
             if run_after {
-                match Command::new(&res.binary_path).status() {
+                // A bare filename searches PATH (e.g. /usr/bin/test). Always
+                // run the binary we just linked, even for "arthac test.artha --run".
+                let executable = PathBuf::from(".").join(&res.binary_path);
+                match Command::new(executable).status() {
                     Ok(st) => std::process::exit(st.code().unwrap_or(1)),
                     Err(e) => {
                         eprintln!("error: failed to run '{}': {e}", res.binary_path.display());

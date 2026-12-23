@@ -265,6 +265,7 @@ mod tests {
                     name: Symbol(100 + i as u32),
                     name_str: n.to_owned(),
                     ty: t,
+                    default: None,
                     span: Span::default(),
                 })
                 .collect(),

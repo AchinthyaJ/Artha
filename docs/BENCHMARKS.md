@@ -1,6 +1,7 @@
 # Benchmarking Methodology (`BENCHMARKS.md`)
 
 > **Status:** **`ACCEPTED` (ADR-015)** dual-track methodology. `benchmarks/run.py`, `benchmarks/gen_multimod.py`, and workloads **B1** (`b1_nbody_primes`), **B2** (10 KLOC generator), **B6** (`b6_datastructs`), and **B9** (`b9_voxel_bench`) are **`IMPLEMENTED`**; B3, B4, B5, B7, B8 remain `PROPOSED`.
+> **Compatibility check, December 23, 2026** · [All five Artha inputs](STATUS.md#performance-and-milestone-readiness) failed to compile with `E0014` after the v0.2 syntax migration. The `IMPLEMENTED` label above describes the harness and source availability. Fresh performance comparisons require migrated inputs and renewed checksum parity.
 > Cross-references: [PERFORMANCE.md](PERFORMANCE.md), [CODEGEN.md](CODEGEN.md), [TESTING.md](TESTING.md), [DECISIONS.md](DECISIONS.md).
 
 ---

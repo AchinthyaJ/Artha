@@ -4,6 +4,13 @@
 > - **Currently `IMPLEMENTED` on `main` (`3312160`, pre-`ADR-017` migration):** scalars, structs (`#[repr(C)]`/`#[repr(artha)]`), `extern "C"`, `const`/mutable vars, `if`/`elif`/`else`, `while`/`loop`/`for..in`, `print`/`println`, `Dev` overflow/shift traps, fixed arrays `[T; N]`, `enum` + exhaustive `match`, non-escaping `Slice[T]`/`MutSlice[T]`, `unsafe` raw pointers, saturating `float as int`, inherent `impl` methods, deterministic `Drop` + explicit `move` (`E0401`), demand-driven deduplicated generics (`[T]`/`::[T]`, `impl[T]`, `size_of`/`align_of`), multi-file `import`, minimal `stdlib/`, parallel multi-CGU LLVM 23 codegen, and bidirectional SysV AMD64 C interop.
 > - **Newly `ACCEPTED` (`ADR-017`, migrating in Phase B/C):** type-first `int x = 10` / `int x:i8 = 10` overrides, `fn add(int a, int b):` (inferred return) / `fn int add(...)`, `output()`/`input()`, `if(cond):`/`while(cond):`, unified `for i in (n, i += 2):` (replacing `..`/`..=`), `int[5]`/`int[]`/`int[16][16][16]`, methods inside `struct`, `match(x): case ...: default:`, `import artha.* as alias`, `str` interpolation, `Map`/`Set`, `interface`/`implements`, `try`, `type` aliases, and human-readable diagnostics (`--verbose-errors`, `--diagnostics-json`).
 
+### Hosted ADR-017 subset (`IMPLEMENTED`, ADR-018)
+
+- `input()` and `input(prompt)` return owned UTF-8 `str`. The prompt is flushed without adding a newline. Input consumes one line, strips LF or CRLF, and returns the remaining bytes at EOF. Immediate EOF yields an empty string. Invalid UTF-8 aborts.
+- `output("XP: {self.experience}/100")` evaluates embedded expressions once, left to right. Only separate arguments get spaces. Each call ends with a newline. Building a standalone interpolated string is `DEFERRED`.
+- An `int[]` annotation gives a list literal growable storage. `add`, `clear`, `contains`, `.length`, checked reads and iteration over a local array work. Moving or mutating the array during iteration is rejected. Other element types, indexed writes and `remove` are `DEFERRED`.
+- Run [the player example](../tests/run/player.artha) with `cargo run -p artha-cli -- tests/run/player.artha --run --verify-ir -o target/player`. For bare output filenames, `--run` executes the newly linked file in the working directory.
+
 ---
 
 ## 0. Artha v0.2 Grammar Summary (`ACCEPTED`, ADR-017)

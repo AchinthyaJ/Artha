@@ -1,0 +1,57 @@
+extern "C":
+    fn *mut u8 realloc(*mut u8 ptr, usize size)
+    fn free(*mut u8 ptr)
+    fn abort()
+
+struct __Ints:
+    *mut int __data
+    usize __len
+    usize __cap
+
+    fn add(inout self, int value):
+        // SAFETY: the array uniquely owns its allocation. Limit length to
+        // i32::MAX so loop indices and byte sizes fit on x86-64.
+        unsafe:
+            if(self.__len == 2147483647usize):
+                abort()
+            if(self.__len == self.__cap):
+                usize cap = 4usize
+                if(self.__cap != 0usize):
+                    cap = self.__cap * 2usize
+                ptr = realloc(self.__data as *mut u8, cap * size_of::[int]())
+                if(ptr.is_null()):
+                    abort()
+                self.__data = ptr as *mut int
+                self.__cap = cap
+            *(self.__data.add(self.__len)) = value
+        self.__len += 1usize
+
+    fn clear(inout self):
+        self.__len = 0usize
+
+    fn bool contains(self, int value):
+        for i in (self.__len as int):
+            if(__get(self, i) == value):
+                return true
+        return false
+
+    fn drop(inout self):
+        // SAFETY: free accepts null and this is the unique owner.
+        unsafe:
+            free(self.__data as *mut u8)
+
+fn __Ints __empty():
+    return __Ints(__data: 0 as *mut int, __len: 0usize, __cap: 0usize)
+
+fn int __length(__Ints xs):
+    return xs.__len as int
+
+fn int __get(__Ints xs, int i):
+    // SAFETY: both bounds are checked before reading initialized storage.
+    unsafe:
+        if(i < 0 or (i as usize) >= xs.__len):
+            abort()
+        return *(xs.__data.add(i as usize))
+
+fn __push(inout __Ints xs, int value):
+    xs.add(value)

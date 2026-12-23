@@ -26,6 +26,8 @@
 | `f32` / `f64` | 4 / 8 | 4 / 8 | `float` / `double` |
 | `char` | 4 | 4 | `uint32_t` (valid Unicode scalar) |
 | `*const T`, `*mut T`, `fn(...)`, `Box[T]`, `NonNull[T]` | 8 | 8 | `T*` / fn ptr |
+| `str` (`IMPLEMENTED`, ADR-018) | 24 | 8 | Private immutable bytes pointer, byte length and nullable owner pointer |
+| `int[]` (`IMPLEMENTED`, ADR-018) | 24 | 8 | Private data pointer, element count and capacity |
 | `Str`, `Slice[T]`, `MutSlice[T]` (non-escaping views!) | 16 | 8 | `{ T* ptr; size_t len; }` (pass as 2 regs internally; wrap in `#[repr(C)]` struct for C!) |
 
 *(No safe stored `&T`/`&mut T` reference types exist under `ADR-006` Option B.)*

@@ -770,7 +770,7 @@ pub fn decode_char_literal(raw: &str) -> Result<char, String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RawInterpPart {
     Lit(Vec<u8>),
-    Expr(String),
+    Expr(std::ops::Range<usize>),
 }
 
 /// Splits a raw quoted string literal into literal segments and `{expr}` chunks.
@@ -831,11 +831,14 @@ pub fn split_interp_str(raw: &str) -> Result<Option<Vec<RawInterpPart>>, String>
             if depth != 0 {
                 return Err("unclosed `{` in string interpolation (use `{{` for a literal brace)".to_owned());
             }
-            let expr_src = inner[start..i].trim().to_owned();
+            let untrimmed = &inner[start..i];
+            let expr_src = untrimmed.trim();
             if expr_src.is_empty() {
                 return Err("empty `{}` in string interpolation".to_owned());
             }
-            parts.push(RawInterpPart::Expr(expr_src));
+            // Include the opening quote and skip whitespace after the brace.
+            let offset = 1 + start + untrimmed.len() - untrimmed.trim_start().len();
+            parts.push(RawInterpPart::Expr(offset..offset + expr_src.len()));
             i += 1;
         } else {
             lit.push(bytes[i]);

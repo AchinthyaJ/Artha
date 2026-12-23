@@ -1,6 +1,6 @@
 # Memory and Ownership Model (`MEMORY_MODEL.md`)
 
-> **Status:** **`ACCEPTED` (ADR-006 — Option B):** Mutable Value Semantics (MVS) with restricted, non-escaping projections, explicit moves for non-copyable values, deterministic destruction, sound Law-of-Exclusivity aliasing, zero implicit deep copies, and explicit `unsafe` raw pointers. Unchanged under **`ADR-017`** (`str` owned UTF-8 uses proposed `cap == 0` static-literal tagging so string literals stay zero-alloc/freestanding).
+> **Status:** **`ACCEPTED` (ADR-006 — Option B):** Mutable Value Semantics (MVS) with restricted, non-escaping projections, explicit moves for non-copyable values, deterministic destruction, sound Law-of-Exclusivity aliasing, zero implicit deep copies, and explicit `unsafe` raw pointers. See **`ADR-018`** for immutable string handles.
 > Cross-references: [SPEC.md](SPEC.md), [TYPE_SYSTEM.md](TYPE_SYSTEM.md), [IR.md](IR.md), [ABI.md](ABI.md), [DECISIONS.md](DECISIONS.md).
 
 ---
@@ -11,7 +11,7 @@
 |---|---|---|---|---|---|
 | Full Rust NLL / Polonius borrow checker | Heavy | Optimal (`noalias`) | Steep (lifetimes, HRBTs) | Full | Rejected (ADR-006) |
 | Option A: Affine + scoped lexical borrows (`&'a T`) | Fast | Optimal (`noalias`) | Good for views, still needs lifetime syntax | Full | Rejected (ADR-006) |
-| **Option B: MVS + restricted non-escaping projections** | **Hypothesized fastest safe model** (no lifetime params or outlives solver; **unmeasured until benchmarked**) | **Strong potential** (proven `inout` = `noalias`, proven `let` = `readonly`, zero RC/GC) | Clean for values/games/engines; explicit `move`/`inout`; handles needed for graphs | **Full safe memory & data-race safety** | **`ACCEPTED` (ADR-006)** |
+| **Option B: MVS + restricted non-escaping projections** | **Hypothesized fastest safe model** (no lifetime params or outlives solver; **unmeasured until benchmarked**) | **Strong potential** (proven `inout` = `noalias`, proven `let` = `readonly`, no mandatory RC or GC) | Clean for values/games/engines; explicit `move`/`inout`; handles needed for graphs | **Full safe memory & data-race safety** | **`ACCEPTED` (ADR-006)** |
 | ARC + elision | Moderate | Fails ≤1% MT target | High | Safe (cycle leaks) | Opt-in `Rc[T]`/`Arc[T]` only |
 | Tracing GC | Fast | Unpredictable pauses; breaks OS/game | High | Safe | **Rejected** (ADR-002) |
 | Region / Arena allocation | Minimal | Exceptional for batch/engine allocs | Great for frames/ASTs | Safe when scoped | `PROPOSED` idiom in `alloc` |
@@ -47,6 +47,8 @@ Every parameter has one of three passing conventions (no `&T` or `&mut T` types!
 | **Consuming (sink)** | `fn f(sink x: T)` / `f(move a)` or `f(make())` | Transfers unique ownership into callee; callee drops or returns it | **`noalias` only when unique ownership is proven** |
 
 > **Critical soundness invariant (LLVM `noalias`):** Marking two `let` parameters `noalias` would cause **silent miscompilation** when called as `f(a, a)` if one is read via an indirect pointer alias or compared by address. **Only `inout` parameters** (and `sink` owning pointers) carry LLVM `noalias`! `let` parameters carry `readonly` (and are only `noalias` against `inout` params — already satisfied by exclusivity!).
+
+**`IMPLEMENTED` string field initialization (ADR-018).** In `Player(name: name)` the field receives its own immutable `str` handle. Heap storage stays live until the last handle drops. Literals require no heap allocation. This exception allows field initialization without transferring the original local or implicitly cloning a buffer. Replacing an initialized owned field drops the old value after evaluating the replacement. Growable integer arrays have a single owner and are borrowed during iteration.
 
 ### 2.4 Restricted, Non-Escaping Projections & View Types
 - Non-escaping view types (`Slice[T]`, `MutSlice[T]`, `Str`) and local projection bindings (`let v = arr.as_slice();`, `inout elem = arr[i];`) provide zero-copy access into existing storage.

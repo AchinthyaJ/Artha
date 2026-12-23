@@ -639,6 +639,14 @@ impl<'a> FnLower<'a> {
                                 TypeInterner::UNIT,
                             );
                         } else if field_path.is_empty() {
+                            // An inout parameter borrows live storage. Its caller
+                            // owns the drop flag, but replacement drops the old value here.
+                            if self.f.locals[local.0 as usize].is_inout_ptr
+                                && self.types.flags(value.ty).has(TypeFlags::NEEDS_DROP)
+                            {
+                                let addr = self.emit(InstKind::LocalAddr(*local), value.ty);
+                                self.emit_drop_at_ptr(addr, value.ty);
+                            }
                             if let Some(fid) = self.drop_flags.get(local.0 as usize).copied().flatten() {
                                 let ty = self.f.locals[local.0 as usize].ty;
                                 self.emit_drop_local_if_live(*local, ty, fid, true);
@@ -649,6 +657,15 @@ impl<'a> FnLower<'a> {
                                 self.emit(InstKind::StoreLocal(fid, tv), TypeInterner::UNIT);
                             }
                         } else {
+                            if self.types.flags(value.ty).has(TypeFlags::NEEDS_DROP) {
+                                let root_ty = self.f.locals[local.0 as usize].ty;
+                                let mut addr = self.emit(InstKind::LocalAddr(*local), root_ty);
+                                for &(sid, idx) in field_path {
+                                    let ty = self.structs[sid.0 as usize].fields[idx].ty;
+                                    addr = self.emit(InstKind::FieldAddr(addr, sid, idx), ty);
+                                }
+                                self.emit_drop_at_ptr(addr, value.ty);
+                            }
                             self.emit(
                                 InstKind::StoreField(*local, field_path.clone(), v),
                                 TypeInterner::UNIT,

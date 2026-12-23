@@ -54,7 +54,7 @@ pub fn compile_file(opts: &CompileOptions, timings: &mut Timings) -> Result<Comp
     let mut interner = Interner::new();
     let mut visited = std::collections::HashSet::new();
     let stdlib_roots = discover_stdlib_roots();
-    let ast = load_module_graph(
+    let mut ast = load_module_graph(
         &opts.input,
         &stdlib_roots,
         &mut visited,
@@ -64,6 +64,9 @@ pub fn compile_file(opts: &CompileOptions, timings: &mut Timings) -> Result<Comp
         timings,
         opts.verbose_errors,
     )?;
+    timings.measure("4_prelude", || {
+        load_prelude(&mut ast, &mut sources, &mut interner, &mut diags)
+    })?;
     timings.counters.ast_nodes = ast.node_count();
     if diags.has_errors() {
         return Err(diags.render_with_opts(&sources, opts.verbose_errors, false));
@@ -167,6 +170,37 @@ pub fn compile_file(opts: &CompileOptions, timings: &mut Timings) -> Result<Comp
         air_text,
         llvm_ir_text,
     })
+}
+
+// Use the normal parser, type checker, ABI and Drop lowering for hosted
+// helpers. A freestanding program that does not use them gets no declarations.
+fn load_prelude(
+    ast: &mut artha_syntax::ast::Ast,
+    sources: &mut SourceMap,
+    interner: &mut Interner,
+    diags: &mut DiagSink,
+) -> Result<(), String> {
+    use artha_syntax::ast::{ExprKind, TypeAstKind};
+    let input = interner.lookup("input").is_some_and(|name| {
+        !ast.fns.iter().any(|f| f.name == name)
+            && ast.exprs.iter().any(|e| matches!(e.kind, ExprKind::Call { callee, .. } if callee == name))
+    });
+    let strings = input || ast.types.iter().any(|t| {
+        matches!(t.kind, TypeAstKind::Named(name) if interner.get(name) == "str")
+    });
+    let arrays = ast.types.iter().any(|t| matches!(t.kind, TypeAstKind::GrowArray { .. }));
+    for (needed, path, src) in [
+        (strings, "<prelude/str>", include_str!("prelude/str.artha")),
+        (input, "<prelude/input>", include_str!("prelude/input.artha")),
+        (arrays, "<prelude/ints>", include_str!("prelude/ints.artha")),
+    ] {
+        if needed {
+            let file = sources.add_source(path.into(), src.into())?;
+            let tokens = artha_syntax::lexer::lex(file, src, diags);
+            ast.merge_from(artha_syntax::parser::parse_builtin(&tokens, src, interner, diags));
+        }
+    }
+    Ok(())
 }
 
 fn discover_stdlib_roots() -> Vec<PathBuf> {

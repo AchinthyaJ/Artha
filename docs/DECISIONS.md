@@ -234,7 +234,7 @@
   11. **MVS & safety unchanged:** `ADR-006` Option B (read-only default param, `inout` exclusive mut, `sink` + explicit `move`, deterministic `Drop`, non-escaping views, `unsafe:` gating, proven-only LLVM alias attrs) and `ADR-014` (`panic=abort`) remain **100% intact**.
   12. **Human-readable diagnostics:** Default output explains *what went wrong*, *why*, and *how to fix* (`Try: ...`) with highlighted spans in plain English while suppressing cascading errors; internal `[E0xxx]` codes stay preserved for tests, `--verbose-errors`, and JSON IDE output (`--diagnostics-json`).
 - **Implementation choices flagged for transparency (pending override if desired):**
-  - `str` layout (`PROPOSED`): `{ ptr: *mut u8, len: usize, cap: usize }` with `cap == 0` tagging static ROM literals (zero heap alloc, no-op `drop`, preserves freestanding mode!) and `cap > 0` heap-owned.
+  - The original `PROPOSED` capacity tag for `str` is superseded by the single-threaded immutable handle in ADR-018.
   - Ambiguous `for i in (10, i--):` is rejected with a diagnostic suggesting `for i in (10, 0, i--):`.
   - `output(...)` parses as a normal `Call` expression and lowers via prelude I/O intrinsics until `interface` formatting lands (no special parser statement!).
   - Exact-width type names (`i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`, `f32`, `f64`) remain directly usable alongside `int`/`uint`/`float` overrides.
@@ -245,3 +245,11 @@
 - **Consequences:** Supersedes `ADR-016` (and historical `ADR-007`). Phase A updates all specs; Phase B migrates lexer/parser/sema/diagnostics/tests/stdlib/benchmarks incrementally; Phase C adds `str`, `int[]`, `interface`, `try`, `Map`/`Set`, `artha.*` modules, concurrency.
 - **Evidence:** Explicit language-designer specification 2026-12-23.
 - **Reconsider if:** Only via explicit superseding ADR.
+
+### ADR-018 — Hosted strings, interpolated output and integer arrays
+
+- **Status** — `ACCEPTED` for the owner-approved ADR-017 subset, `IMPLEMENTED` in the native compiler. See [SPEC.md](SPEC.md) for limits.
+- **Decision** — Load private Artha helpers only when the source uses the corresponding types or calls. Use ordinary HIR calls, structs, checked iteration and deterministic destruction. Keep helper names outside the source identifier namespace. No additional library or global runtime is required.
+- **Ownership** — Named field initialization from an immutable `str` lvalue retains its storage. The original remains usable. This narrow exception to the explicit duplication rule in ADR-006 does not transfer ownership or copy the bytes. Each handle is dropped once. Static literals have a null owner. Heap input uses a checked, non-atomic count in the allocation header. These handles are restricted to single-threaded use. Other non-Copy owners still require explicit moves.
+- **Trade-offs** — Requiring `move` for this field would reject the approved syntax. An implicit deep copy would allocate and duplicate input. Retaining shares storage at the cost of count updates and lifetime management. General shared ownership and thread-safe sharing remain `DEFERRED`.
+- **Evidence** — `crates/artha-cli/tests/player.rs` exercises the original program in dev and optimized builds, comparison against Rust output, invalid input and diagnostics. No compile-time or runtime target is claimed.

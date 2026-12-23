@@ -143,7 +143,7 @@ fn int main():
     x9 = unwrap_or_i32(v.get(9usize), -1)
     pt = b3.get()
     sz_b = size_of::[Box[i32]]()
-    println("gen", b1.get(), b2.get(), pt.x + pt.y, p.first, x0, x4, x9, sz_b, v.len)
+    output("gen", b1.get(), b2.get(), pt.x + pt.y, p.first, x0, x4, x9, sz_b, v.len)
     if(b1.get() == 42 and b2.get() == 100 and pt.x + pt.y == 7 and p.first == 7 and x0 == 10 and x4 == 50 and x9 == -1 and sz_b == 8usize and v.len == 5usize):
         return 0
     return 1

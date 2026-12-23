@@ -68,9 +68,9 @@ fn repr_artha_reorders_fields_and_rejects_recursive_structs() {
             name_str: "S".into(),
             repr,
             fields: vec![
-                FieldDef { name: Symbol(10), name_str: "a".into(), ty: TypeInterner::U8, span: Span::default() },
-                FieldDef { name: Symbol(11), name_str: "b".into(), ty: TypeInterner::I64, span: Span::default() },
-                FieldDef { name: Symbol(12), name_str: "c".into(), ty: TypeInterner::U8, span: Span::default() },
+                FieldDef { name: Symbol(10), name_str: "a".into(), ty: TypeInterner::U8, default: None, span: Span::default() },
+                FieldDef { name: Symbol(11), name_str: "b".into(), ty: TypeInterner::I64, default: None, span: Span::default() },
+                FieldDef { name: Symbol(12), name_str: "c".into(), ty: TypeInterner::U8, default: None, span: Span::default() },
             ],
             ty_id,
             drop_fn: None,

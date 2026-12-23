@@ -12,19 +12,19 @@ fn multi_cgu_cross_calls_string_dedup_and_drop() {
     let bin_p = dir.join("main.bin");
 
     let mut src = String::from(
-        "struct Tag:\n    int v\nimpl Tag:\n    fn drop(inout self):\n        if(self.v == 0):\n            println(\"drop0\")\n",
+        "struct Tag:\n    int v\nimpl Tag:\n    fn drop(inout self):\n        if(self.v == 0):\n            output(\"drop0\")\n",
     );
     // 40 functions across multiple CGUs, each emitting its own `.str.0` literal!
     for i in 0..40 {
         src.push_str(&format!(
-            "fn int f_{i}(int x):\n    t = Tag(v: {i})\n    if(x == -999):\n        println(\"s{i}\")\n    return x + t.v\n"
+            "fn int f_{i}(int x):\n    t = Tag(v: {i})\n    if(x == -999):\n        output(\"s{i}\")\n    return x + t.v\n"
         ));
     }
     src.push_str("fn int main():\n    acc = 0\n");
     for i in 0..40 {
         src.push_str(&format!("    acc = f_{i}(acc)\n"));
     }
-    src.push_str("    println(\"sum\", acc)\n    if(acc == 780):\n        return 0\n    return 1\n");
+    src.push_str("    output(\"sum\", acc)\n    if(acc == 780):\n        return 0\n    return 1\n");
     fs::write(&src_p, src).unwrap();
 
     // Force 4 CGUs so cross-CGU calls and `.str.*` internal linkage are definitely exercised.

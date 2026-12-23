@@ -323,6 +323,14 @@ fn lower_module(
                 }
                 PassAbi::IndirectByVal => unreachable!(),
             };
+            // The process entry point is always a C `int main(...)`. An Artha
+            // `fn main():` with no declared return type lowers to a void Artha
+            // function, but the OS/libc still reads the exit code out of the
+            // register an `i32`-returning `main` would use; emit `ret i32 0`
+            // there instead of `ret void` so the process exit code is 0/defined
+            // rather than whatever garbage was left in that register.
+            let is_void_main = f.name == "main" && ret_ty == void_ty;
+            let ret_ty = if is_void_main { i32_ty } else { ret_ty };
 
             for (pi, p) in f.params.iter().enumerate() {
                 let p_abi = &abi.args[pi];
@@ -423,6 +431,7 @@ fn lower_module(
                 }
             }
             let (fn_val, _, abi) = fn_vals[&f.id].clone();
+            let is_void_main = f.name == "main" && abi.ret == PassAbi::Ignore;
             let mut bbs = Vec::with_capacity(f.blocks.len());
             for bi in 0..f.blocks.len() {
                 let bname = CString::new(format!("bb{bi}")).unwrap();
@@ -1122,7 +1131,11 @@ fn lower_module(
                         let rv = vals[v.0 as usize];
                         match &abi.ret {
                             PassAbi::Ignore => {
-                                sys::LLVMBuildRetVoid(builder.raw);
+                                if is_void_main {
+                                    sys::LLVMBuildRet(builder.raw, sys::LLVMConstInt(i32_ty, 0, 0));
+                                } else {
+                                    sys::LLVMBuildRetVoid(builder.raw);
+                                }
                             }
                             PassAbi::Direct(DirectKind::Scalar) => {
                                 sys::LLVMBuildRet(builder.raw, rv);
@@ -1157,7 +1170,11 @@ fn lower_module(
                         }
                     }
                     Terminator::Return(None) => {
-                        sys::LLVMBuildRetVoid(builder.raw);
+                        if is_void_main {
+                            sys::LLVMBuildRet(builder.raw, sys::LLVMConstInt(i32_ty, 0, 0));
+                        } else {
+                            sys::LLVMBuildRetVoid(builder.raw);
+                        }
                     }
                     Terminator::Trap => {
                         sys::LLVMBuildCall2(builder.raw, trap_ty, trap_fn, std::ptr::null_mut(), 0, empty.as_ptr());

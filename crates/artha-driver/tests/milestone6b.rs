@@ -68,7 +68,7 @@ fn int main():
     c = Counter.new(5)
     c.add(7)
     m = Mode.Safe
-    println("impl", c.get(), m.code())
+    output("impl", c.get(), m.code())
     if(c.get() == 12 and m.code() == 20):
         return 0
     return 1
@@ -85,11 +85,11 @@ fn deterministic_drop_order_nested_moves_and_branches() {
 
 impl Track:
     fn Self new(int id):
-        println("new", id)
+        output("new", id)
         return Self(id: id)
 
     fn drop(inout self):
-        println("drop", self.id)
+        output("drop", self.id)
 
 struct Outer:
     int tag
@@ -97,10 +97,10 @@ struct Outer:
 
 impl Outer:
     fn drop(inout self):
-        println("outer", self.tag)
+        output("outer", self.tag)
 
 fn take(sink Track t):
-    println("take", t.id)
+    output("take", t.id)
 
 fn Track make_and_return(int id):
     t = Track.new(id)
@@ -110,7 +110,7 @@ fn cond_move(bool flag):
     t = Track.new(40)
     if(flag):
         take(move t)
-    println("after", flag)
+    output("after", flag)
 
 fn loop_drops():
     i = 0
@@ -121,7 +121,7 @@ fn loop_drops():
             continue
         if(i == 3):
             break
-        println("body", t.id)
+        output("body", t.id)
 
 fn int main():
     a = Track.new(1)
@@ -133,7 +133,7 @@ fn int main():
     cond_move(false)
     loop_drops()
     c = move c
-    println("end")
+    output("end")
     return 0
 "#;
     for opt in [OptLevel::Dev, OptLevel::ReleaseO2] {
@@ -171,7 +171,7 @@ drop 2
 
 #[test]
 fn move_and_drop_negative_diagnostics() {
-    let base = "struct Res:\n    int id\nimpl Res:\n    fn drop(inout self):\n        println(self.id)\n";
+    let base = "struct Res:\n    int id\nimpl Res:\n    fn drop(inout self):\n        output(self.id)\n";
 
     // E0401: implicit copy in binding
     let e_bind = compile_and_run(
@@ -185,7 +185,7 @@ fn move_and_drop_negative_diagnostics() {
     // E0401: implicit copy in sink call
     let e_sink = compile_and_run(
         "m_sink",
-        &format!("{base}fn eat(sink Res r):\n    println(r.id)\nfn int main():\n    a = Res(id: 1)\n    eat(a)\n    return 0\n"),
+        &format!("{base}fn eat(sink Res r):\n    output(r.id)\nfn int main():\n    a = Res(id: 1)\n    eat(a)\n    return 0\n"),
         OptLevel::Dev,
     )
     .unwrap_err();
@@ -194,7 +194,7 @@ fn move_and_drop_negative_diagnostics() {
     // E0401: use after move
     let e_uam = compile_and_run(
         "m_uam",
-        &format!("{base}fn int main():\n    a = Res(id: 1)\n    b = move a\n    println(a.id)\n    return 0\n"),
+        &format!("{base}fn int main():\n    a = Res(id: 1)\n    b = move a\n    output(a.id)\n    return 0\n"),
         OptLevel::Dev,
     )
     .unwrap_err();
@@ -212,7 +212,7 @@ fn move_and_drop_negative_diagnostics() {
     // E0185: wrong drop signature
     let e_sig = compile_and_run(
         "m_drop_sig",
-        "struct Bad:\n    int x\nimpl Bad:\n    fn drop(self):\n        println(self.x)\nfn int main():\n    return 0\n",
+        "struct Bad:\n    int x\nimpl Bad:\n    fn drop(self):\n        output(self.x)\nfn int main():\n    return 0\n",
         OptLevel::Dev,
     )
     .unwrap_err();

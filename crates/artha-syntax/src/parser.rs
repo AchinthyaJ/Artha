@@ -8,7 +8,20 @@ use crate::lexer::{
     decode_char_literal, decode_int_literal, lex, split_interp_str, RawInterpPart, TokenKind,
     TokenStream,
 };
-use crate::{DiagSink, FileId, Interner, Span, Symbol, MAX_PARSE_DEPTH};
+use crate::{DiagSink, Interner, Span, Symbol, MAX_PARSE_DEPTH};
+
+/// Parse a compiler-supplied module with a private identifier namespace.
+pub fn parse_builtin(
+    tokens: &TokenStream,
+    source: &str,
+    interner: &mut Interner,
+    diags: &mut DiagSink,
+) -> Ast {
+    interner.parsing_builtin = true;
+    let ast = parse(tokens, source, interner, diags);
+    interner.parsing_builtin = false;
+    ast
+}
 
 pub fn parse(
     tokens: &TokenStream,
@@ -1464,7 +1477,10 @@ impl<'a> Parser<'a> {
             return self.ast.add_expr(ExprKind::Error, sp);
         }
         let mut sub_diags = DiagSink::new();
-        let sub_tokens = lex(FileId(sp.file.0), snippet, &mut sub_diags);
+        let mut sub_tokens = lex(sp.file, snippet, &mut sub_diags);
+        for start in &mut sub_tokens.starts {
+            *start += sp.start;
+        }
         if sub_diags.has_errors() {
             for d in sub_diags.diagnostics {
                 self.diags.error(d.code, d.message, sp);
@@ -1473,7 +1489,7 @@ impl<'a> Parser<'a> {
         }
         let mut sub_p = Parser {
             tokens: &sub_tokens,
-            source: snippet,
+            source: self.source,
             interner: self.interner,
             diags: self.diags,
             pos: 0,
@@ -1483,6 +1499,10 @@ impl<'a> Parser<'a> {
             ast: std::mem::take(&mut self.ast),
         };
         let eid = sub_p.parse_expr(0);
+        sub_p.skip_newlines();
+        if sub_p.peek() != TokenKind::Eof {
+            sub_p.diags.error("E0009", "unexpected token in interpolation", sub_p.span());
+        }
         self.ast = sub_p.ast;
         eid
     }
@@ -1551,8 +1571,9 @@ impl<'a> Parser<'a> {
                         for rp in raw_parts {
                             match rp {
                                 RawInterpPart::Lit(bytes) => parts.push(InterpPart::Lit(bytes)),
-                                RawInterpPart::Expr(src) => {
-                                    let eid = self.parse_embedded_expr(&src, sp);
+                                RawInterpPart::Expr(range) => {
+                                    let part = Span::new(sp.file, sp.start + range.start as u32, sp.start + range.end as u32);
+                                    let eid = self.parse_embedded_expr(&raw[range], part);
                                     parts.push(InterpPart::Expr(eid));
                                 }
                             }

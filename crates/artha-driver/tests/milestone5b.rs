@@ -60,7 +60,7 @@ fn int main():
     b = opacity(Voxel.Solid(255u16))
     f = make_fluid(12u8, 1000i64)
     c = opacity(f)
-    println("voxel", a, b, c)
+    output("voxel", a, b, c)
     if(a == 0i64 and b == 255i64 and c == 1012i64):
         return 0
     return 1
@@ -101,7 +101,7 @@ fn int main():
     s = sum_slice(arr.as_slice())
     double_all(arr.as_mut_slice())
     s2 = sum_slice(arr.as_slice())
-    println("slices", s, s2)
+    output("slices", s, s2)
     if(s == 15 and s2 == 30):
         return 0
     return 1

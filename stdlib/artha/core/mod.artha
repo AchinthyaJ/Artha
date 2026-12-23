@@ -1,0 +1,4 @@
+// ADR-017 §4: `artha.core` is the implicit minimal prelude (basic types, numeric
+// conversions, and `output`/`input`). Those are compiler built-ins, not declared
+// here, so an explicit `import artha.core` is harmless and resolves to an empty
+// module — it exists only so the import itself doesn't fail to resolve.

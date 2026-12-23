@@ -1,6 +1,6 @@
 // Growable heap vector with deterministic Drop (ADR-006, ADR-012).
 
-import core.option
+import artha.core.option
 
 extern "C":
     fn *mut u8 realloc(*mut u8 ptr, usize size)

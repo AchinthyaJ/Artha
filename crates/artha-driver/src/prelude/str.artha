@@ -1,0 +1,39 @@
+// Private compiler prelude. A null owner denotes static UTF-8 bytes.
+extern "C":
+    fn free(*mut u8 ptr)
+    fn abort()
+    fn int putchar(int byte)
+
+struct __Str:
+    *const u8 __bytes
+    usize __len
+    *mut usize __owner
+
+    fn drop(inout self):
+        if(not self.__owner.is_null()):
+            // SAFETY: each live handle owns one count in the allocation header.
+            unsafe:
+                *(self.__owner) -= 1usize
+                if(*(self.__owner) == 0usize):
+                    free(self.__owner as *mut u8)
+
+fn __Str __literal(*const u8 bytes, usize len):
+    return __Str(__bytes: bytes, __len: len, __owner: 0 as *mut usize)
+
+fn __Str __retain(__Str text):
+    if(not text.__owner.is_null()):
+        // SAFETY: text keeps its aligned header alive. Strings are single-threaded.
+        unsafe:
+            if(*(text.__owner) == 18446744073709551615usize):
+                abort()
+            *(text.__owner) += 1usize
+    return __Str(__bytes: text.__bytes, __len: text.__len, __owner: text.__owner)
+
+fn __write(__Str text):
+    usize i = 0usize
+    while(i < text.__len):
+        // SAFETY: i is inside the live byte slice, including embedded NULs.
+        unsafe:
+            if(putchar((*(text.__bytes.add(i))) as int) < 0):
+                abort()
+        i += 1usize

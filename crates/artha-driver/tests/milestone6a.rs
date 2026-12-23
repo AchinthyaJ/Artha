@@ -57,7 +57,7 @@ fn raw_pointers_unsafe_gating_and_pointer_arithmetic() {
     v = 0
     unsafe:
         v = *roundtrip
-    println("ptr", x, s, v, null_p.is_null())
+    output("ptr", x, s, v, null_p.is_null())
     if(x == 50 and s == 80 and v == 50 and null_p.is_null()):
         return 0
     return 1
@@ -189,7 +189,7 @@ fn int main():
     uni = ninf as u32
     g = Grid(cells: [1, 2, 3, 4])
     g.cells[2] = 99
-    println("sat", a, b, sn, si, sni, un, ui, uni, g.cells[2])
+    output("sat", a, b, sn, si, sni, un, ui, uni, g.cells[2])
     if(a == -2147483648 and b == -9223372036854775808i64 and sn == 0 and si == 2147483647 and sni == -2147483648 and un == 0u32 and ui == 4294967295u32 and uni == 0u32 and g.cells[2] == 99):
         return 0
     return 1

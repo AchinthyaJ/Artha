@@ -4,6 +4,10 @@
 > Legacy v0.1 note: `artha-stdlib` on `legacy-v0.1` was a 5-line stub while `sqlite`/`http`/`template`/`json`/`color`/`a.t` were hardcoded in `interpret.rs`. All are **removed from the compiler**.
 > Cross-references: [MEMORY_MODEL.md](MEMORY_MODEL.md), [ABI.md](ABI.md), [SPEC.md](SPEC.md), [DECISIONS.md](DECISIONS.md).
 
+### Hosted prelude (`IMPLEMENTED`, ADR-018)
+
+The driver embeds the private Artha sources in `crates/artha-driver/src/prelude/` and selects helpers during compilation. `str` handles use static or reference-counted UTF-8 storage. `input` uses hosted standard input and grows a checked buffer. `int[]` uses checked allocation, indexing and deterministic release. The public subset and limits are in [SPEC.md](SPEC.md). Programs using none of these features receive none of these helpers.
+
 ---
 
 ## 1. Layering Architecture (Zero Mandatory Runtime)

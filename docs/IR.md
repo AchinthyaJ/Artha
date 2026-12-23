@@ -1,7 +1,11 @@
 # Intermediate Representations (`IR.md`)
 
-> **Status:** `ACCEPTED` two-level IR (`ADR-003`), aligned with `ACCEPTED` MVS (`ADR-006`), `::[T]` / `i32` (`ADR-007`), demand-driven mono (`ADR-012`), `panic=abort` (`ADR-014`), and LLVM 23 C API priority (`ADR-004`). Not yet `IMPLEMENTED`.
+> **Status:** `ACCEPTED` two-level IR (`ADR-003`), aligned with `ACCEPTED` MVS (`ADR-006`), `::[T]` / `i32` (`ADR-007`), demand-driven mono (`ADR-012`), `panic=abort` (`ADR-014`), and LLVM 23 C API priority (`ADR-004`). The native HIR and AIR pipeline is `IMPLEMENTED`. The design below includes proposed extensions.
 > Cross-references: [ARCHITECTURE.md](ARCHITECTURE.md), [MEMORY_MODEL.md](MEMORY_MODEL.md), [TYPE_SYSTEM.md](TYPE_SYSTEM.md), [CODEGEN.md](CODEGEN.md).
+
+### Hosted lowering (`IMPLEMENTED`, ADR-018)
+
+The type checker lowers interpolated output to scoped HIR temporaries, print operations and calls to private Artha helpers. A growable integer literal builds an owned array and moves it out of the initializer. Iteration borrows the local array and advances the hidden index before the user body so `continue` makes progress. AIR uses existing calls and field addresses to drop a live owned field or `inout` value before storing its replacement.
 
 ---
 

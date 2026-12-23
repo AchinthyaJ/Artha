@@ -1,7 +1,8 @@
 # Development Roadmap (`ROADMAP.md`)
 
-> **Current date:** December 23, 2026. All architectural decisions (`ADR-001`–`ADR-006`, `ADR-008`–`ADR-012`, `ADR-014`–`ADR-017`; `ADR-007` superseded by `ADR-016`, `ADR-016` superseded by `ADR-017`) are **`ACCEPTED`**.
-> **Next active phase (`ADR-017` Phase B):** Migrate syntax from `ADR-016` to Artha v0.2 type-first declarations (`int x = 10`, `int x:i8 = 10`), `fn int add(int a, int b):` / inferred return, `output()`/`input()`, `if(cond):`/`while(cond):`, unified `for i in (n, i += 2):`, `int[5]`/`int[]`, methods inside `struct`, `match(x): case ...: default:`, `import artha.* as alias`, and human-readable diagnostics (`--verbose-errors`, `--diagnostics-json`).
+> **December 23, 2026** · [Verified implementation status](STATUS.md) records the current working tree, test results and open defects. This roadmap preserves historical milestone scopes and test counts.
+> **Active migration** · `ACCEPTED` ADR-017 supersedes ADR-016 and ADR-007. The native build includes the `IMPLEMENTED` hosted subset from ADR-018. Use [SPEC.md](SPEC.md) for current syntax.
+
 > **Execution priorities:** Day-1 `--timings` profiling, **early vertical integration** (minimal native executable through all 12 stages before expanding language surface), bounded parser/resource limits, proven-only LLVM alias attributes, expanded SysV AMD64 bidirectional ABI testing, and **smaller correct implementation over unsound deadlines**.
 > Cross-references: [AGENTS.md](../AGENTS.md), [ARCHITECTURE.md](ARCHITECTURE.md), [CODEGEN.md](CODEGEN.md), [BENCHMARKS.md](BENCHMARKS.md), [DECISIONS.md](DECISIONS.md).
 

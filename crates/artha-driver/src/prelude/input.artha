@@ -1,0 +1,87 @@
+extern "C":
+    fn int getchar()
+    fn int fflush(*mut u8 stream)
+    fn *mut u8 realloc(*mut u8 ptr, usize size)
+
+fn __Str __input(__Str prompt):
+    __write(prompt)
+    // SAFETY: null flushes all output streams before blocking on stdin.
+    unsafe:
+        if(fflush(0 as *mut u8) != 0):
+            abort()
+
+    usize header = size_of::[usize]()
+    usize cap = 0usize
+    usize len = 0usize
+    *mut u8 buf = 0 as *mut u8
+    int remaining = 0
+    int low = 128
+    int high = 191
+    loop:
+        int ch = 0
+        // SAFETY: getchar takes no arguments and returns a byte or EOF.
+        unsafe:
+            ch = getchar()
+        if(ch < 0 or ch == 10):
+            // SAFETY: abort takes no arguments. Only read initialized bytes.
+            unsafe:
+                if(remaining != 0):
+                    abort()
+                if(ch == 10 and len > 0usize and *(buf.add(header + len - 1usize)) == 13u8):
+                    len -= 1usize
+            break
+
+        // RFC 3629. Reject overlong forms, surrogates and values above U+10FFFF.
+        if(remaining > 0):
+            if(ch < low or ch > high):
+                // SAFETY: abort takes no arguments and never returns.
+                unsafe:
+                    abort()
+            remaining--
+            low = 128
+            high = 191
+        elif(ch >= 128):
+            if(ch < 194 or ch > 244):
+                // SAFETY: abort takes no arguments and never returns.
+                unsafe:
+                    abort()
+            elif(ch < 224):
+                remaining = 1
+            elif(ch < 240):
+                remaining = 2
+                if(ch == 224):
+                    low = 160
+                elif(ch == 237):
+                    high = 159
+            else:
+                remaining = 3
+                if(ch == 240):
+                    low = 144
+                elif(ch == 244):
+                    high = 143
+
+        if(len == cap):
+            // SAFETY: buf is null or uniquely owned. Bound doubling plus the
+            // header below isize::MAX, and check allocation before writing.
+            unsafe:
+                if(cap >= 4611686018427387904usize):
+                    abort()
+                if(cap == 0usize):
+                    cap = 64usize
+                else:
+                    cap *= 2usize
+                buf = realloc(buf, header + cap)
+                if(buf.is_null()):
+                    abort()
+        // SAFETY: len < cap and the allocation includes header bytes.
+        unsafe:
+            *(buf.add(header + len)) = ch as u8
+        len += 1usize
+
+    if(buf.is_null()):
+        return __literal("", 0usize)
+    // SAFETY: realloc provides a usize-aligned header followed by len valid bytes.
+    unsafe:
+        owner = buf as *mut usize
+        *owner = 1usize
+        return __Str(__bytes: buf.add(header) as *const u8, __len: len, __owner: owner)
