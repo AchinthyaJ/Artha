@@ -29,6 +29,12 @@ pub enum CallArgMode {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ReprKind {
+    Artha,
+    C,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum UnaryOp {
     Neg,
     Not,
@@ -88,6 +94,23 @@ pub enum TypeAstKind {
 }
 
 #[derive(Clone, Debug)]
+pub struct FieldDecl {
+    pub is_pub: bool,
+    pub name: Symbol,
+    pub ty: TypeAstId,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructDecl {
+    pub is_pub: bool,
+    pub repr: ReprKind,
+    pub name: Symbol,
+    pub fields: Vec<FieldDecl>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
 pub struct ParamAst {
     pub mode: ParamPass,
     pub name: Symbol,
@@ -130,6 +153,7 @@ pub enum StmtKind {
     },
     Assign {
         target: Symbol,
+        fields: Vec<Symbol>,
         op: AssignOp,
         value: ExprId,
     },
@@ -147,6 +171,13 @@ pub struct CallArg {
 }
 
 #[derive(Clone, Debug)]
+pub struct FieldInit {
+    pub name: Symbol,
+    pub expr: ExprId,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
 pub struct ExprAst {
     pub kind: ExprKind,
     pub span: Span,
@@ -157,9 +188,17 @@ pub enum ExprKind {
     IntLit(u128, Option<Symbol>),
     FloatLit(f64, Option<Symbol>),
     BoolLit(bool),
-    StrLit(Symbol), // raw decoded or literal text symbol (stored verbatim, decoded in sema/lower)
+    StrLit(Symbol),
     UnitLit,
     Ident(Symbol),
+    StructLit {
+        name: Symbol,
+        fields: Vec<FieldInit>,
+    },
+    Field {
+        base: ExprId,
+        field: Symbol,
+    },
     Unary {
         op: UnaryOp,
         expr: ExprId,
@@ -181,7 +220,6 @@ pub enum ExprKind {
         cond: ExprId,
         then_block: BlockId,
         else_block: Option<BlockId>,
-        // For `elif`, parser desugars into `else_block` holding a nested `If` expr.
     },
     While {
         cond: ExprId,
@@ -206,6 +244,7 @@ pub enum ExprKind {
 
 #[derive(Debug, Default)]
 pub struct Ast {
+    pub structs: Vec<StructDecl>,
     pub fns: Vec<FnDecl>,
     pub blocks: Vec<BlockAst>,
     pub stmts: Vec<StmtAst>,
@@ -239,6 +278,11 @@ impl Ast {
     }
 
     pub fn node_count(&self) -> usize {
-        self.fns.len() + self.blocks.len() + self.stmts.len() + self.exprs.len() + self.types.len()
+        self.structs.len()
+            + self.fns.len()
+            + self.blocks.len()
+            + self.stmts.len()
+            + self.exprs.len()
+            + self.types.len()
     }
 }

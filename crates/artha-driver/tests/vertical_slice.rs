@@ -22,6 +22,7 @@ fn compile_src(name: &str, src: &str, opt: OptLevel, emit_llvm: bool) -> Result<
         verify_ir: true,
         emit_air: false,
         emit_llvm,
+        emit_obj: false,
         timings: false,
         timings_json: false,
     };

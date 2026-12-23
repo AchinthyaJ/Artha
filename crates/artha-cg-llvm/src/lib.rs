@@ -1,20 +1,20 @@
 #![deny(unsafe_code)]
 
-//! LLVM 23.1.5 C API backend (ADR-004).
-//!
-//! All `unsafe` FFI calls are isolated in `sys.rs` and `lower_unit` below.
-//! Per Correction 1: `noalias`/`readonly` attributes are emitted ONLY when
-//! `AirParam.alias_proof` explicitly proves their semantic preconditions.
+//! LLVM 23.1.5 C API backend (ADR-004) with exact SysV AMD64 aggregate lowering
+//! (`sysv.rs`, Correction 4) and proven-only alias attributes (Correction 1).
 
 pub mod sys;
+pub mod sysv;
 
 use artha_ir::{
     AirModule, AliasProof, CodegenBackend, CodegenError, FloatCmp, InstKind, IntCmp,
     ObjectArtifact, OptLevel, TargetSpec, Terminator, UnwindMode,
 };
-use artha_sema::{FuncId, ParamMode, TypeId, TypeInterner, TypeKind};
+use artha_sema::layout::LayoutCache;
+use artha_sema::{FuncId, ParamMode, StructDef, StructId, TypeId, TypeInterner, TypeKind};
 use std::collections::HashMap;
 use std::ffi::CString;
+use sysv::{DirectKind, Eightbyte, FnAbi, PassAbi, RegClass};
 
 pub struct LlvmBackend;
 
@@ -37,12 +37,9 @@ impl LlvmBackend {
         .map_err(CodegenError::new)?;
         tm.apply_to_module(&module, "x86_64-unknown-linux-gnu")
             .map_err(CodegenError::new)?;
-
         build_smoke_fn(&ctx, &module, &builder);
-
         module.verify().map_err(CodegenError::new)?;
-        tm.run_passes(&module, "default<O2>")
-            .map_err(CodegenError::new)?;
+        tm.run_passes(&module, "default<O2>").map_err(CodegenError::new)?;
         tm.emit_object(&module).map_err(CodegenError::new)
     }
 }
@@ -58,7 +55,7 @@ fn build_smoke_fn(ctx: &sys::LlvmContext, module: &sys::LlvmModule, builder: &sy
     let fn_name = CString::new("smoke_add").unwrap();
     let bb_name = CString::new("entry").unwrap();
     let sum_name = CString::new("sum").unwrap();
-    // SAFETY: `ctx`, `module`, and `builder` are live owned LLVM handles.
+    // SAFETY: Owned live LLVM handles.
     unsafe {
         let i32_ty = sys::LLVMInt32TypeInContext(ctx.raw);
         let mut params = [i32_ty, i32_ty];
@@ -66,32 +63,108 @@ fn build_smoke_fn(ctx: &sys::LlvmContext, module: &sys::LlvmModule, builder: &sy
         let f = sys::LLVMAddFunction(module.raw, fn_name.as_ptr(), fn_ty);
         let entry = sys::LLVMAppendBasicBlockInContext(ctx.raw, f, bb_name.as_ptr());
         sys::LLVMPositionBuilderAtEnd(builder.raw, entry);
-        let lhs = sys::LLVMGetParam(f, 0);
-        let rhs = sys::LLVMGetParam(f, 1);
-        let sum = sys::LLVMBuildAdd(builder.raw, lhs, rhs, sum_name.as_ptr());
+        let sum = sys::LLVMBuildAdd(
+            builder.raw,
+            sys::LLVMGetParam(f, 0),
+            sys::LLVMGetParam(f, 1),
+            sum_name.as_ptr(),
+        );
         sys::LLVMBuildRet(builder.raw, sum);
     }
 }
 
 #[allow(unsafe_code)]
-fn llvm_type(ctx: sys::LLVMContextRef, types: &TypeInterner, id: TypeId) -> sys::LLVMTypeRef {
-    // SAFETY: `ctx` is live for the duration of lowering.
-    unsafe {
-        match types.kind(id) {
-            TypeKind::Unit | TypeKind::Never => sys::LLVMVoidTypeInContext(ctx),
-            TypeKind::Bool => sys::LLVMInt1TypeInContext(ctx),
-            TypeKind::I8 | TypeKind::U8 => sys::LLVMInt8TypeInContext(ctx),
-            TypeKind::I16 | TypeKind::U16 => sys::LLVMInt16TypeInContext(ctx),
-            TypeKind::I32 | TypeKind::U32 | TypeKind::Char => sys::LLVMInt32TypeInContext(ctx),
-            TypeKind::I64 | TypeKind::U64 | TypeKind::ISize | TypeKind::USize => {
-                sys::LLVMInt64TypeInContext(ctx)
+unsafe fn llvm_eightbyte_ty(ctx: sys::LLVMContextRef, eb: Eightbyte) -> sys::LLVMTypeRef {
+    match eb.class {
+        RegClass::Sse => {
+            if eb.has_f64 {
+                sys::LLVMDoubleTypeInContext(ctx)
+            } else if eb.f32_count >= 2 {
+                sys::LLVMVectorType(sys::LLVMFloatTypeInContext(ctx), 2)
+            } else {
+                sys::LLVMFloatTypeInContext(ctx)
             }
-            TypeKind::F32 => sys::LLVMFloatTypeInContext(ctx),
-            TypeKind::F64 => sys::LLVMDoubleTypeInContext(ctx),
-            TypeKind::RawPtr { .. } => sys::LLVMPointerTypeInContext(ctx, 0),
-            TypeKind::Error => sys::LLVMInt32TypeInContext(ctx),
         }
+        _ => match eb.size {
+            0..=1 => sys::LLVMInt8TypeInContext(ctx),
+            2 => sys::LLVMInt16TypeInContext(ctx),
+            3..=4 => sys::LLVMInt32TypeInContext(ctx),
+            _ => sys::LLVMInt64TypeInContext(ctx),
+        },
     }
+}
+
+#[allow(unsafe_code)]
+unsafe fn llvm_type(
+    ctx: sys::LLVMContextRef,
+    types: &TypeInterner,
+    struct_tys: &[sys::LLVMTypeRef],
+    id: TypeId,
+) -> sys::LLVMTypeRef {
+    match types.kind(id) {
+        TypeKind::Unit | TypeKind::Never => sys::LLVMVoidTypeInContext(ctx),
+        TypeKind::Bool => sys::LLVMInt1TypeInContext(ctx),
+        TypeKind::I8 | TypeKind::U8 => sys::LLVMInt8TypeInContext(ctx),
+        TypeKind::I16 | TypeKind::U16 => sys::LLVMInt16TypeInContext(ctx),
+        TypeKind::I32 | TypeKind::U32 | TypeKind::Char => sys::LLVMInt32TypeInContext(ctx),
+        TypeKind::I64 | TypeKind::U64 | TypeKind::ISize | TypeKind::USize => {
+            sys::LLVMInt64TypeInContext(ctx)
+        }
+        TypeKind::F32 => sys::LLVMFloatTypeInContext(ctx),
+        TypeKind::F64 => sys::LLVMDoubleTypeInContext(ctx),
+        TypeKind::RawPtr { .. } => sys::LLVMPointerTypeInContext(ctx, 0),
+        TypeKind::Struct(sid) => struct_tys[sid.0 as usize],
+        TypeKind::Error => sys::LLVMInt32TypeInContext(ctx),
+    }
+}
+
+#[allow(unsafe_code)]
+unsafe fn build_struct_types(
+    ctx: sys::LLVMContextRef,
+    types: &TypeInterner,
+    structs: &[StructDef],
+    layouts: &mut LayoutCache,
+) -> (Vec<sys::LLVMTypeRef>, Vec<Vec<u32>>) {
+    let mut llvm_tys: Vec<sys::LLVMTypeRef> = vec![std::ptr::null_mut(); structs.len()];
+    let mut logical_to_phys: Vec<Vec<u32>> = vec![Vec::new(); structs.len()];
+
+    unsafe fn ensure(
+        sid: StructId,
+        ctx: sys::LLVMContextRef,
+        types: &TypeInterner,
+        structs: &[StructDef],
+        layouts: &mut LayoutCache,
+        llvm_tys: &mut [sys::LLVMTypeRef],
+        logical_to_phys: &mut [Vec<u32>],
+    ) -> sys::LLVMTypeRef {
+        if !llvm_tys[sid.0 as usize].is_null() {
+            return llvm_tys[sid.0 as usize];
+        }
+        let def = &structs[sid.0 as usize];
+        let lay = layouts.layout_of(def.ty_id, types, structs);
+        let mut l2p = vec![0u32; def.fields.len()];
+        let mut elems = Vec::with_capacity(def.fields.len());
+        for (phys_idx, &log_idx) in lay.physical_order.iter().enumerate() {
+            l2p[log_idx] = phys_idx as u32;
+            let fty = def.fields[log_idx].ty;
+            let lt = match types.kind(fty) {
+                TypeKind::Struct(child) => {
+                    ensure(*child, ctx, types, structs, layouts, llvm_tys, logical_to_phys)
+                }
+                _ => llvm_type(ctx, types, llvm_tys, fty),
+            };
+            elems.push(lt);
+        }
+        let st = sys::LLVMStructTypeInContext(ctx, elems.as_mut_ptr(), elems.len() as u32, 0);
+        llvm_tys[sid.0 as usize] = st;
+        logical_to_phys[sid.0 as usize] = l2p;
+        st
+    }
+
+    for i in 0..structs.len() {
+        ensure(StructId(i as u32), ctx, types, structs, layouts, &mut llvm_tys, &mut logical_to_phys);
+    }
+    (llvm_tys, logical_to_phys)
 }
 
 #[allow(unsafe_code)]
@@ -101,90 +174,189 @@ fn lower_module(
     builder: &sys::LlvmBuilder,
     unit: &AirModule,
     types: &TypeInterner,
+    structs: &[StructDef],
+    layouts: &mut LayoutCache,
 ) {
     let empty = CString::new("").unwrap();
-    let mut fn_vals: HashMap<FuncId, (sys::LLVMValueRef, sys::LLVMTypeRef)> = HashMap::new();
 
-    // SAFETY: All LLVM handles live across this function; CStrings valid across calls.
+    // SAFETY: All LLVM handles live across this call; CStrings outlive LLVM uses.
     unsafe {
         let ptr_ty = sys::LLVMPointerTypeInContext(ctx.raw, 0);
         let void_ty = sys::LLVMVoidTypeInContext(ctx.raw);
+        let i64_ty = sys::LLVMInt64TypeInContext(ctx.raw);
         let nounwind_kind = sys::LLVMGetEnumAttributeKindForName(b"nounwind".as_ptr() as *const _, 8);
         let noalias_kind = sys::LLVMGetEnumAttributeKindForName(b"noalias".as_ptr() as *const _, 7);
         let readonly_kind = sys::LLVMGetEnumAttributeKindForName(b"readonly".as_ptr() as *const _, 8);
+        let sret_kind = sys::LLVMGetEnumAttributeKindForName(b"sret".as_ptr() as *const _, 4);
+        let byval_kind = sys::LLVMGetEnumAttributeKindForName(b"byval".as_ptr() as *const _, 5);
 
-        // Declare `@llvm.trap()` for safe runtime traps (div-by-zero, etc.)
+        let (struct_tys, l2p) = build_struct_types(ctx.raw, types, structs, layouts);
+
         let trap_name = CString::new("llvm.trap").unwrap();
         let trap_ty = sys::LLVMFunctionType(void_ty, std::ptr::null_mut(), 0, 0);
         let trap_fn = sys::LLVMAddFunction(module.raw, trap_name.as_ptr(), trap_ty);
 
-        // Declare all functions first (forward calls supported).
+        let mut fn_vals: HashMap<FuncId, (sys::LLVMValueRef, sys::LLVMTypeRef, FnAbi)> = HashMap::new();
+
+        // Pass 1: declare all functions using exact SysV AMD64 coerced signatures.
         for f in &unit.fns {
-            let mut p_tys: Vec<sys::LLVMTypeRef> = f
+            let p_pairs: Vec<(TypeId, bool)> = f
                 .params
                 .iter()
-                .map(|p| {
-                    if p.mode == ParamMode::Inout {
-                        ptr_ty
-                    } else {
-                        llvm_type(ctx.raw, types, p.ty)
-                    }
-                })
+                .map(|p| (p.ty, p.mode == ParamMode::Inout))
                 .collect();
-            let ret_ty = llvm_type(ctx.raw, types, f.ret);
-            let fn_ty = sys::LLVMFunctionType(ret_ty, p_tys.as_mut_ptr(), p_tys.len() as u32, 0);
-            let cname = CString::new(f.name.as_str()).expect("function name contains NUL");
-            let fn_val = sys::LLVMAddFunction(module.raw, cname.as_ptr(), fn_ty);
+            let abi = sysv::classify_fn(&p_pairs, f.ret, types, structs, layouts);
 
-            if matches!(f.unwind, UnwindMode::Abort) && nounwind_kind != 0 {
-                let a = sys::LLVMCreateEnumAttribute(ctx.raw, nounwind_kind, 0);
-                sys::LLVMAddAttributeAtIndex(fn_val, sys::LLVMAttributeFunctionIndex, a);
-            }
-            // Correction 1: emit `noalias`/`readonly` ONLY when explicitly proven!
+            let mut llvm_params: Vec<sys::LLVMTypeRef> = Vec::new();
+            let mut attr_queue: Vec<(u32, sys::LLVMAttributeRef)> = Vec::new();
+
+            let ret_ty = match &abi.ret {
+                PassAbi::Ignore => void_ty,
+                PassAbi::IndirectSret => {
+                    let sret_ty = llvm_type(ctx.raw, types, &struct_tys, f.ret);
+                    llvm_params.push(ptr_ty);
+                    if sret_kind != 0 {
+                        attr_queue.push((1, sys::LLVMCreateTypeAttribute(ctx.raw, sret_kind, sret_ty)));
+                    }
+                    void_ty
+                }
+                PassAbi::Direct(DirectKind::Scalar) => llvm_type(ctx.raw, types, &struct_tys, f.ret),
+                PassAbi::Direct(DirectKind::One(eb)) => llvm_eightbyte_ty(ctx.raw, *eb),
+                PassAbi::Direct(DirectKind::Two(e0, e1)) => {
+                    let mut els = [llvm_eightbyte_ty(ctx.raw, *e0), llvm_eightbyte_ty(ctx.raw, *e1)];
+                    sys::LLVMStructTypeInContext(ctx.raw, els.as_mut_ptr(), 2, 0)
+                }
+                PassAbi::IndirectByVal => unreachable!(),
+            };
+
             for (pi, p) in f.params.iter().enumerate() {
-                let attr_idx = (pi + 1) as u32; // LLVM param attrs are 1-indexed
-                match p.alias_proof {
-                    AliasProof::None => {}
-                    AliasProof::ProvenExclusive if noalias_kind != 0 => {
-                        let a = sys::LLVMCreateEnumAttribute(ctx.raw, noalias_kind, 0);
-                        sys::LLVMAddAttributeAtIndex(fn_val, attr_idx, a);
+                let p_abi = &abi.args[pi];
+                let param_start_idx = llvm_params.len() as u32 + 1;
+                match p_abi {
+                    PassAbi::Ignore => {}
+                    PassAbi::IndirectByVal => {
+                        let agg_ty = llvm_type(ctx.raw, types, &struct_tys, p.ty);
+                        llvm_params.push(ptr_ty);
+                        if byval_kind != 0 {
+                            attr_queue.push((param_start_idx, sys::LLVMCreateTypeAttribute(ctx.raw, byval_kind, agg_ty)));
+                        }
                     }
-                    AliasProof::ProvenReadonly if readonly_kind != 0 => {
-                        let a = sys::LLVMCreateEnumAttribute(ctx.raw, readonly_kind, 0);
-                        sys::LLVMAddAttributeAtIndex(fn_val, attr_idx, a);
+                    PassAbi::Direct(DirectKind::Scalar) => {
+                        if p.mode == ParamMode::Inout {
+                            llvm_params.push(ptr_ty);
+                        } else {
+                            llvm_params.push(llvm_type(ctx.raw, types, &struct_tys, p.ty));
+                        }
+                        // Correction 1: emit `noalias`/`readonly` ONLY when proven!
+                        match p.alias_proof {
+                            AliasProof::None => {}
+                            AliasProof::ProvenExclusive if noalias_kind != 0 => {
+                                attr_queue.push((param_start_idx, sys::LLVMCreateEnumAttribute(ctx.raw, noalias_kind, 0)));
+                            }
+                            AliasProof::ProvenReadonly if readonly_kind != 0 => {
+                                attr_queue.push((param_start_idx, sys::LLVMCreateEnumAttribute(ctx.raw, readonly_kind, 0)));
+                            }
+                            _ => {}
+                        }
                     }
-                    _ => {}
+                    PassAbi::Direct(DirectKind::One(eb)) => {
+                        llvm_params.push(llvm_eightbyte_ty(ctx.raw, *eb));
+                    }
+                    PassAbi::Direct(DirectKind::Two(e0, e1)) => {
+                        llvm_params.push(llvm_eightbyte_ty(ctx.raw, *e0));
+                        llvm_params.push(llvm_eightbyte_ty(ctx.raw, *e1));
+                    }
+                    PassAbi::IndirectSret => unreachable!(),
                 }
             }
-            fn_vals.insert(f.id, (fn_val, fn_ty));
+
+            let fn_ty = sys::LLVMFunctionType(ret_ty, llvm_params.as_mut_ptr(), llvm_params.len() as u32, 0);
+            let cname = CString::new(f.name.as_str()).expect("function name contains NUL");
+            let fn_val = sys::LLVMAddFunction(module.raw, cname.as_ptr(), fn_ty);
+            if matches!(f.unwind, UnwindMode::Abort) && nounwind_kind != 0 {
+                sys::LLVMAddAttributeAtIndex(
+                    fn_val,
+                    sys::LLVMAttributeFunctionIndex,
+                    sys::LLVMCreateEnumAttribute(ctx.raw, nounwind_kind, 0),
+                );
+            }
+            for (idx, attr) in attr_queue {
+                sys::LLVMAddAttributeAtIndex(fn_val, idx, attr);
+            }
+            fn_vals.insert(f.id, (fn_val, fn_ty, abi));
         }
 
-        // Define function bodies.
+        // Helper to coerce between an aggregate value in memory (alloca ptr) and SysV coerced LLVM type.
         let mut str_counter = 0u32;
         for f in &unit.fns {
             if f.is_extern_c {
                 continue;
             }
-            let (fn_val, _) = fn_vals[&f.id];
-
-            // Pre-create all basic blocks so forward branches resolve cleanly.
+            let (fn_val, _, abi) = fn_vals[&f.id].clone();
             let mut bbs = Vec::with_capacity(f.blocks.len());
             for bi in 0..f.blocks.len() {
                 let bname = CString::new(format!("bb{bi}")).unwrap();
                 bbs.push(sys::LLVMAppendBasicBlockInContext(ctx.raw, fn_val, bname.as_ptr()));
             }
 
-            // Allocas live in entry block so LLVM mem2reg/SROA promotes them effortlessly.
             sys::LLVMPositionBuilderAtEnd(builder.raw, bbs[0]);
             let mut local_slots = Vec::with_capacity(f.locals.len());
             for l in &f.locals {
                 let slot_ty = if l.is_inout_ptr {
                     ptr_ty
                 } else {
-                    llvm_type(ctx.raw, types, l.ty)
+                    llvm_type(ctx.raw, types, &struct_tys, l.ty)
                 };
                 let lname = CString::new(format!("l{}", l.id.0)).unwrap();
                 local_slots.push(sys::LLVMBuildAlloca(builder.raw, slot_ty, lname.as_ptr()));
+            }
+
+            // Pre-map logical param index -> reconstructed LLVM value matching `p.ty` (or `ptr` for inout).
+            let mut llvm_arg_cursor: u32 = if abi.ret == PassAbi::IndirectSret { 1 } else { 0 };
+            let mut param_rebuilt: Vec<sys::LLVMValueRef> = Vec::with_capacity(f.params.len());
+            for (pi, p) in f.params.iter().enumerate() {
+                let p_abi = &abi.args[pi];
+                let val = match p_abi {
+                    PassAbi::Ignore => std::ptr::null_mut(),
+                    PassAbi::Direct(DirectKind::Scalar) => {
+                        let v = sys::LLVMGetParam(fn_val, llvm_arg_cursor);
+                        llvm_arg_cursor += 1;
+                        v
+                    }
+                    PassAbi::IndirectByVal => {
+                        let src_ptr = sys::LLVMGetParam(fn_val, llvm_arg_cursor);
+                        llvm_arg_cursor += 1;
+                        let st_ty = llvm_type(ctx.raw, types, &struct_tys, p.ty);
+                        sys::LLVMBuildLoad2(builder.raw, st_ty, src_ptr, empty.as_ptr())
+                    }
+                    PassAbi::Direct(DirectKind::One(eb)) => {
+                        let raw_eb = sys::LLVMGetParam(fn_val, llvm_arg_cursor);
+                        llvm_arg_cursor += 1;
+                        let st_ty = llvm_type(ctx.raw, types, &struct_tys, p.ty);
+                        let eb_ty = llvm_eightbyte_ty(ctx.raw, *eb);
+                        let lay = layouts.layout_of(p.ty, types, structs);
+                        let buf_ty = if lay.size <= 8 { eb_ty } else { st_ty };
+                        let tmp = sys::LLVMBuildAlloca(builder.raw, buf_ty, empty.as_ptr());
+                        sys::LLVMBuildStore(builder.raw, raw_eb, tmp);
+                        sys::LLVMBuildLoad2(builder.raw, st_ty, tmp, empty.as_ptr())
+                    }
+                    PassAbi::Direct(DirectKind::Two(e0, e1)) => {
+                        let r0 = sys::LLVMGetParam(fn_val, llvm_arg_cursor);
+                        let r1 = sys::LLVMGetParam(fn_val, llvm_arg_cursor + 1);
+                        llvm_arg_cursor += 2;
+                        let st_ty = llvm_type(ctx.raw, types, &struct_tys, p.ty);
+                        let mut pair_els = [llvm_eightbyte_ty(ctx.raw, *e0), llvm_eightbyte_ty(ctx.raw, *e1)];
+                        let pair_ty = sys::LLVMStructTypeInContext(ctx.raw, pair_els.as_mut_ptr(), 2, 0);
+                        let tmp = sys::LLVMBuildAlloca(builder.raw, pair_ty, empty.as_ptr());
+                        let p0 = sys::LLVMBuildStructGEP2(builder.raw, pair_ty, tmp, 0, empty.as_ptr());
+                        let p1 = sys::LLVMBuildStructGEP2(builder.raw, pair_ty, tmp, 1, empty.as_ptr());
+                        sys::LLVMBuildStore(builder.raw, r0, p0);
+                        sys::LLVMBuildStore(builder.raw, r1, p1);
+                        sys::LLVMBuildLoad2(builder.raw, st_ty, tmp, empty.as_ptr())
+                    }
+                    PassAbi::IndirectSret => unreachable!(),
+                };
+                param_rebuilt.push(val);
             }
 
             let mut vals: Vec<sys::LLVMValueRef> = vec![std::ptr::null_mut(); f.insts.len()];
@@ -193,16 +365,11 @@ fn lower_module(
                 sys::LLVMPositionBuilderAtEnd(builder.raw, bbs[bi]);
                 for &vid in &b.insts {
                     let inst = &f.insts[vid.0 as usize];
-                    let ty = llvm_type(ctx.raw, types, inst.ty);
+                    let ty = llvm_type(ctx.raw, types, &struct_tys, inst.ty);
                     let v = match &inst.kind {
                         InstKind::ConstInt(n) => sys::LLVMConstInt(ty, *n, 0),
                         InstKind::ConstFloat(bits) => {
-                            let val = if matches!(types.kind(inst.ty), TypeKind::F32) {
-                                f32::from_bits(*bits as u32) as f64
-                            } else {
-                                f64::from_bits(*bits)
-                            };
-                            sys::LLVMConstReal(ty, val)
+                            sys::LLVMConstReal(ty, f64::from_bits(*bits))
                         }
                         InstKind::ConstBool(bv) => {
                             sys::LLVMConstInt(sys::LLVMInt1TypeInContext(ctx.raw), *bv as u64, 0)
@@ -215,20 +382,19 @@ fn lower_module(
                                 ctx.raw,
                                 bytes.as_ptr() as *const _,
                                 bytes.len() as u32,
-                                0, // NUL-terminated for C interop (`puts`, `printf`)
+                                0,
                             );
-                            let gty = sys::LLVMTypeOf(cstr);
-                            let glob = sys::LLVMAddGlobal(module.raw, gty, gname.as_ptr());
+                            let glob = sys::LLVMAddGlobal(module.raw, sys::LLVMTypeOf(cstr), gname.as_ptr());
                             sys::LLVMSetInitializer(glob, cstr);
                             sys::LLVMSetGlobalConstant(glob, 1);
                             glob
                         }
-                        InstKind::Param(idx) => sys::LLVMGetParam(fn_val, *idx),
+                        InstKind::Param(idx) => param_rebuilt[*idx as usize],
                         InstKind::LoadLocal(lid) => {
                             let slot = local_slots[lid.0 as usize];
                             if f.locals[lid.0 as usize].is_inout_ptr {
-                                let target_ptr = sys::LLVMBuildLoad2(builder.raw, ptr_ty, slot, empty.as_ptr());
-                                sys::LLVMBuildLoad2(builder.raw, ty, target_ptr, empty.as_ptr())
+                                let tptr = sys::LLVMBuildLoad2(builder.raw, ptr_ty, slot, empty.as_ptr());
+                                sys::LLVMBuildLoad2(builder.raw, ty, tptr, empty.as_ptr())
                             } else {
                                 sys::LLVMBuildLoad2(builder.raw, ty, slot, empty.as_ptr())
                             }
@@ -242,7 +408,7 @@ fn lower_module(
                             }
                         }
                         InstKind::LoadPtr(p, elem_ty) => {
-                            let ety = llvm_type(ctx.raw, types, *elem_ty);
+                            let ety = llvm_type(ctx.raw, types, &struct_tys, *elem_ty);
                             sys::LLVMBuildLoad2(builder.raw, ety, vals[p.0 as usize], empty.as_ptr())
                         }
                         InstKind::StoreLocal(lid, src) => {
@@ -251,12 +417,45 @@ fn lower_module(
                             if f.locals[lid.0 as usize].is_inout_ptr
                                 && !matches!(f.insts[src.0 as usize].kind, InstKind::Param(_))
                             {
-                                let target_ptr = sys::LLVMBuildLoad2(builder.raw, ptr_ty, slot, empty.as_ptr());
-                                sys::LLVMBuildStore(builder.raw, sv, target_ptr);
+                                let tptr = sys::LLVMBuildLoad2(builder.raw, ptr_ty, slot, empty.as_ptr());
+                                sys::LLVMBuildStore(builder.raw, sv, tptr);
                             } else if !sv.is_null() {
                                 sys::LLVMBuildStore(builder.raw, sv, slot);
                             }
                             std::ptr::null_mut()
+                        }
+                        InstKind::StoreField(lid, path, src) => {
+                            let mut cur_ptr = if f.locals[lid.0 as usize].is_inout_ptr {
+                                sys::LLVMBuildLoad2(builder.raw, ptr_ty, local_slots[lid.0 as usize], empty.as_ptr())
+                            } else {
+                                local_slots[lid.0 as usize]
+                            };
+                            for &(sid, log_idx) in path {
+                                let phys = l2p[sid.0 as usize][log_idx];
+                                cur_ptr = sys::LLVMBuildStructGEP2(
+                                    builder.raw,
+                                    struct_tys[sid.0 as usize],
+                                    cur_ptr,
+                                    phys,
+                                    empty.as_ptr(),
+                                );
+                            }
+                            sys::LLVMBuildStore(builder.raw, vals[src.0 as usize], cur_ptr);
+                            std::ptr::null_mut()
+                        }
+                        InstKind::MakeStruct(sid, fields) => {
+                            let st_ty = struct_tys[sid.0 as usize];
+                            let tmp = sys::LLVMBuildAlloca(builder.raw, st_ty, empty.as_ptr());
+                            for (log_idx, &fv) in fields.iter().enumerate() {
+                                let phys = l2p[sid.0 as usize][log_idx];
+                                let fp = sys::LLVMBuildStructGEP2(builder.raw, st_ty, tmp, phys, empty.as_ptr());
+                                sys::LLVMBuildStore(builder.raw, vals[fv.0 as usize], fp);
+                            }
+                            sys::LLVMBuildLoad2(builder.raw, st_ty, tmp, empty.as_ptr())
+                        }
+                        InstKind::ExtractField(base, sid, log_idx) => {
+                            let phys = l2p[sid.0 as usize][*log_idx];
+                            sys::LLVMBuildExtractValue(builder.raw, vals[base.0 as usize], phys, empty.as_ptr())
                         }
                         InstKind::Add(a, b, _) => sys::LLVMBuildAdd(builder.raw, vals[a.0 as usize], vals[b.0 as usize], empty.as_ptr()),
                         InstKind::Sub(a, b, _) => sys::LLVMBuildSub(builder.raw, vals[a.0 as usize], vals[b.0 as usize], empty.as_ptr()),
@@ -319,17 +518,80 @@ fn lower_module(
                             }
                         }
                         InstKind::Call(callee, args) => {
-                            let (cval, cty) = fn_vals[callee];
-                            let mut llvm_args: Vec<sys::LLVMValueRef> =
-                                args.iter().map(|a| vals[a.0 as usize]).collect();
-                            sys::LLVMBuildCall2(
+                            let (cval, cty, cabi) = fn_vals[callee].clone();
+                            let mut llvm_args: Vec<sys::LLVMValueRef> = Vec::new();
+                            let sret_slot = if cabi.ret == PassAbi::IndirectSret {
+                                let slot = sys::LLVMBuildAlloca(builder.raw, ty, empty.as_ptr());
+                                llvm_args.push(slot);
+                                Some(slot)
+                            } else {
+                                None
+                            };
+
+                            for (ai, &av) in args.iter().enumerate() {
+                                let a_val = vals[av.0 as usize];
+                                let a_ty = f.insts[av.0 as usize].ty;
+                                match &cabi.args[ai] {
+                                    PassAbi::Ignore => {}
+                                    PassAbi::Direct(DirectKind::Scalar) => llvm_args.push(a_val),
+                                    PassAbi::IndirectByVal => {
+                                        let lay = layouts.layout_of(a_ty, types, structs);
+                                        let st_ty = llvm_type(ctx.raw, types, &struct_tys, a_ty);
+                                        let tmp = sys::LLVMBuildAlloca(builder.raw, st_ty, empty.as_ptr());
+                                        sys::LLVMSetAlignment(tmp, lay.align as u32);
+                                        sys::LLVMBuildStore(builder.raw, a_val, tmp);
+                                        llvm_args.push(tmp);
+                                    }
+                                    PassAbi::Direct(DirectKind::One(eb)) => {
+                                        let eb_ty = llvm_eightbyte_ty(ctx.raw, *eb);
+                                        let tmp = sys::LLVMBuildAlloca(builder.raw, eb_ty, empty.as_ptr());
+                                        sys::LLVMBuildStore(builder.raw, sys::LLVMConstInt(i64_ty, 0, 0), tmp);
+                                        sys::LLVMBuildStore(builder.raw, a_val, tmp);
+                                        llvm_args.push(sys::LLVMBuildLoad2(builder.raw, eb_ty, tmp, empty.as_ptr()));
+                                    }
+                                    PassAbi::Direct(DirectKind::Two(e0, e1)) => {
+                                        let mut pair_els = [llvm_eightbyte_ty(ctx.raw, *e0), llvm_eightbyte_ty(ctx.raw, *e1)];
+                                        let pair_ty = sys::LLVMStructTypeInContext(ctx.raw, pair_els.as_mut_ptr(), 2, 0);
+                                        let tmp = sys::LLVMBuildAlloca(builder.raw, pair_ty, empty.as_ptr());
+                                        sys::LLVMBuildStore(builder.raw, a_val, tmp);
+                                        let p0 = sys::LLVMBuildStructGEP2(builder.raw, pair_ty, tmp, 0, empty.as_ptr());
+                                        let p1 = sys::LLVMBuildStructGEP2(builder.raw, pair_ty, tmp, 1, empty.as_ptr());
+                                        llvm_args.push(sys::LLVMBuildLoad2(builder.raw, pair_els[0], p0, empty.as_ptr()));
+                                        llvm_args.push(sys::LLVMBuildLoad2(builder.raw, pair_els[1], p1, empty.as_ptr()));
+                                    }
+                                    PassAbi::IndirectSret => unreachable!(),
+                                }
+                            }
+
+                            let call_res = sys::LLVMBuildCall2(
                                 builder.raw,
                                 cty,
                                 cval,
                                 llvm_args.as_mut_ptr(),
                                 llvm_args.len() as u32,
                                 empty.as_ptr(),
-                            )
+                            );
+                            if let Some(slot) = sret_slot {
+                                sys::LLVMBuildLoad2(builder.raw, ty, slot, empty.as_ptr())
+                            } else {
+                                match &cabi.ret {
+                                    PassAbi::Ignore | PassAbi::Direct(DirectKind::Scalar) => call_res,
+                                    PassAbi::Direct(DirectKind::One(eb)) => {
+                                        let eb_ty = llvm_eightbyte_ty(ctx.raw, *eb);
+                                        let tmp = sys::LLVMBuildAlloca(builder.raw, eb_ty, empty.as_ptr());
+                                        sys::LLVMBuildStore(builder.raw, call_res, tmp);
+                                        sys::LLVMBuildLoad2(builder.raw, ty, tmp, empty.as_ptr())
+                                    }
+                                    PassAbi::Direct(DirectKind::Two(e0, e1)) => {
+                                        let mut pair_els = [llvm_eightbyte_ty(ctx.raw, *e0), llvm_eightbyte_ty(ctx.raw, *e1)];
+                                        let pair_ty = sys::LLVMStructTypeInContext(ctx.raw, pair_els.as_mut_ptr(), 2, 0);
+                                        let tmp = sys::LLVMBuildAlloca(builder.raw, pair_ty, empty.as_ptr());
+                                        sys::LLVMBuildStore(builder.raw, call_res, tmp);
+                                        sys::LLVMBuildLoad2(builder.raw, ty, tmp, empty.as_ptr())
+                                    }
+                                    PassAbi::IndirectByVal | PassAbi::IndirectSret => unreachable!(),
+                                }
+                            }
                         }
                     };
                     vals[vid.0 as usize] = v;
@@ -339,38 +601,52 @@ fn lower_module(
                     Terminator::Jump(t) => {
                         sys::LLVMBuildBr(builder.raw, bbs[t.0 as usize]);
                     }
-                    Terminator::Branch {
-                        cond,
-                        then_bb,
-                        else_bb,
-                    } => {
-                        sys::LLVMBuildCondBr(
-                            builder.raw,
-                            vals[cond.0 as usize],
-                            bbs[then_bb.0 as usize],
-                            bbs[else_bb.0 as usize],
-                        );
+                    Terminator::Branch { cond, then_bb, else_bb } => {
+                        sys::LLVMBuildCondBr(builder.raw, vals[cond.0 as usize], bbs[then_bb.0 as usize], bbs[else_bb.0 as usize]);
                     }
                     Terminator::Return(Some(v)) => {
                         let rv = vals[v.0 as usize];
-                        if rv.is_null() {
-                            sys::LLVMBuildRetVoid(builder.raw);
-                        } else {
-                            sys::LLVMBuildRet(builder.raw, rv);
+                        match &abi.ret {
+                            PassAbi::Ignore => {
+                                sys::LLVMBuildRetVoid(builder.raw);
+                            }
+                            PassAbi::Direct(DirectKind::Scalar) => {
+                                sys::LLVMBuildRet(builder.raw, rv);
+                            }
+                            PassAbi::IndirectSret => {
+                                let sret_ptr = sys::LLVMGetParam(fn_val, 0);
+                                let lay = layouts.layout_of(f.ret, types, structs);
+                                let st_ty = llvm_type(ctx.raw, types, &struct_tys, f.ret);
+                                let tmp = sys::LLVMBuildAlloca(builder.raw, st_ty, empty.as_ptr());
+                                sys::LLVMBuildStore(builder.raw, rv, tmp);
+                                let sz = sys::LLVMConstInt(i64_ty, lay.size, 0);
+                                sys::LLVMBuildMemCpy(builder.raw, sret_ptr, lay.align as u32, tmp, lay.align as u32, sz);
+                                sys::LLVMBuildRetVoid(builder.raw);
+                            }
+                            PassAbi::Direct(DirectKind::One(eb)) => {
+                                let eb_ty = llvm_eightbyte_ty(ctx.raw, *eb);
+                                let tmp = sys::LLVMBuildAlloca(builder.raw, eb_ty, empty.as_ptr());
+                                sys::LLVMBuildStore(builder.raw, sys::LLVMConstInt(i64_ty, 0, 0), tmp);
+                                sys::LLVMBuildStore(builder.raw, rv, tmp);
+                                let coerced = sys::LLVMBuildLoad2(builder.raw, eb_ty, tmp, empty.as_ptr());
+                                sys::LLVMBuildRet(builder.raw, coerced);
+                            }
+                            PassAbi::Direct(DirectKind::Two(e0, e1)) => {
+                                let mut pair_els = [llvm_eightbyte_ty(ctx.raw, *e0), llvm_eightbyte_ty(ctx.raw, *e1)];
+                                let pair_ty = sys::LLVMStructTypeInContext(ctx.raw, pair_els.as_mut_ptr(), 2, 0);
+                                let tmp = sys::LLVMBuildAlloca(builder.raw, pair_ty, empty.as_ptr());
+                                sys::LLVMBuildStore(builder.raw, rv, tmp);
+                                let coerced = sys::LLVMBuildLoad2(builder.raw, pair_ty, tmp, empty.as_ptr());
+                                sys::LLVMBuildRet(builder.raw, coerced);
+                            }
+                            PassAbi::IndirectByVal => unreachable!(),
                         }
                     }
                     Terminator::Return(None) => {
                         sys::LLVMBuildRetVoid(builder.raw);
                     }
                     Terminator::Trap => {
-                        sys::LLVMBuildCall2(
-                            builder.raw,
-                            trap_ty,
-                            trap_fn,
-                            std::ptr::null_mut(),
-                            0,
-                            empty.as_ptr(),
-                        );
+                        sys::LLVMBuildCall2(builder.raw, trap_ty, trap_fn, std::ptr::null_mut(), 0, empty.as_ptr());
                         sys::LLVMBuildUnreachable(builder.raw);
                     }
                     Terminator::Unreachable => {
@@ -391,6 +667,8 @@ impl CodegenBackend for LlvmBackend {
         &self,
         unit: &AirModule,
         types: &TypeInterner,
+        structs: &[StructDef],
+        layouts: &mut LayoutCache,
         target: &TargetSpec,
         opt: OptLevel,
         verify_ir: bool,
@@ -415,7 +693,7 @@ impl CodegenBackend for LlvmBackend {
         tm.apply_to_module(&module, &target.triple)
             .map_err(CodegenError::new)?;
 
-        lower_module(&ctx, &module, &builder, unit, types);
+        lower_module(&ctx, &module, &builder, unit, types, structs, layouts);
 
         if verify_ir || cfg!(debug_assertions) {
             module.verify().map_err(|e| {

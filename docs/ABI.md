@@ -1,6 +1,6 @@
 # Application Binary Interface (`ABI.md`)
 
-> **Status:** `ACCEPTED` priority target (`x86_64-unknown-linux-gnu`, System V AMD64 ABI, `ADR-008`), MVS param lowering (`ADR-006`), `panic=abort` (`ADR-014`). Internal Artha calling convention and mangling are `PROPOSED` (**unstable** until v1.0).
+> **Status:** `ACCEPTED` priority target (`x86_64-unknown-linux-gnu`, System V AMD64 ABI, `ADR-008`), MVS param lowering (`ADR-006`), `panic=abort` (`ADR-014`). **SysV AMD64 struct layout (`#[repr(C)]`/`#[repr(artha)]`), aggregate classification (`INTEGER`/`SSE`/`MEMORY`/`sret`/`byval`), register-spill tracking, and bidirectional `clang` C interop are `IMPLEMENTED`** (`tests/abi/`, `crates/artha-cg-llvm/src/sysv.rs`). Internal Artha calling convention and mangling remain `PROPOSED` (**unstable** until v1.0).
 > Cross-references: [TYPE_SYSTEM.md](TYPE_SYSTEM.md), [MEMORY_MODEL.md](MEMORY_MODEL.md), [CODEGEN.md](CODEGEN.md), [STDLIB.md](STDLIB.md).
 
 ---

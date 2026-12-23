@@ -73,6 +73,9 @@ pub const LLVMRelocPIC: c_int = 2;
 pub const LLVMCodeModelDefault: c_int = 0;
 pub const LLVMObjectFile: c_int = 1;
 pub const LLVMAttributeFunctionIndex: c_uint = u32::MAX;
+pub const LLVMAttributeReturnIndex: c_uint = 0;
+pub const LLVMExternalLinkage: c_int = 0;
+pub const LLVMInternalLinkage: c_int = 8;
 
 // LLVMIntPredicate (verified from /usr/include/llvm-c/Core.h)
 pub const LLVMIntEQ: c_int = 32;
@@ -121,6 +124,14 @@ extern "C" {
     pub fn LLVMFloatTypeInContext(c: LLVMContextRef) -> LLVMTypeRef;
     pub fn LLVMDoubleTypeInContext(c: LLVMContextRef) -> LLVMTypeRef;
     pub fn LLVMPointerTypeInContext(c: LLVMContextRef, address_space: c_uint) -> LLVMTypeRef;
+    pub fn LLVMStructTypeInContext(
+        c: LLVMContextRef,
+        element_types: *mut LLVMTypeRef,
+        element_count: c_uint,
+        packed: LLVMBool,
+    ) -> LLVMTypeRef;
+    pub fn LLVMArrayType2(element_type: LLVMTypeRef, element_count: u64) -> LLVMTypeRef;
+    pub fn LLVMVectorType(element_type: LLVMTypeRef, element_count: c_uint) -> LLVMTypeRef;
     pub fn LLVMFunctionType(
         return_type: LLVMTypeRef,
         param_types: *mut LLVMTypeRef,
@@ -147,7 +158,14 @@ extern "C" {
         kind_id: c_uint,
         val: u64,
     ) -> LLVMAttributeRef;
+    pub fn LLVMCreateTypeAttribute(
+        c: LLVMContextRef,
+        kind_id: c_uint,
+        type_ref: LLVMTypeRef,
+    ) -> LLVMAttributeRef;
     pub fn LLVMAddAttributeAtIndex(f: LLVMValueRef, idx: c_uint, a: LLVMAttributeRef);
+    pub fn LLVMSetLinkage(global: LLVMValueRef, linkage: c_int);
+    pub fn LLVMSetAlignment(v: LLVMValueRef, bytes: c_uint);
 
     pub fn LLVMConstInt(
         int_ty: LLVMTypeRef,
@@ -174,6 +192,34 @@ extern "C" {
         name: *const c_char,
     ) -> LLVMValueRef;
     pub fn LLVMBuildStore(b: LLVMBuilderRef, val: LLVMValueRef, ptr: LLVMValueRef) -> LLVMValueRef;
+    pub fn LLVMBuildStructGEP2(
+        b: LLVMBuilderRef,
+        ty: LLVMTypeRef,
+        pointer: LLVMValueRef,
+        idx: c_uint,
+        name: *const c_char,
+    ) -> LLVMValueRef;
+    pub fn LLVMBuildExtractValue(
+        b: LLVMBuilderRef,
+        agg_val: LLVMValueRef,
+        index: c_uint,
+        name: *const c_char,
+    ) -> LLVMValueRef;
+    pub fn LLVMBuildInsertValue(
+        b: LLVMBuilderRef,
+        agg_val: LLVMValueRef,
+        elt_val: LLVMValueRef,
+        index: c_uint,
+        name: *const c_char,
+    ) -> LLVMValueRef;
+    pub fn LLVMBuildMemCpy(
+        b: LLVMBuilderRef,
+        dst: LLVMValueRef,
+        dst_align: c_uint,
+        src: LLVMValueRef,
+        src_align: c_uint,
+        size: LLVMValueRef,
+    ) -> LLVMValueRef;
 
     pub fn LLVMBuildAdd(b: LLVMBuilderRef, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
     pub fn LLVMBuildSub(b: LLVMBuilderRef, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;

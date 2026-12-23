@@ -78,6 +78,7 @@ pub enum TokenKind {
     Caret,
     Bang,
     Tilde,
+    Hash,
     Question,
     Eq,
     EqEq,
@@ -387,6 +388,7 @@ pub fn lex(file: FileId, source: &str, diags: &mut DiagSink) -> TokenStream {
             b',' => (TokenKind::Comma, 1),
             b';' => (TokenKind::Semicolon, 1),
             b'?' => (TokenKind::Question, 1),
+            b'#' => (TokenKind::Hash, 1),
             b'~' => (TokenKind::Tilde, 1),
             b':' => {
                 if next == b':' {

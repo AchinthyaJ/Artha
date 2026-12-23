@@ -22,6 +22,7 @@ pub struct CompileOptions {
     pub verify_ir: bool,
     pub emit_air: bool,
     pub emit_llvm: bool,
+    pub emit_obj: bool,
     pub timings: bool,
     pub timings_json: bool,
 }
@@ -66,7 +67,7 @@ pub fn compile_file(opts: &CompileOptions, timings: &mut Timings) -> Result<Comp
     }
 
     // Stage 5, 6, 7, 8: Resolve + Typecheck + HIR + MVS checks
-    let hir = timings.measure("5_8_sema_hir_mvs", || {
+    let mut hir = timings.measure("5_8_sema_hir_mvs", || {
         artha_sema::analyze(&ast, &interner, &mut diags)
     });
     timings.counters.hir_nodes = hir.node_count();
@@ -105,10 +106,29 @@ pub fn compile_file(opts: &CompileOptions, timings: &mut Timings) -> Result<Comp
     let backend = LlvmBackend::new();
     let artifact = timings
         .measure("10_11_llvm_codegen", || {
-            backend.compile_unit(&air, &hir.types, &target, opts.opt, opts.verify_ir, opts.emit_llvm)
+            backend.compile_unit(
+                &air,
+                &hir.types,
+                &hir.structs,
+                &mut hir.layouts,
+                &target,
+                opts.opt,
+                opts.verify_ir,
+                opts.emit_llvm,
+            )
         })
         .map_err(|e| e.message)?;
     timings.counters.object_bytes = artifact.bytes.len();
+
+    if opts.emit_obj {
+        std::fs::write(&opts.output, &artifact.bytes)
+            .map_err(|e| format!("failed to write object '{}': {e}", opts.output.display()))?;
+        return Ok(CompileResult {
+            binary_path: opts.output.clone(),
+            air_text,
+            llvm_ir_text: artifact.llvm_ir_text,
+        });
+    }
 
     // Stage 12: Link ELF64 executable (`mold` -> `ld.lld` -> `ld`)
     let obj_path = temp_obj_path(&opts.output);

@@ -122,7 +122,13 @@ impl<'a> Parser<'a> {
     fn sync_item(&mut self) {
         while !matches!(
             self.peek(),
-            TokenKind::Eof | TokenKind::KwFn | TokenKind::KwPub | TokenKind::KwExtern | TokenKind::RBrace
+            TokenKind::Eof
+                | TokenKind::Hash
+                | TokenKind::KwFn
+                | TokenKind::KwStruct
+                | TokenKind::KwPub
+                | TokenKind::KwExtern
+                | TokenKind::RBrace
         ) {
             self.bump();
         }
@@ -158,24 +164,62 @@ impl<'a> Parser<'a> {
             let before = self.pos;
             self.parse_item();
             if self.pos == before && self.peek() != TokenKind::Eof {
-                // Guarantee forward progress on any recovery path.
                 self.bump();
             }
         }
     }
 
-    fn parse_item(&mut self) {
+    fn parse_attrs(&mut self) -> (bool /* no_mangle */, ReprKind) {
         let mut no_mangle = false;
-        while self.eat(TokenKind::Ident) && false {}
-        // Optional `#[no_mangle]` attribute (simple subset)
-        while self.peek() == TokenKind::Eof {
-            return;
+        let mut repr = ReprKind::Artha;
+        while self.eat(TokenKind::Hash) {
+            let sp = self.span();
+            if self.expect(TokenKind::LBracket, "'['").is_none() {
+                break;
+            }
+            if let Some((idx, _)) = self.expect(TokenKind::Ident, "attribute name") {
+                match self.text(idx) {
+                    "no_mangle" => no_mangle = true,
+                    "repr" => {
+                        if self.expect(TokenKind::LParen, "'('").is_some() {
+                            if let Some((r_idx, r_sp)) = self.expect(TokenKind::Ident, "repr kind") {
+                                match self.text(r_idx) {
+                                    "C" => repr = ReprKind::C,
+                                    "artha" => repr = ReprKind::Artha,
+                                    other => self.diags.error(
+                                        "E0020",
+                                        format!("unknown repr '{other}' (supported: C, artha)"),
+                                        r_sp,
+                                    ),
+                                }
+                            }
+                            self.expect(TokenKind::RParen, "')'");
+                        }
+                    }
+                    other => self.diags.error(
+                        "E0020",
+                        format!("unknown attribute '#[{other}]'"),
+                        sp,
+                    ),
+                }
+            }
+            self.expect(TokenKind::RBracket, "']'");
         }
+        (no_mangle, repr)
+    }
+
+    fn parse_item(&mut self) {
+        let (no_mangle, repr) = self.parse_attrs();
         let is_pub = self.eat(TokenKind::KwPub);
         match self.peek() {
             TokenKind::KwFn => {
                 if let Some(decl) = self.parse_fn_decl(is_pub, false, no_mangle) {
                     self.ast.fns.push(decl);
+                }
+            }
+            TokenKind::KwStruct => {
+                if let Some(sd) = self.parse_struct_decl(is_pub, repr) {
+                    self.ast.structs.push(sd);
                 }
             }
             TokenKind::KwExtern => {
@@ -204,26 +248,37 @@ impl<'a> Parser<'a> {
                     return;
                 }
                 while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
+                    let (fn_no_mangle, _) = self.parse_attrs();
                     let epub = self.eat(TokenKind::KwPub);
-                    if let Some(decl) = self.parse_fn_decl(epub, abi_ok, true) {
-                        self.ast.fns.push(decl);
+                    if self.peek() == TokenKind::KwFn {
+                        if let Some(decl) = self.parse_fn_decl(epub, abi_ok, fn_no_mangle || true) {
+                            self.ast.fns.push(decl);
+                        } else {
+                            self.sync_stmt();
+                        }
                     } else {
+                        self.diags.error(
+                            "E0013",
+                            format!("expected `fn` in extern block, found {:?}", self.peek()),
+                            self.span(),
+                        );
                         self.sync_stmt();
                     }
                 }
                 self.expect(TokenKind::RBrace, "'}'");
             }
-            TokenKind::KwStruct | TokenKind::KwEnum | TokenKind::KwInterface | TokenKind::KwImpl | TokenKind::KwImport | TokenKind::KwConst | TokenKind::KwType => {
+            TokenKind::KwEnum
+            | TokenKind::KwInterface
+            | TokenKind::KwImpl
+            | TokenKind::KwImport
+            | TokenKind::KwConst
+            | TokenKind::KwType => {
                 let sp = self.span();
                 self.diags.error(
                     "E0099",
-                    format!(
-                        "unsupported top-level construct {:?} in vertical-slice prototype",
-                        self.peek()
-                    ),
+                    format!("unsupported top-level construct {:?}", self.peek()),
                     sp,
                 );
-                let _ = &mut no_mangle;
                 self.bump();
                 self.sync_item();
             }
@@ -237,6 +292,47 @@ impl<'a> Parser<'a> {
                 self.sync_item();
             }
         }
+    }
+
+    fn parse_struct_decl(&mut self, is_pub: bool, repr: ReprKind) -> Option<StructDecl> {
+        let (_, _, start) = self.bump(); // `struct`
+        let (name_idx, _) = self.expect(TokenKind::Ident, "struct name")?;
+        let name = self.interner.intern(self.text(name_idx));
+        if self.peek() == TokenKind::LBracket {
+            self.diags.error("E0099", "generic structs `[T]` not yet implemented", self.span());
+            self.sync_item();
+            return None;
+        }
+        self.expect(TokenKind::LBrace, "'{'")?;
+        let mut fields = Vec::new();
+        while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
+            let f_pub = self.eat(TokenKind::KwPub);
+            let f_sp = self.span();
+            let Some((fn_idx, _)) = self.expect(TokenKind::Ident, "field name") else {
+                self.sync_item();
+                return None;
+            };
+            let fname = self.interner.intern(self.text(fn_idx));
+            self.expect(TokenKind::Colon, "':'")?;
+            let ty = self.parse_type()?;
+            fields.push(FieldDecl {
+                is_pub: f_pub,
+                name: fname,
+                ty,
+                span: f_sp,
+            });
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::RBrace, "'}'")?;
+        Some(StructDecl {
+            is_pub,
+            repr,
+            name,
+            fields,
+            span: start,
+        })
     }
 
     fn parse_fn_decl(&mut self, is_pub: bool, is_extern_c: bool, no_mangle: bool) -> Option<FnDecl> {
@@ -255,11 +351,7 @@ impl<'a> Parser<'a> {
 
         if self.peek() == TokenKind::LBracket {
             let sp = self.span();
-            self.diags.error(
-                "E0099",
-                "generic parameters `[T]` are not yet supported in vertical-slice prototype",
-                sp,
-            );
+            self.diags.error("E0099", "generic parameters `[T]` not yet implemented", sp);
             self.sync_item();
             return None;
         }
@@ -342,11 +434,7 @@ impl<'a> Parser<'a> {
                 let (_, idx, sp) = self.bump();
                 let sym = self.interner.intern(self.text(idx));
                 if self.peek() == TokenKind::LBracket || self.peek() == TokenKind::ColonColon {
-                    self.diags.error(
-                        "E0099",
-                        "generic type arguments are not yet supported in vertical-slice prototype",
-                        self.span(),
-                    );
+                    self.diags.error("E0099", "generic type arguments not yet implemented", self.span());
                 }
                 self.ast.add_type(TypeAstKind::Named(sym), sp)
             }
@@ -355,8 +443,7 @@ impl<'a> Parser<'a> {
                 if self.eat(TokenKind::RParen) {
                     self.ast.add_type(TypeAstKind::Unit, sp)
                 } else {
-                    self.diags
-                        .error("E0099", "tuple types not yet supported in vertical-slice prototype", sp);
+                    self.diags.error("E0099", "tuple types not yet implemented", sp);
                     self.ast.add_type(TypeAstKind::Error, sp)
                 }
             }
@@ -371,8 +458,7 @@ impl<'a> Parser<'a> {
                 } else if self.eat(TokenKind::KwConst) {
                     false
                 } else {
-                    self.diags
-                        .error("E0016", "expected 'const' or 'mut' after '*'", self.span());
+                    self.diags.error("E0016", "expected 'const' or 'mut' after '*'", self.span());
                     false
                 };
                 let inner = self.parse_type()?;
@@ -386,6 +472,17 @@ impl<'a> Parser<'a> {
         };
         self.leave_depth();
         Some(res)
+    }
+
+    fn lookahead_is_place_assign(&self) -> bool {
+        if self.peek() != TokenKind::Ident {
+            return false;
+        }
+        let mut off = 1;
+        while self.peek_at(off) == TokenKind::Dot && self.peek_at(off + 1) == TokenKind::Ident {
+            off += 2;
+        }
+        is_assign_op(self.peek_at(off))
     }
 
     fn parse_block(&mut self) -> Option<BlockId> {
@@ -416,7 +513,7 @@ impl<'a> Parser<'a> {
                     let val = if self.peek() == TokenKind::Semicolon {
                         None
                     } else {
-                        Some(self.parse_expr(0))
+                        Some(self.parse_expr(0, true))
                     };
                     self.expect(TokenKind::Semicolon, "';'");
                     stmts.push(self.ast.add_stmt(StmtKind::Return(val), sp));
@@ -433,17 +530,33 @@ impl<'a> Parser<'a> {
                     self.expect(TokenKind::Semicolon, "';'");
                     stmts.push(self.ast.add_stmt(StmtKind::Continue, sp));
                 }
-                TokenKind::Ident if is_assign_op(self.peek_at(1)) => {
+                TokenKind::Ident if self.lookahead_is_place_assign() => {
                     let (_, name_idx, sp) = self.bump();
                     let target = self.interner.intern(self.text(name_idx));
+                    let mut fields = Vec::new();
+                    while self.eat(TokenKind::Dot) {
+                        if let Some((f_idx, _)) = self.expect(TokenKind::Ident, "field name") {
+                            fields.push(self.interner.intern(self.text(f_idx)));
+                        } else {
+                            break;
+                        }
+                    }
                     let (op_kind, _, _) = self.bump();
                     let op = tok_to_assign_op(op_kind);
-                    let value = self.parse_expr(0);
+                    let value = self.parse_expr(0, true);
                     self.expect(TokenKind::Semicolon, "';'");
-                    stmts.push(self.ast.add_stmt(StmtKind::Assign { target, op, value }, sp));
+                    stmts.push(self.ast.add_stmt(
+                        StmtKind::Assign {
+                            target,
+                            fields,
+                            op,
+                            value,
+                        },
+                        sp,
+                    ));
                 }
                 _ => {
-                    let expr = self.parse_expr(0);
+                    let expr = self.parse_expr(0, true);
                     let expr_span = self.ast.exprs[expr.0 as usize].span;
                     let is_block_like = matches!(
                         self.ast.exprs[expr.0 as usize].kind,
@@ -492,7 +605,7 @@ impl<'a> Parser<'a> {
             None
         };
         self.expect(TokenKind::Eq, "'='")?;
-        let init = self.parse_expr(0);
+        let init = self.parse_expr(0, true);
         self.expect(TokenKind::Semicolon, "';'")?;
         Some(self.ast.add_stmt(
             StmtKind::Let {
@@ -505,15 +618,25 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    fn parse_expr(&mut self, min_bp: u8) -> ExprId {
+    fn parse_expr(&mut self, min_bp: u8, allow_struct_lit: bool) -> ExprId {
         let sp = self.span();
         if !self.enter_depth(sp) {
             return self.ast.add_expr(ExprKind::Error, sp);
         }
-        let mut lhs = self.parse_prefix();
+        let mut lhs = self.parse_prefix(allow_struct_lit);
+
+        // Postfix field projections (`a.b.c`) bind tighter than unary/as/binary.
+        while self.eat(TokenKind::Dot) {
+            let fsp = self.span();
+            if let Some((f_idx, _)) = self.expect(TokenKind::Ident, "field name") {
+                let field = self.interner.intern(self.text(f_idx));
+                lhs = self.ast.add_expr(ExprKind::Field { base: lhs, field }, fsp);
+            } else {
+                break;
+            }
+        }
 
         loop {
-            // Postfix `as` cast (highest binding among binary-like ops)
             if self.peek() == TokenKind::KwAs && 23 >= min_bp {
                 let op_sp = self.span();
                 self.bump();
@@ -531,7 +654,7 @@ impl<'a> Parser<'a> {
             }
             let op_sp = self.span();
             self.bump();
-            let rhs = self.parse_expr(r_bp);
+            let rhs = self.parse_expr(r_bp, allow_struct_lit);
             lhs = self.ast.add_expr(ExprKind::Binary { op, lhs, rhs }, op_sp);
         }
 
@@ -539,7 +662,7 @@ impl<'a> Parser<'a> {
         lhs
     }
 
-    fn parse_prefix(&mut self) -> ExprId {
+    fn parse_prefix(&mut self, allow_struct_lit: bool) -> ExprId {
         let sp = self.span();
         match self.peek() {
             TokenKind::IntLit => {
@@ -593,7 +716,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Minus => {
                 self.bump();
-                let expr = self.parse_expr(21);
+                let expr = self.parse_expr(21, allow_struct_lit);
                 self.ast.add_expr(
                     ExprKind::Unary {
                         op: UnaryOp::Neg,
@@ -604,7 +727,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Bang => {
                 self.bump();
-                let expr = self.parse_expr(21);
+                let expr = self.parse_expr(21, allow_struct_lit);
                 self.ast.add_expr(
                     ExprKind::Unary {
                         op: UnaryOp::Not,
@@ -615,7 +738,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::KwMove => {
                 self.bump();
-                let expr = self.parse_expr(21);
+                let expr = self.parse_expr(21, allow_struct_lit);
                 self.ast.add_expr(
                     ExprKind::Unary {
                         op: UnaryOp::Move,
@@ -628,11 +751,7 @@ impl<'a> Parser<'a> {
                 let (_, idx, sp) = self.bump();
                 let sym = self.interner.intern(self.text(idx));
                 if self.peek() == TokenKind::ColonColon {
-                    self.diags.error(
-                        "E0099",
-                        "explicit generic args `::[T]` not yet supported in vertical-slice prototype",
-                        self.span(),
-                    );
+                    self.diags.error("E0099", "explicit generic args `::[T]` not yet implemented", self.span());
                 }
                 if self.eat(TokenKind::LParen) {
                     let mut args = Vec::new();
@@ -645,7 +764,7 @@ impl<'a> Parser<'a> {
                         } else {
                             CallArgMode::Let
                         };
-                        let expr = self.parse_expr(0);
+                        let expr = self.parse_expr(0, true);
                         args.push(CallArg {
                             mode,
                             expr,
@@ -657,6 +776,29 @@ impl<'a> Parser<'a> {
                     }
                     self.expect(TokenKind::RParen, "')'");
                     self.ast.add_expr(ExprKind::Call { callee: sym, args }, sp)
+                } else if allow_struct_lit && self.eat(TokenKind::LBrace) {
+                    let mut fields = Vec::new();
+                    while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
+                        let fsp = self.span();
+                        let Some((f_idx, _)) = self.expect(TokenKind::Ident, "field name") else {
+                            break;
+                        };
+                        let fname = self.interner.intern(self.text(f_idx));
+                        if self.expect(TokenKind::Colon, "':'").is_none() {
+                            break;
+                        }
+                        let expr = self.parse_expr(0, true);
+                        fields.push(FieldInit {
+                            name: fname,
+                            expr,
+                            span: fsp,
+                        });
+                        if !self.eat(TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(TokenKind::RBrace, "'}'");
+                    self.ast.add_expr(ExprKind::StructLit { name: sym, fields }, sp)
                 } else {
                     self.ast.add_expr(ExprKind::Ident(sym), sp)
                 }
@@ -666,7 +808,7 @@ impl<'a> Parser<'a> {
                 if self.eat(TokenKind::RParen) {
                     self.ast.add_expr(ExprKind::UnitLit, sp)
                 } else {
-                    let inner = self.parse_expr(0);
+                    let inner = self.parse_expr(0, true);
                     self.expect(TokenKind::RParen, "')'");
                     inner
                 }
@@ -674,7 +816,7 @@ impl<'a> Parser<'a> {
             TokenKind::KwIf => self.parse_if_expr(),
             TokenKind::KwWhile => {
                 self.bump();
-                let cond = self.parse_expr(0);
+                let cond = self.parse_expr(0, false);
                 let Some(body) = self.parse_block() else {
                     return self.ast.add_expr(ExprKind::Error, sp);
                 };
@@ -694,14 +836,14 @@ impl<'a> Parser<'a> {
                 };
                 let var = self.interner.intern(self.text(var_idx));
                 self.expect(TokenKind::KwIn, "'in'");
-                let start = self.parse_expr(0);
+                let start = self.parse_expr(0, false);
                 let inclusive = if self.eat(TokenKind::DotDotEq) {
                     true
                 } else {
                     self.expect(TokenKind::DotDot, "'..' or '..='");
                     false
                 };
-                let end = self.parse_expr(0);
+                let end = self.parse_expr(0, false);
                 let Some(body) = self.parse_block() else {
                     return self.ast.add_expr(ExprKind::Error, sp);
                 };
@@ -744,7 +886,7 @@ impl<'a> Parser<'a> {
     fn parse_if_expr(&mut self) -> ExprId {
         let sp = self.span();
         self.bump(); // `if` or `elif`
-        let cond = self.parse_expr(0); // optional parens naturally handled by `LParen` prefix!
+        let cond = self.parse_expr(0, false);
         let Some(then_block) = self.parse_block() else {
             return self.ast.add_expr(ExprKind::Error, sp);
         };

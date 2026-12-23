@@ -19,8 +19,9 @@
 
 | Deliverable | Dependencies | Acceptance Criteria | Validation |
 |---|---|---|---|
-| 6-crate workspace + `.cargo/config.toml` (`mold`) + Day-1 `--timings` + `artha-cg-llvm` smoke link | Plan approval | `cargo test` links `libLLVM-23.so` offline cleanly (0 external crates); `getrusage` timings work | Link + `LLVMContextCreate` + emit `.o` smoke test |
-| **Early vertical slice** (all 12 stages -> native ELF64 executable!) | Workspace | Compiles & executes minimal `fn main() -> i32` w/ arith, calls, `if`/`else`, `verify_function`, `LLVMVerifyModule` | End-to-end run + `--timings` output |
+| 6-crate workspace + `.cargo/config.toml` (`mold`) + Day-1 `--timings` + `artha-cg-llvm` smoke link | Plan approval | `IMPLEMENTED` (`b0fd9d3`): links `libLLVM-23.so` offline (0 external crates); `getrusage` timings work | Passed |
+| **Early vertical slice** (all 12 stages -> native ELF64 executable!) | Workspace | `IMPLEMENTED` (`3a01f1d`): scalars, control flow, `extern "C"`, `inout` exclusivity, `verify_function`, `LLVMVerifyModule` | 11/11 tests + `rustc` diff |
+| Structs (`repr(C)`/`repr(artha)`), `LayoutCache`, `E0072`, SysV AMD64 bidirectional C ABI | Vertical slice | `IMPLEMENTED`: exact psABI §3.2.3 classification, register spills, `sret`/`byval`, ASan/UBSan clean | 14/14 tests + `clang -O2` |
 | `artha-syntax` (SourceMap, SoA lexer w/ `::`, Pratt parser w/ `[T]`/`::[T]`/opt parens, arena AST, `Symbol(u32)`) | Workspace | Zero panics on malformed/fuzz inputs | Lexer/parser + stress tests |
 | `artha-sema` (resolve, local bidirectional typecheck w/ `i32` default & `TypeFlags`, HIR, MVS Option B checks) | `artha-syntax` | Passes positive & negative UI tests (`E0308`, `E0401`, `E0410`–`E0412`) | `tests/ui/` harness |
 | `artha-ir` (`AIR` SSA CFG, `PreSsa`→`Ssa` drop elaboration, demand-driven mono dedup, `verify_function`) | `artha-sema` | 100% verifier pass; `--emit-air` readable | IR golden + negative verifier tests |

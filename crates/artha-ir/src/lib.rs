@@ -5,12 +5,15 @@
 
 pub mod verify;
 
-use artha_sema::{FuncId, HirBlock, HirExpr, HirExprKind, HirFn, HirProgram, HirStmt, LocalId, ParamMode, TypeId, TypeInterner, TypeKind};
+use artha_sema::layout::LayoutCache;
+use artha_sema::{
+    FuncId, HirBlock, HirExpr, HirExprKind, HirFn, HirProgram, HirStmt, LocalId, ParamMode,
+    StructDef, StructId, TypeId, TypeInterner, TypeKind,
+};
 use artha_syntax::ast::{BinOp, UnaryOp};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum UnwindMode {
-    /// Prototype default (`ADR-014`). `Unwind` reserved for later hosted releases.
     Abort,
 }
 
@@ -28,8 +31,6 @@ pub enum OverflowMode {
     Wrap,
 }
 
-/// Alias optimization proof attached to an `AIR` parameter (Correction 1).
-/// Backends MUST NOT emit `noalias` or `readonly` unless proven here!
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum AliasProof {
     None,
@@ -99,8 +100,12 @@ pub enum InstKind {
 
     LoadLocal(LocalId),
     StoreLocal(LocalId, ValueId),
+    StoreField(LocalId, Vec<(StructId, usize)>, ValueId),
     LocalAddr(LocalId),
     LoadPtr(ValueId, TypeId),
+
+    MakeStruct(StructId, Vec<ValueId>),
+    ExtractField(ValueId, StructId, usize),
 
     Add(ValueId, ValueId, OverflowMode),
     Sub(ValueId, ValueId, OverflowMode),
@@ -130,8 +135,8 @@ pub enum InstKind {
     Trunc(ValueId),
     ZExt(ValueId),
     SExt(ValueId),
-    IntToFloat(ValueId, bool /* signed */),
-    FloatToInt(ValueId, bool /* signed */),
+    IntToFloat(ValueId, bool),
+    FloatToInt(ValueId, bool),
     FloatCast(ValueId),
 
     Call(FuncId, Vec<ValueId>),
@@ -217,12 +222,7 @@ impl AirModule {
                 out.push_str(&format!("  bb{bi}:\n"));
                 for &vid in &b.insts {
                     let inst = &f.insts[vid.0 as usize];
-                    out.push_str(&format!(
-                        "    v{}: {} = {:?}\n",
-                        vid.0,
-                        types.display(inst.ty),
-                        inst.kind
-                    ));
+                    out.push_str(&format!("    v{}: {} = {:?}\n", vid.0, types.display(inst.ty), inst.kind));
                 }
                 out.push_str(&format!("    {:?}\n", b.term));
             }
@@ -267,9 +267,7 @@ pub struct CodegenError {
 
 impl CodegenError {
     pub fn new(msg: impl Into<String>) -> Self {
-        CodegenError {
-            message: msg.into(),
-        }
+        CodegenError { message: msg.into() }
     }
 }
 
@@ -279,6 +277,8 @@ pub trait CodegenBackend {
         &self,
         unit: &AirModule,
         types: &TypeInterner,
+        structs: &[StructDef],
+        layouts: &mut LayoutCache,
         target: &TargetSpec,
         opt: OptLevel,
         verify_ir: bool,
@@ -311,8 +311,7 @@ fn lower_fn(hf: &HirFn, types: &TypeInterner, overflow: OverflowMode) -> AirFunc
             local: p.local,
             ty: p.ty,
             mode: p.mode,
-            // Correction 1: NEVER emit `noalias` or `readonly` blindly from syntax!
-            // Keep conservative `AliasProof::None` until formal exclusivity/escape proof runs.
+            // Correction 1: NEVER emit `noalias`/`readonly` blindly from syntax.
             alias_proof: AliasProof::None,
         })
         .collect();
@@ -353,14 +352,8 @@ fn lower_fn(hf: &HirFn, types: &TypeInterner, overflow: OverflowMode) -> AirFunc
         let entry = lb.new_block();
         lb.cur_bb = entry;
         for (i, p) in hf.params.iter().enumerate() {
-            let is_inout = p.mode == ParamMode::Inout;
             let pv = lb.emit(InstKind::Param(i as u32), p.ty);
-            if !is_inout {
-                lb.emit(InstKind::StoreLocal(p.local, pv), TypeInterner::UNIT);
-            } else {
-                // Inout param IS the caller's pointer; stored directly in its pointer slot by backend.
-                lb.emit(InstKind::StoreLocal(p.local, pv), TypeInterner::UNIT);
-            }
+            lb.emit(InstKind::StoreLocal(p.local, pv), TypeInterner::UNIT);
         }
         let val = lb.lower_block(body);
         if !lb.is_terminated(lb.cur_bb) {
@@ -383,7 +376,7 @@ struct FnLower<'a> {
     overflow: OverflowMode,
     cur_bb: BlockId,
     terminated: Vec<bool>,
-    loop_stack: Vec<(BlockId /* continue */, BlockId /* break */)>,
+    loop_stack: Vec<(BlockId, BlockId)>,
 }
 
 impl<'a> FnLower<'a> {
@@ -419,10 +412,28 @@ impl<'a> FnLower<'a> {
                 break;
             }
             match s {
-                HirStmt::Let { local, init, .. } | HirStmt::Assign { local, value: init, .. } => {
+                HirStmt::Let { local, init, .. } => {
                     let v = self.lower_expr(init);
                     if !self.is_terminated(self.cur_bb) {
                         self.emit(InstKind::StoreLocal(*local, v), TypeInterner::UNIT);
+                    }
+                }
+                HirStmt::Assign {
+                    local,
+                    field_path,
+                    value,
+                    ..
+                } => {
+                    let v = self.lower_expr(value);
+                    if !self.is_terminated(self.cur_bb) {
+                        if field_path.is_empty() {
+                            self.emit(InstKind::StoreLocal(*local, v), TypeInterner::UNIT);
+                        } else {
+                            self.emit(
+                                InstKind::StoreField(*local, field_path.clone(), v),
+                                TypeInterner::UNIT,
+                            );
+                        }
                     }
                 }
                 HirStmt::Expr(e) => {
@@ -462,6 +473,18 @@ impl<'a> FnLower<'a> {
             HirExprKind::StrLit(bytes) => self.emit(InstKind::ConstBytes(bytes.clone()), e.ty),
             HirExprKind::UnitLit => self.emit(InstKind::ConstUnit, TypeInterner::UNIT),
             HirExprKind::Local(lid) => self.emit(InstKind::LoadLocal(*lid), e.ty),
+            HirExprKind::StructLit { struct_id, fields } => {
+                let vals: Vec<ValueId> = fields.iter().map(|f| self.lower_expr(f)).collect();
+                self.emit(InstKind::MakeStruct(*struct_id, vals), e.ty)
+            }
+            HirExprKind::Field {
+                base,
+                struct_id,
+                field_idx,
+            } => {
+                let bv = self.lower_expr(base);
+                self.emit(InstKind::ExtractField(bv, *struct_id, *field_idx), e.ty)
+            }
             HirExprKind::Unary { op, expr } => {
                 let v = self.lower_expr(expr);
                 match op {
@@ -477,7 +500,6 @@ impl<'a> FnLower<'a> {
                 }
             }
             HirExprKind::Binary { op, lhs, rhs } => {
-                // Short-circuit && and ||
                 if matches!(op, BinOp::And | BinOp::Or) {
                     let res_local = LocalId(self.f.locals.len() as u32);
                     self.f.locals.push(AirLocal {
@@ -490,29 +512,14 @@ impl<'a> FnLower<'a> {
                     let short_bb = self.new_block();
                     let merge_bb = self.new_block();
                     if *op == BinOp::And {
-                        self.set_term(
-                            self.cur_bb,
-                            Terminator::Branch {
-                                cond: lv,
-                                then_bb: rhs_bb,
-                                else_bb: short_bb,
-                            },
-                        );
+                        self.set_term(self.cur_bb, Terminator::Branch { cond: lv, then_bb: rhs_bb, else_bb: short_bb });
                     } else {
-                        self.set_term(
-                            self.cur_bb,
-                            Terminator::Branch {
-                                cond: lv,
-                                then_bb: short_bb,
-                                else_bb: rhs_bb,
-                            },
-                        );
+                        self.set_term(self.cur_bb, Terminator::Branch { cond: lv, then_bb: short_bb, else_bb: rhs_bb });
                     }
                     self.cur_bb = short_bb;
                     let sv = self.emit(InstKind::ConstBool(*op == BinOp::Or), TypeInterner::BOOL);
                     self.emit(InstKind::StoreLocal(res_local, sv), TypeInterner::UNIT);
                     self.set_term(self.cur_bb, Terminator::Jump(merge_bb));
-
                     self.cur_bb = rhs_bb;
                     let rv = self.lower_expr(rhs);
                     if !self.is_terminated(self.cur_bb) {
@@ -536,19 +543,11 @@ impl<'a> FnLower<'a> {
                     BinOp::Sub => self.emit(InstKind::Sub(lv, rv, self.overflow), e.ty),
                     BinOp::Mul => self.emit(InstKind::Mul(lv, rv, self.overflow), e.ty),
                     BinOp::Div | BinOp::Rem => {
-                        // Safe div/rem by zero check (SPEC §13: never UB!)
                         let zero = self.emit(InstKind::ConstInt(0), lhs.ty);
                         let is_zero = self.emit(InstKind::ICmp(IntCmp::Eq, rv, zero), TypeInterner::BOOL);
                         let trap_bb = self.new_block();
                         let ok_bb = self.new_block();
-                        self.set_term(
-                            self.cur_bb,
-                            Terminator::Branch {
-                                cond: is_zero,
-                                then_bb: trap_bb,
-                                else_bb: ok_bb,
-                            },
-                        );
+                        self.set_term(self.cur_bb, Terminator::Branch { cond: is_zero, then_bb: trap_bb, else_bb: ok_bb });
                         self.cur_bb = trap_bb;
                         self.set_term(self.cur_bb, Terminator::Trap);
                         self.cur_bb = ok_bb;
@@ -622,9 +621,6 @@ impl<'a> FnLower<'a> {
                 for a in args {
                     if a.mode == ParamMode::Inout {
                         if let HirExprKind::Local(lid) = a.expr.kind {
-                            let ptr_ty = self.types.kind(a.expr.ty);
-                            let _ = ptr_ty;
-                            // Pass local address; `e.ty` ignored by backend pointer lowering
                             let addr = self.emit(InstKind::LocalAddr(lid), a.expr.ty);
                             arg_vals.push(addr);
                         } else {
@@ -651,15 +647,7 @@ impl<'a> FnLower<'a> {
                     self.f.locals.push(AirLocal { id: lid, ty: e.ty, is_inout_ptr: false });
                     lid
                 });
-
-                self.set_term(
-                    self.cur_bb,
-                    Terminator::Branch {
-                        cond: cv,
-                        then_bb,
-                        else_bb,
-                    },
-                );
+                self.set_term(self.cur_bb, Terminator::Branch { cond: cv, then_bb, else_bb });
 
                 self.cur_bb = then_bb;
                 let tv = self.lower_block(then_block);
@@ -703,18 +691,9 @@ impl<'a> FnLower<'a> {
                 let body_bb = self.new_block();
                 let exit_bb = self.new_block();
                 self.set_term(self.cur_bb, Terminator::Jump(cond_bb));
-
                 self.cur_bb = cond_bb;
                 let cv = self.lower_expr(cond);
-                self.set_term(
-                    self.cur_bb,
-                    Terminator::Branch {
-                        cond: cv,
-                        then_bb: body_bb,
-                        else_bb: exit_bb,
-                    },
-                );
-
+                self.set_term(self.cur_bb, Terminator::Branch { cond: cv, then_bb: body_bb, else_bb: exit_bb });
                 self.loop_stack.push((cond_bb, exit_bb));
                 self.cur_bb = body_bb;
                 let _ = self.lower_block(body);
@@ -722,7 +701,6 @@ impl<'a> FnLower<'a> {
                     self.set_term(self.cur_bb, Terminator::Jump(cond_bb));
                 }
                 self.loop_stack.pop();
-
                 self.cur_bb = exit_bb;
                 self.emit(InstKind::ConstUnit, TypeInterner::UNIT)
             }
@@ -740,10 +718,9 @@ impl<'a> FnLower<'a> {
                 self.cur_bb = exit_bb;
                 self.emit(InstKind::ConstUnit, TypeInterner::UNIT)
             }
-            HirExprKind::Unsafe { body } | HirExprKind::Block(body) => {
-                self.lower_block(body)
-                    .unwrap_or_else(|| self.emit(InstKind::ConstUnit, TypeInterner::UNIT))
-            }
+            HirExprKind::Unsafe { body } | HirExprKind::Block(body) => self
+                .lower_block(body)
+                .unwrap_or_else(|| self.emit(InstKind::ConstUnit, TypeInterner::UNIT)),
             HirExprKind::Error => self.emit(InstKind::ConstUnit, TypeInterner::UNIT),
         }
     }

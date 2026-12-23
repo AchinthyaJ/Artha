@@ -25,6 +25,7 @@ fn main() {
     let mut verify_ir = false;
     let mut emit_air = false;
     let mut emit_llvm = false;
+    let mut emit_obj = false;
     let mut want_timings = false;
     let mut want_json = false;
     let mut run_after = false;
@@ -42,6 +43,7 @@ fn main() {
             "--verify-ir" => verify_ir = true,
             "--emit-air" => emit_air = true,
             "--emit-llvm" => emit_llvm = true,
+            "--emit-obj" => emit_obj = true,
             "--timings" => want_timings = true,
             "--timings-json" => want_json = true,
             "--run" => run_after = true,
@@ -111,6 +113,7 @@ fn main() {
         verify_ir,
         emit_air,
         emit_llvm,
+        emit_obj,
         timings: want_timings,
         timings_json: want_json,
     };

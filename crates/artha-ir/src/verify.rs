@@ -65,12 +65,18 @@ pub fn verify_function(f: &AirFunction, types: &TypeInterner) -> Result<(), Vec<
                         err(&mut errs, format!("v{} references invalid local {}", vid.0, l.0));
                     }
                 }
-                InstKind::StoreLocal(l, v) => {
+                InstKind::StoreLocal(l, v) | InstKind::StoreField(l, _, v) => {
                     if l.0 as usize >= n_locals {
                         err(&mut errs, format!("v{} stores invalid local {}", vid.0, l.0));
                     }
                     check_val(&mut errs, *v);
                 }
+                InstKind::MakeStruct(_, fields) => {
+                    for &fv in fields {
+                        check_val(&mut errs, fv);
+                    }
+                }
+                InstKind::ExtractField(b, _, _) => check_val(&mut errs, *b),
                 InstKind::LoadPtr(p, _) => check_val(&mut errs, *p),
                 InstKind::Add(a, b, _)
                 | InstKind::Sub(a, b, _)
