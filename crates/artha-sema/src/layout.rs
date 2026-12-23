@@ -58,6 +58,15 @@ impl LayoutCache {
             TypeKind::I32 | TypeKind::U32 | TypeKind::F32 | TypeKind::Char => scalar(4),
             TypeKind::I64 | TypeKind::U64 | TypeKind::ISize | TypeKind::USize | TypeKind::F64 | TypeKind::RawPtr { .. } => scalar(8),
             TypeKind::Error => scalar(4),
+            TypeKind::Array { elem, len } => {
+                let el = self.layout_of(elem, types, structs);
+                TypeLayout {
+                    size: el.size.saturating_mul(len),
+                    align: el.align,
+                    field_offsets: Vec::new(),
+                    physical_order: Vec::new(),
+                }
+            }
             TypeKind::Struct(sid) => self.compute_struct(sid, types, structs),
         };
         self.cache.insert(ty, layout.clone());

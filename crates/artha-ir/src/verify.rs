@@ -71,9 +71,25 @@ pub fn verify_function(f: &AirFunction, types: &TypeInterner) -> Result<(), Vec<
                     }
                     check_val(&mut errs, *v);
                 }
-                InstKind::MakeStruct(_, fields) => {
+                InstKind::StoreElem { local, index, value, .. } => {
+                    if local.0 as usize >= n_locals {
+                        err(&mut errs, format!("v{} stores invalid local {}", vid.0, local.0));
+                    }
+                    check_val(&mut errs, *index);
+                    check_val(&mut errs, *value);
+                }
+                InstKind::MakeStruct(_, fields) | InstKind::MakeArray(_, fields) => {
                     for &fv in fields {
                         check_val(&mut errs, fv);
+                    }
+                }
+                InstKind::LoadElem { base, index, .. } => {
+                    check_val(&mut errs, *base);
+                    check_val(&mut errs, *index);
+                }
+                InstKind::Print { args, .. } => {
+                    for &a in args {
+                        check_val(&mut errs, a);
                     }
                 }
                 InstKind::ExtractField(b, _, _) => check_val(&mut errs, *b),
@@ -88,9 +104,9 @@ pub fn verify_function(f: &AirFunction, types: &TypeInterner) -> Result<(), Vec<
                 | InstKind::BitAnd(a, b)
                 | InstKind::BitOr(a, b)
                 | InstKind::BitXor(a, b)
-                | InstKind::Shl(a, b)
-                | InstKind::LShr(a, b)
-                | InstKind::AShr(a, b)
+                | InstKind::Shl(a, b, _)
+                | InstKind::LShr(a, b, _)
+                | InstKind::AShr(a, b, _)
                 | InstKind::FAdd(a, b)
                 | InstKind::FSub(a, b)
                 | InstKind::FMul(a, b)

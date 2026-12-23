@@ -438,6 +438,24 @@ impl<'a> Parser<'a> {
                 self.bump();
                 self.ast.add_type(TypeAstKind::Never, sp)
             }
+            TokenKind::LBracket => {
+                self.bump();
+                let elem = self.parse_type()?;
+                self.expect(TokenKind::Semicolon, "';' in fixed array type `[T; N]`")?;
+                let len = if let Some((idx, l_sp)) = self.expect(TokenKind::IntLit, "array length") {
+                    match decode_int_literal(self.text(idx)) {
+                        Ok((v, None)) => v as u64,
+                        _ => {
+                            self.diags.error("E0006", "array length must be an unsuffixed integer literal", l_sp);
+                            0
+                        }
+                    }
+                } else {
+                    0
+                };
+                self.expect(TokenKind::RBracket, "']'");
+                self.ast.add_type(TypeAstKind::Array { elem, len }, sp)
+            }
             TokenKind::Star => {
                 self.bump();
                 let mutable = if self.eat(TokenKind::KwMut) {
@@ -465,12 +483,27 @@ impl<'a> Parser<'a> {
             return false;
         }
         let mut off = 1;
+        // `x: Type = expr`
+        if self.peek_at(1) == TokenKind::Colon {
+            return true;
+        }
+        // `x[...]`
+        if self.peek_at(1) == TokenKind::LBracket {
+            let mut depth = 1usize;
+            off = 2;
+            while depth > 0 {
+                match self.peek_at(off) {
+                    TokenKind::LBracket => depth += 1,
+                    TokenKind::RBracket => depth -= 1,
+                    TokenKind::Eof | TokenKind::Newline => return false,
+                    _ => {}
+                }
+                off += 1;
+            }
+            return is_assign_op(self.peek_at(off));
+        }
         while self.peek_at(off) == TokenKind::Dot && self.peek_at(off + 1) == TokenKind::Ident {
             off += 2;
-        }
-        // Typed variable declaration: `x: Type = expr`
-        if off == 1 && self.peek_at(1) == TokenKind::Colon {
-            return true;
         }
         is_assign_op(self.peek_at(off))
     }
@@ -546,7 +579,26 @@ impl<'a> Parser<'a> {
                                 target,
                                 ty,
                                 fields,
+                                index: None,
                                 op: AssignOp::Assign,
+                                value,
+                            },
+                            sp,
+                        ));
+                    } else if self.eat(TokenKind::LBracket) {
+                        let idx_expr = self.parse_expr(0);
+                        self.expect(TokenKind::RBracket, "']'");
+                        let (op_kind, _, _) = self.bump();
+                        let op = tok_to_assign_op(op_kind);
+                        let value = self.parse_expr(0);
+                        self.expect_end_of_line();
+                        stmts.push(self.ast.add_stmt(
+                            StmtKind::Assign {
+                                target,
+                                ty: None,
+                                fields,
+                                index: Some(idx_expr),
+                                op,
                                 value,
                             },
                             sp,
@@ -568,6 +620,7 @@ impl<'a> Parser<'a> {
                                 target,
                                 ty,
                                 fields,
+                                index: None,
                                 op,
                                 value,
                             },
@@ -688,11 +741,42 @@ impl<'a> Parser<'a> {
         }
         let mut lhs = self.parse_prefix();
 
-        while self.eat(TokenKind::Dot) {
-            let fsp = self.span();
-            if let Some((f_idx, _)) = self.expect(TokenKind::Ident, "field name") {
-                let field = self.interner.intern(self.text(f_idx));
-                lhs = self.ast.add_expr(ExprKind::Field { base: lhs, field }, fsp);
+        loop {
+            if self.eat(TokenKind::Dot) {
+                let fsp = self.span();
+                if let Some((f_idx, _)) = self.expect(TokenKind::Ident, "field or method name") {
+                    let sym = self.interner.intern(self.text(f_idx));
+                    if self.eat(TokenKind::LParen) {
+                        let mut args = Vec::new();
+                        while !matches!(self.peek(), TokenKind::RParen | TokenKind::Eof) {
+                            let a_sp = self.span();
+                            let is_move = self.eat(TokenKind::KwMove);
+                            let expr = self.parse_expr(0);
+                            args.push(CallArg { is_move, expr, span: a_sp });
+                            if !self.eat(TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(TokenKind::RParen, "')'");
+                        lhs = self.ast.add_expr(
+                            ExprKind::MethodCall {
+                                receiver: lhs,
+                                method: sym,
+                                args,
+                            },
+                            fsp,
+                        );
+                    } else {
+                        lhs = self.ast.add_expr(ExprKind::Field { base: lhs, field: sym }, fsp);
+                    }
+                } else {
+                    break;
+                }
+            } else if self.eat(TokenKind::LBracket) {
+                let isp = self.span();
+                let index = self.parse_expr(0);
+                self.expect(TokenKind::RBracket, "']'");
+                lhs = self.ast.add_expr(ExprKind::Index { base: lhs, index }, isp);
             } else {
                 break;
             }
@@ -839,6 +923,39 @@ impl<'a> Parser<'a> {
                     }
                 } else {
                     self.ast.add_expr(ExprKind::Ident(sym), sp)
+                }
+            }
+            TokenKind::LBracket => {
+                self.bump();
+                if self.eat(TokenKind::RBracket) {
+                    self.diags.error("E0019", "empty array literal requires elements or `[val; len]`", sp);
+                    return self.ast.add_expr(ExprKind::Error, sp);
+                }
+                let first = self.parse_expr(0);
+                if self.eat(TokenKind::Semicolon) {
+                    let len = if let Some((idx, l_sp)) = self.expect(TokenKind::IntLit, "repeat count") {
+                        match decode_int_literal(self.text(idx)) {
+                            Ok((v, None)) => v as u64,
+                            _ => {
+                                self.diags.error("E0006", "array repeat count must be an unsuffixed integer", l_sp);
+                                0
+                            }
+                        }
+                    } else {
+                        0
+                    };
+                    self.expect(TokenKind::RBracket, "']'");
+                    self.ast.add_expr(ExprKind::ArrayRepeat { value: first, len }, sp)
+                } else {
+                    let mut elems = vec![first];
+                    while self.eat(TokenKind::Comma) {
+                        if self.peek() == TokenKind::RBracket {
+                            break;
+                        }
+                        elems.push(self.parse_expr(0));
+                    }
+                    self.expect(TokenKind::RBracket, "']'");
+                    self.ast.add_expr(ExprKind::ArrayLit(elems), sp)
                 }
             }
             TokenKind::LParen => {

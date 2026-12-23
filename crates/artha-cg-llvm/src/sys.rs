@@ -192,6 +192,14 @@ extern "C" {
         name: *const c_char,
     ) -> LLVMValueRef;
     pub fn LLVMBuildStore(b: LLVMBuilderRef, val: LLVMValueRef, ptr: LLVMValueRef) -> LLVMValueRef;
+    pub fn LLVMBuildGEP2(
+        b: LLVMBuilderRef,
+        ty: LLVMTypeRef,
+        pointer: LLVMValueRef,
+        indices: *mut LLVMValueRef,
+        num_indices: c_uint,
+        name: *const c_char,
+    ) -> LLVMValueRef;
     pub fn LLVMBuildStructGEP2(
         b: LLVMBuilderRef,
         ty: LLVMTypeRef,
@@ -256,6 +264,20 @@ extern "C" {
     pub fn LLVMBuildFPTrunc(b: LLVMBuilderRef, v: LLVMValueRef, dest: LLVMTypeRef, n: *const c_char) -> LLVMValueRef;
     pub fn LLVMBuildFPExt(b: LLVMBuilderRef, v: LLVMValueRef, dest: LLVMTypeRef, n: *const c_char) -> LLVMValueRef;
 
+    pub fn LLVMBuildSelect(
+        b: LLVMBuilderRef,
+        cond: LLVMValueRef,
+        then_val: LLVMValueRef,
+        else_val: LLVMValueRef,
+        name: *const c_char,
+    ) -> LLVMValueRef;
+    pub fn LLVMLookupIntrinsicID(name: *const c_char, name_len: usize) -> c_uint;
+    pub fn LLVMGetIntrinsicDeclaration(
+        m: LLVMModuleRef,
+        id: c_uint,
+        overload_types: *mut LLVMTypeRef,
+        overload_count: usize,
+    ) -> LLVMValueRef;
     pub fn LLVMBuildCall2(
         b: LLVMBuilderRef,
         ty: LLVMTypeRef,

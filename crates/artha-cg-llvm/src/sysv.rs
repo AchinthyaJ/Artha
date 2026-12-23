@@ -91,6 +91,12 @@ fn classify_fields(
                 );
             }
         }
+        TypeKind::Array { elem, len } => {
+            let el = layouts.layout_of(elem, types, structs);
+            for i in 0..len {
+                classify_fields(elem, base_offset + i * el.size, types, structs, layouts, slots);
+            }
+        }
         other => {
             let idx = (base_offset / 8) as usize;
             if idx >= 2 {

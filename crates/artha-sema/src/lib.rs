@@ -64,6 +64,7 @@ pub enum TypeKind {
     F32,
     F64,
     RawPtr { mutable: bool, inner: TypeId },
+    Array { elem: TypeId, len: u64 },
     Struct(StructId),
     Error,
 }
@@ -153,6 +154,13 @@ impl TypeInterner {
         }
         let f = match kind {
             TypeKind::RawPtr { .. } => TypeFlags(TypeFlags::IS_COPY),
+            TypeKind::Array { elem, len } => {
+                let mut fl = self.flags[elem.0 as usize].0;
+                if len == 0 {
+                    fl |= TypeFlags::IS_ZST;
+                }
+                TypeFlags(fl)
+            }
             TypeKind::Struct(_) => TypeFlags(TypeFlags::IS_COPY), // refined once fields resolve
             _ => TypeFlags::default(),
         };
@@ -243,6 +251,7 @@ impl TypeInterner {
             TypeKind::F64 => "f64".into(),
             TypeKind::RawPtr { mutable: false, inner } => format!("*const {}", self.display(*inner)),
             TypeKind::RawPtr { mutable: true, inner } => format!("*mut {}", self.display(*inner)),
+            TypeKind::Array { elem, len } => format!("[{}; {len}]", self.display(*elem)),
             TypeKind::Struct(sid) => format!("struct#{}", sid.0),
             TypeKind::Error => "<error>".into(),
         }
@@ -305,6 +314,7 @@ pub enum HirStmt {
     Assign {
         local: LocalId,
         field_path: Vec<(StructId, usize)>,
+        index: Option<HirExpr>,
         value: HirExpr,
         span: Span,
     },
@@ -345,6 +355,20 @@ pub enum HirExprKind {
         base: Box<HirExpr>,
         struct_id: StructId,
         field_idx: usize,
+    },
+    ArrayLit {
+        elem: TypeId,
+        elems: Vec<HirExpr>,
+    },
+    Index {
+        base: Box<HirExpr>,
+        elem: TypeId,
+        len: u64,
+        index: Box<HirExpr>,
+    },
+    Print {
+        args: Vec<HirExpr>,
+        newline: bool,
     },
     Unary {
         op: UnaryOp,
@@ -693,6 +717,10 @@ fn resolve_type_ast(
                 inner: inner_ty,
             })
         }
+        TypeAstKind::Array { elem, len } => {
+            let elem_ty = resolve_type_ast(ast, elem, interner, types, struct_map, diags);
+            types.intern(TypeKind::Array { elem: elem_ty, len })
+        }
     }
 }
 
@@ -776,11 +804,13 @@ impl<'a> FnChecker<'a> {
                     target,
                     ty,
                     fields,
+                    index,
                     op,
                     value,
                 } => {
                     // ADR-016: `x = expr` declares a new mutable local if not in scope (or if typed).
                     if fields.is_empty()
+                        && index.is_none()
                         && *op == AssignOp::Assign
                         && (ty.is_some() || self.lookup_local(*target).is_none())
                     {
@@ -873,6 +903,39 @@ impl<'a> FnChecker<'a> {
                         }
                     }
 
+                    let mut idx_hir_opt = None;
+                    if let Some(idx_eid) = index {
+                        let idx_e = self.check_expr(*idx_eid, Some(TypeInterner::I32));
+                        if !self.types.is_int(idx_e.ty) && idx_e.ty != TypeInterner::ERROR {
+                            self.diags.error(
+                                "E0308",
+                                format!("array index must be integer, found {}", self.types.display(idx_e.ty)),
+                                idx_e.span,
+                            );
+                        }
+                        if let TypeKind::Array { elem, len } = self.types.kind(cur_ty).clone() {
+                            lhs_expr = HirExpr {
+                                kind: HirExprKind::Index {
+                                    base: Box::new(lhs_expr),
+                                    elem,
+                                    len,
+                                    index: Box::new(idx_e.clone()),
+                                },
+                                ty: elem,
+                                span: st.span,
+                            };
+                            cur_ty = elem;
+                            idx_hir_opt = Some(idx_e);
+                        } else if cur_ty != TypeInterner::ERROR {
+                            self.diags.error(
+                                "E0608",
+                                format!("cannot index into non-array type {}", self.types.display(cur_ty)),
+                                st.span,
+                            );
+                            cur_ty = TypeInterner::ERROR;
+                        }
+                    }
+
                     let rhs_hir = self.check_expr(*value, Some(cur_ty));
                     let final_val = match op {
                         AssignOp::Assign => {
@@ -896,13 +959,14 @@ impl<'a> FnChecker<'a> {
                             self.check_binary_types(bin_op, lhs_expr, rhs_hir, st.span)
                         }
                     };
-                    if fields.is_empty() {
+                    if fields.is_empty() && idx_hir_opt.is_none() {
                         self.initialized.insert(lid);
                         self.moved.remove(&lid);
                     }
                     stmts.push(HirStmt::Assign {
                         local: lid,
                         field_path,
+                        index: idx_hir_opt,
                         value: final_val,
                         span: st.span,
                     });
@@ -1307,7 +1371,126 @@ impl<'a> FnChecker<'a> {
                     span: sp,
                 }
             }
+            ExprKind::ArrayLit(elems) => {
+                let elem_hint = expected.and_then(|t| match self.types.kind(t) {
+                    TypeKind::Array { elem, .. } => Some(*elem),
+                    _ => None,
+                });
+                let mut h_elems = Vec::with_capacity(elems.len());
+                let mut elem_ty = elem_hint;
+                for &el in elems {
+                    let he = self.check_expr(el, elem_ty);
+                    if elem_ty.is_none() {
+                        elem_ty = Some(he.ty);
+                    } else {
+                        self.expect_ty(elem_ty.unwrap(), he.ty, he.span);
+                    }
+                    h_elems.push(he);
+                }
+                let ety = elem_ty.unwrap_or(TypeInterner::ERROR);
+                let arr_ty = self.types.intern(TypeKind::Array {
+                    elem: ety,
+                    len: h_elems.len() as u64,
+                });
+                HirExpr {
+                    kind: HirExprKind::ArrayLit { elem: ety, elems: h_elems },
+                    ty: arr_ty,
+                    span: sp,
+                }
+            }
+            ExprKind::ArrayRepeat { value, len } => {
+                const MAX_ARRAY_LEN: u64 = 1_048_576;
+                if *len > MAX_ARRAY_LEN {
+                    self.diags.error(
+                        "E0080",
+                        format!("array repeat length {len} exceeds prototype limit ({MAX_ARRAY_LEN})"),
+                        sp,
+                    );
+                    return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                }
+                let elem_hint = expected.and_then(|t| match self.types.kind(t) {
+                    TypeKind::Array { elem, .. } => Some(*elem),
+                    _ => None,
+                });
+                let val_h = self.check_expr(*value, elem_hint);
+                let ety = val_h.ty;
+                let mut h_elems = Vec::with_capacity(*len as usize);
+                for _ in 0..*len {
+                    h_elems.push(val_h.clone());
+                }
+                let arr_ty = self.types.intern(TypeKind::Array { elem: ety, len: *len });
+                HirExpr {
+                    kind: HirExprKind::ArrayLit { elem: ety, elems: h_elems },
+                    ty: arr_ty,
+                    span: sp,
+                }
+            }
+            ExprKind::Index { base, index } => {
+                let b = self.check_expr(*base, None);
+                let idx = self.check_expr(*index, Some(TypeInterner::I32));
+                if !self.types.is_int(idx.ty) && idx.ty != TypeInterner::ERROR {
+                    self.diags.error(
+                        "E0308",
+                        format!("array index must be integer, found {}", self.types.display(idx.ty)),
+                        idx.span,
+                    );
+                }
+                if let TypeKind::Array { elem, len } = self.types.kind(b.ty).clone() {
+                    HirExpr {
+                        kind: HirExprKind::Index {
+                            base: Box::new(b),
+                            elem,
+                            len,
+                            index: Box::new(idx),
+                        },
+                        ty: elem,
+                        span: sp,
+                    }
+                } else {
+                    if b.ty != TypeInterner::ERROR {
+                        self.diags.error(
+                            "E0608",
+                            format!("cannot index into non-array type {}", self.types.display(b.ty)),
+                            sp,
+                        );
+                    }
+                    HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp }
+                }
+            }
+            ExprKind::MethodCall { receiver, method, args } => {
+                let recv = self.check_expr(*receiver, None);
+                let mname = self.interner.get(*method);
+                if mname == "len" && args.is_empty() {
+                    if let TypeKind::Array { len, .. } = self.types.kind(recv.ty).clone() {
+                        let ret_ty = expected.filter(|t| self.types.is_int(*t)).unwrap_or(TypeInterner::I32);
+                        return HirExpr {
+                            kind: HirExprKind::IntLit(len as u128),
+                            ty: ret_ty,
+                            span: sp,
+                        };
+                    }
+                }
+                self.diags.error(
+                    "E0599",
+                    format!("no method '{mname}' found for type {}", self.types.display(recv.ty)),
+                    sp,
+                );
+                HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp }
+            }
             ExprKind::Call { callee, args } => {
+                let cname = self.interner.get(*callee);
+                // Safe built-in `print(...)` / `println(...)` (zero unsafe, zero heap alloc!)
+                if (cname == "print" || cname == "println") && !self.fns.contains_key(callee) {
+                    let h_args: Vec<HirExpr> = args.iter().map(|a| self.check_expr(a.expr, None)).collect();
+                    return HirExpr {
+                        kind: HirExprKind::Print {
+                            args: h_args,
+                            newline: cname == "println",
+                        },
+                        ty: TypeInterner::UNIT,
+                        span: sp,
+                    };
+                }
                 let Some(sig) = self.fns.get(callee).cloned() else {
                     self.diags.error(
                         "E0425",
@@ -1513,6 +1696,7 @@ impl<'a> FnChecker<'a> {
                 loop_body.stmts.push(HirStmt::Assign {
                     local: v_lid,
                     field_path: Vec::new(),
+                    index: None,
                     value: HirExpr {
                         kind: HirExprKind::Binary {
                             op: BinOp::Add,

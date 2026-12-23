@@ -101,11 +101,30 @@ pub enum InstKind {
     LoadLocal(LocalId),
     StoreLocal(LocalId, ValueId),
     StoreField(LocalId, Vec<(StructId, usize)>, ValueId),
+    StoreElem {
+        local: LocalId,
+        field_path: Vec<(StructId, usize)>,
+        index: ValueId,
+        elem_ty: TypeId,
+        len: u64,
+        value: ValueId,
+    },
     LocalAddr(LocalId),
     LoadPtr(ValueId, TypeId),
 
     MakeStruct(StructId, Vec<ValueId>),
     ExtractField(ValueId, StructId, usize),
+    MakeArray(TypeId /* elem */, Vec<ValueId>),
+    LoadElem {
+        base: ValueId,
+        elem_ty: TypeId,
+        len: u64,
+        index: ValueId,
+    },
+    Print {
+        args: Vec<ValueId>,
+        newline: bool,
+    },
 
     Add(ValueId, ValueId, OverflowMode),
     Sub(ValueId, ValueId, OverflowMode),
@@ -117,9 +136,9 @@ pub enum InstKind {
     BitAnd(ValueId, ValueId),
     BitOr(ValueId, ValueId),
     BitXor(ValueId, ValueId),
-    Shl(ValueId, ValueId),
-    LShr(ValueId, ValueId),
-    AShr(ValueId, ValueId),
+    Shl(ValueId, ValueId, OverflowMode),
+    LShr(ValueId, ValueId, OverflowMode),
+    AShr(ValueId, ValueId, OverflowMode),
     Neg(ValueId),
     Not(ValueId),
 
@@ -421,12 +440,57 @@ impl<'a> FnLower<'a> {
                 HirStmt::Assign {
                     local,
                     field_path,
+                    index,
                     value,
                     ..
                 } => {
                     let v = self.lower_expr(value);
                     if !self.is_terminated(self.cur_bb) {
-                        if field_path.is_empty() {
+                        if let Some(idx_expr) = index {
+                            let iv = self.lower_expr(idx_expr);
+                            // Compute array type after optional field path
+                            let mut cur_ty = self.f.locals[local.0 as usize].ty;
+                            if !field_path.is_empty() {
+                                // Only top-level array local indexing wired right now
+                                cur_ty = self.f.locals[local.0 as usize].ty;
+                            }
+                            let (elem_ty, len) = match self.types.kind(cur_ty) {
+                                TypeKind::Array { elem, len } => (*elem, *len),
+                                _ => (value.ty, 0),
+                            };
+                            // Safe runtime bounds check (SPEC §13: never OOB UB!)
+                            let idx_u64 = if idx_expr.ty == TypeInterner::U64 || idx_expr.ty == TypeInterner::USIZE {
+                                iv
+                            } else {
+                                self.emit(
+                                    if self.types.is_signed_int(idx_expr.ty) {
+                                        InstKind::SExt(iv)
+                                    } else {
+                                        InstKind::ZExt(iv)
+                                    },
+                                    TypeInterner::U64,
+                                )
+                            };
+                            let len_v = self.emit(InstKind::ConstInt(len), TypeInterner::U64);
+                            let oob = self.emit(InstKind::ICmp(IntCmp::UGe, idx_u64, len_v), TypeInterner::BOOL);
+                            let trap_bb = self.new_block();
+                            let ok_bb = self.new_block();
+                            self.set_term(self.cur_bb, Terminator::Branch { cond: oob, then_bb: trap_bb, else_bb: ok_bb });
+                            self.cur_bb = trap_bb;
+                            self.set_term(self.cur_bb, Terminator::Trap);
+                            self.cur_bb = ok_bb;
+                            self.emit(
+                                InstKind::StoreElem {
+                                    local: *local,
+                                    field_path: field_path.clone(),
+                                    index: idx_u64,
+                                    elem_ty,
+                                    len,
+                                    value: v,
+                                },
+                                TypeInterner::UNIT,
+                            );
+                        } else if field_path.is_empty() {
                             self.emit(InstKind::StoreLocal(*local, v), TypeInterner::UNIT);
                         } else {
                             self.emit(
@@ -484,6 +548,47 @@ impl<'a> FnLower<'a> {
             } => {
                 let bv = self.lower_expr(base);
                 self.emit(InstKind::ExtractField(bv, *struct_id, *field_idx), e.ty)
+            }
+            HirExprKind::ArrayLit { elem, elems } => {
+                let vals: Vec<ValueId> = elems.iter().map(|el| self.lower_expr(el)).collect();
+                self.emit(InstKind::MakeArray(*elem, vals), e.ty)
+            }
+            HirExprKind::Index {
+                base,
+                elem,
+                len,
+                index,
+            } => {
+                let bv = self.lower_expr(base);
+                let iv = self.lower_expr(index);
+                let idx_u64 = if index.ty == TypeInterner::U64 || index.ty == TypeInterner::USIZE {
+                    iv
+                } else if self.types.is_signed_int(index.ty) {
+                    self.emit(InstKind::SExt(iv), TypeInterner::U64)
+                } else {
+                    self.emit(InstKind::ZExt(iv), TypeInterner::U64)
+                };
+                let len_v = self.emit(InstKind::ConstInt(*len), TypeInterner::U64);
+                let oob = self.emit(InstKind::ICmp(IntCmp::UGe, idx_u64, len_v), TypeInterner::BOOL);
+                let trap_bb = self.new_block();
+                let ok_bb = self.new_block();
+                self.set_term(self.cur_bb, Terminator::Branch { cond: oob, then_bb: trap_bb, else_bb: ok_bb });
+                self.cur_bb = trap_bb;
+                self.set_term(self.cur_bb, Terminator::Trap);
+                self.cur_bb = ok_bb;
+                self.emit(
+                    InstKind::LoadElem {
+                        base: bv,
+                        elem_ty: *elem,
+                        len: *len,
+                        index: idx_u64,
+                    },
+                    e.ty,
+                )
+            }
+            HirExprKind::Print { args, newline } => {
+                let vals: Vec<ValueId> = args.iter().map(|a| self.lower_expr(a)).collect();
+                self.emit(InstKind::Print { args: vals, newline: *newline }, TypeInterner::UNIT)
             }
             HirExprKind::Unary { op, expr } => {
                 let v = self.lower_expr(expr);
@@ -562,9 +667,9 @@ impl<'a> FnLower<'a> {
                     BinOp::BitAnd => self.emit(InstKind::BitAnd(lv, rv), e.ty),
                     BinOp::BitOr => self.emit(InstKind::BitOr(lv, rv), e.ty),
                     BinOp::BitXor => self.emit(InstKind::BitXor(lv, rv), e.ty),
-                    BinOp::Shl => self.emit(InstKind::Shl(lv, rv), e.ty),
-                    BinOp::Shr if is_signed => self.emit(InstKind::AShr(lv, rv), e.ty),
-                    BinOp::Shr => self.emit(InstKind::LShr(lv, rv), e.ty),
+                    BinOp::Shl => self.emit(InstKind::Shl(lv, rv, self.overflow), e.ty),
+                    BinOp::Shr if is_signed => self.emit(InstKind::AShr(lv, rv, self.overflow), e.ty),
+                    BinOp::Shr => self.emit(InstKind::LShr(lv, rv, self.overflow), e.ty),
                     BinOp::Eq if is_fp => self.emit(InstKind::FCmp(FloatCmp::Eq, lv, rv), e.ty),
                     BinOp::Ne if is_fp => self.emit(InstKind::FCmp(FloatCmp::Ne, lv, rv), e.ty),
                     BinOp::Lt if is_fp => self.emit(InstKind::FCmp(FloatCmp::Lt, lv, rv), e.ty),

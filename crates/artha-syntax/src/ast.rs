@@ -89,6 +89,7 @@ pub enum TypeAstKind {
     Named(Symbol),
     Unit,
     Never,
+    Array { elem: TypeAstId, len: u64 },
     RawPtr { mutable: bool, inner: TypeAstId },
     Error,
 }
@@ -154,6 +155,7 @@ pub enum StmtKind {
         target: Symbol,
         ty: Option<TypeAstId>,
         fields: Vec<Symbol>,
+        index: Option<ExprId>,
         op: AssignOp,
         value: ExprId,
     },
@@ -198,6 +200,20 @@ pub enum ExprKind {
     Field {
         base: ExprId,
         field: Symbol,
+    },
+    ArrayLit(Vec<ExprId>),
+    ArrayRepeat {
+        value: ExprId,
+        len: u64,
+    },
+    Index {
+        base: ExprId,
+        index: ExprId,
+    },
+    MethodCall {
+        receiver: ExprId,
+        method: Symbol,
+        args: Vec<CallArg>,
     },
     Unary {
         op: UnaryOp,
