@@ -3,6 +3,7 @@
 //! Backend-independent mid-level SSA IR (`AIR`) with explicit CFG verification
 //! (ADR-003, ADR-004, ADR-006, ADR-012, ADR-014).
 
+pub mod opt;
 pub mod verify;
 
 use artha_sema::layout::LayoutCache;
@@ -365,11 +366,15 @@ pub fn lower_hir(module_name: &str, hir: &HirProgram, opt: OptLevel) -> AirModul
     for hf in &hir.fns {
         fns.push(lower_fn(hf, &hir.types, &hir.structs, &hir.enums, overflow));
     }
-    AirModule {
+    let mut module = AirModule {
         name: module_name.to_owned(),
         fns,
         entry_fn: hir.entry_fn,
+    };
+    if !matches!(opt, OptLevel::Dev) {
+        opt::optimize_module(&mut module);
     }
+    module
 }
 
 fn lower_fn(hf: &HirFn, types: &TypeInterner, structs: &[StructDef], enums: &[EnumDef], overflow: OverflowMode) -> AirFunction {

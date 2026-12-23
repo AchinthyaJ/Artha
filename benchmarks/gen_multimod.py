@@ -26,9 +26,9 @@ def generate(out_dir: Path, n_mods: int, fns_per_mod: int):
 
         a_lines = [
             f"struct S{m:02d}:",
-            "    a: i64",
-            "    b: i64",
-            "    c: i64",
+            "    i64 a",
+            "    i64 b",
+            "    i64 c",
             "",
         ]
         r_lines = [
@@ -42,10 +42,10 @@ def generate(out_dir: Path, n_mods: int, fns_per_mod: int):
             k2 = (m * 19 + f * 29 + 5) % 89 + 1
             fname = f"m{m:02d}_f{f:03d}"
             a_lines += [
-                f"fn {fname}(x: i64) -> i64:",
+                f"fn i64 {fname}(i64 x):",
                 f"    s = S{m:02d}(a: x + {k1}i64, b: x ^ {k2}i64, c: x * 3i64 + 1i64)",
                 "    t = s.a + s.b - s.c",
-                "    if (t & 1i64) == 0i64:",
+                "    if((t & 1i64) == 0i64):",
                 "        return (t ^ (s.a << 2i64)) + 7i64",
                 "    return (t + (s.b >> 1i64)) ^ 13i64",
                 "",
@@ -63,7 +63,7 @@ def generate(out_dir: Path, n_mods: int, fns_per_mod: int):
                 "",
             ]
         # Aggregate per module
-        a_lines.append(f"fn m{m:02d}_sum(seed: i64) -> i64:")
+        a_lines.append(f"pub fn i64 m{m:02d}_sum(i64 seed):")
         a_lines.append("    acc = seed")
         r_lines.append(f"pub fn m{m:02d}_sum(seed: i64) -> i64 {{")
         r_lines.append("    let mut acc = seed;")
@@ -81,9 +81,9 @@ def generate(out_dir: Path, n_mods: int, fns_per_mod: int):
 
     artha_main = (
         "\n".join(artha_imports)
-        + "\n\nfn main() -> i32:\n    acc = 42i64\n"
+        + "\n\nfn int main():\n    acc = 42i64\n"
         + "\n".join(artha_calls)
-        + "\n    println(acc)\n    return 0\n"
+        + "\n    output(acc)\n    return 0\n"
     )
     (out_dir / "main.artha").write_text(artha_main)
 

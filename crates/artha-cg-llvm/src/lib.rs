@@ -248,6 +248,7 @@ fn lower_module(
     enums: &[EnumDef],
     layouts: &mut LayoutCache,
     defined_range: Option<std::ops::Range<usize>>,
+    cross_cgu_called: &std::collections::HashSet<FuncId>,
 ) {
     let empty = CString::new("").unwrap();
 
@@ -431,6 +432,13 @@ fn lower_module(
                 }
             }
             let (fn_val, _, abi) = fn_vals[&f.id].clone();
+            if unit.entry_fn.is_some()
+                && !f.no_mangle
+                && f.name != "main"
+                && !cross_cgu_called.contains(&f.id)
+            {
+                sys::LLVMSetLinkage(fn_val, sys::LLVMInternalLinkage);
+            }
             let is_void_main = f.name == "main" && abi.ret == PassAbi::Ignore;
             let mut bbs = Vec::with_capacity(f.blocks.len());
             for bi in 0..f.blocks.len() {
@@ -1258,7 +1266,8 @@ impl LlvmBackend {
                 .map_err(CodegenError::new)?;
 
             let mut local_layouts = LayoutCache::new();
-            lower_module(&ctx, &module, &builder, unit, types, structs, enums, &mut local_layouts, range);
+            let empty_cross = std::collections::HashSet::new();
+            lower_module(&ctx, &module, &builder, unit, types, structs, enums, &mut local_layouts, range, &empty_cross);
             let t_lower = t0.elapsed();
 
             if verify_ir || cfg!(debug_assertions) {
@@ -1308,18 +1317,98 @@ impl LlvmBackend {
             .map(|(i, _)| i)
             .collect();
         let chunk = (def_indices.len() + k - 1) / k;
+        let mut fn_owner_cgu = vec![0usize; n_fns];
         let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(k);
-        for c in def_indices.chunks(chunk) {
+        for (ci, c) in def_indices.chunks(chunk).enumerate() {
             let start = *c.first().unwrap();
             let end = (*c.last().unwrap() + 1).min(n_fns);
+            for &idx in c {
+                fn_owner_cgu[idx] = ci;
+            }
             ranges.push(start..end);
         }
+        let mut cross_cgu_called = std::collections::HashSet::new();
+        for (ci, r) in ranges.iter().enumerate() {
+            for fn_idx in r.clone() {
+                let f = &unit.fns[fn_idx];
+                if f.is_extern_c {
+                    continue;
+                }
+                for inst in &f.insts {
+                    if let InstKind::Call(callee, _) = inst.kind {
+                        if fn_owner_cgu.get(callee.0 as usize).copied() != Some(ci) {
+                            cross_cgu_called.insert(callee);
+                        }
+                    }
+                }
+            }
+        }
+        let cross_ref = &cross_cgu_called;
+
+        let compile_slice_par = |cgu_idx: usize, range: Option<std::ops::Range<usize>>| -> Result<(Vec<u8>, Option<String>), CodegenError> {
+            let t0 = std::time::Instant::now();
+            let ctx = sys::LlvmContext::new();
+            let mod_name = format!("{}_cgu{cgu_idx}", unit.name);
+            let module = sys::LlvmModule::new(&ctx, &mod_name);
+            let builder = sys::LlvmBuilder::new(&ctx);
+            let cg_level = match opt {
+                OptLevel::Dev => sys::LLVMCodeGenLevelNone,
+                OptLevel::Lean | OptLevel::ReleaseO2 => sys::LLVMCodeGenLevelDefault,
+                OptLevel::ReleaseO3 => sys::LLVMCodeGenLevelAggressive,
+            };
+            let tm = sys::LlvmTargetMachine::new(
+                &target.triple,
+                &target.cpu,
+                &target.features,
+                cg_level,
+                target.pic,
+            )
+            .map_err(CodegenError::new)?;
+            tm.apply_to_module(&module, &target.triple)
+                .map_err(CodegenError::new)?;
+
+            let mut local_layouts = LayoutCache::new();
+            lower_module(&ctx, &module, &builder, unit, types, structs, enums, &mut local_layouts, range, cross_ref);
+            let t_lower = t0.elapsed();
+
+            if verify_ir || cfg!(debug_assertions) {
+                module.verify().map_err(|e| {
+                    CodegenError::new(format!("LLVMVerifyModule failed: {e}\n{}", module.print_ir()))
+                })?;
+            }
+            let t_verify = t0.elapsed();
+
+            let passes = match opt {
+                OptLevel::Dev => "default<O0>",
+                OptLevel::Lean => "function(mem2reg,instcombine,simplifycfg,gvn,dce)",
+                OptLevel::ReleaseO2 => "default<O2>",
+                OptLevel::ReleaseO3 => "default<O3>",
+            };
+            tm.run_passes(&module, passes).map_err(CodegenError::new)?;
+            let t_passes = t0.elapsed();
+
+            let llvm_ir_text = emit_ir_text.then(|| module.print_ir());
+            let bytes = tm.emit_object(&module).map_err(CodegenError::new)?;
+            let t_emit = t0.elapsed();
+
+            if std::env::var_os("ARTHA_CG_TIMING").is_some() {
+                eprintln!(
+                    "[cg cgu={cgu_idx}/{k}] lower={:.1}ms verify={:.1}ms passes={:.1}ms emit={:.1}ms obj={}B",
+                    t_lower.as_secs_f64() * 1000.0,
+                    (t_verify - t_lower).as_secs_f64() * 1000.0,
+                    (t_passes - t_verify).as_secs_f64() * 1000.0,
+                    (t_emit - t_passes).as_secs_f64() * 1000.0,
+                    bytes.len()
+                );
+            }
+            Ok((bytes, llvm_ir_text))
+        };
 
         let results: Vec<Result<(Vec<u8>, Option<String>), CodegenError>> = std::thread::scope(|s| {
             let handles: Vec<_> = ranges
                 .into_iter()
                 .enumerate()
-                .map(|(ci, r)| s.spawn(move || compile_slice(ci, Some(r))))
+                .map(|(ci, r)| s.spawn(move || compile_slice_par(ci, Some(r))))
                 .collect();
             handles
                 .into_iter()
