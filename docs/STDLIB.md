@@ -1,6 +1,6 @@
 # Standard Library Architecture (`STDLIB.md`)
 
-> **Status:** `ACCEPTED` layered freestanding design (`ADR-009`), aligned with MVS (`ADR-006`), `[T]`/`::[T]` (`ADR-007`), `panic=abort` (`ADR-014`). Individual APIs are `PROPOSED`/`DEFERRED`; nothing is `IMPLEMENTED` on `main`.
+> **Status:** `ACCEPTED` layered freestanding design (`ADR-009`), aligned with MVS (`ADR-006`), `ADR-017` namespace `artha` (`import artha.core`, `artha.io`, `artha.math`, `artha.fs`, `artha.net`, `artha.thread`, prelude `output()`/`input()`/`int()`/`uint()`/`float()`/`str()`), and `panic=abort` (`ADR-014`). Note: minimal `stdlib/{core/option,alloc/box,alloc/vec,std/time}.artha` are `IMPLEMENTED` and migrating to `artha.*` namespace in Phase B/C; remaining APIs are `PROPOSED`/`DEFERRED`.
 > Legacy v0.1 note: `artha-stdlib` on `legacy-v0.1` was a 5-line stub while `sqlite`/`http`/`template`/`json`/`color`/`a.t` were hardcoded in `interpret.rs`. All are **removed from the compiler**.
 > Cross-references: [MEMORY_MODEL.md](MEMORY_MODEL.md), [ABI.md](ABI.md), [SPEC.md](SPEC.md), [DECISIONS.md](DECISIONS.md).
 

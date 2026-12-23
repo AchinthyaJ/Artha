@@ -12,7 +12,7 @@ Primary engineering targets (targets, **not** guaranteed outcomes):
 - **Safety:** memory safety without mandatory garbage collection, via mutable value semantics and non-escaping projections (`ADR-006`).
 - **Prototype date:** functional native compiler prototype by December 29, 2026.
 
-Nothing in the new native compiler is `IMPLEMENTED` yet. The historical bytecode VM lives exclusively on git branch `legacy-v0.1` and tag `v0.1-legacy` (`5355e21`).
+Core native compiler pipeline is `IMPLEMENTED` on `main` (`3312160`, migrating from `ADR-016` to `ADR-017`). The historical bytecode VM lives exclusively on git branch `legacy-v0.1` and tag `v0.1-legacy` (`5355e21`).
 
 ## 2. Authoritative Specification Index
 
@@ -32,7 +32,7 @@ All documents use the status vocabulary defined in Section 3. Cross-reference th
 | [docs/STDLIB.md](docs/STDLIB.md) | Layered `core`/`alloc`/`sys`/`std` design with zero mandatory runtime |
 | [docs/TESTING.md](docs/TESTING.md) | Unit, negative type/MVS, IR/LLVM verifier, ABI, differential, fuzz, perf tests |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Milestones from Dec 23, 2026 through post-Jan 20, 2027 |
-| [docs/DECISIONS.md](docs/DECISIONS.md) | Architectural Decision Records (ADR-001 through ADR-015) |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | Architectural Decision Records (ADR-001 through ADR-017) |
 
 ## 3. Specification Status Vocabulary
 

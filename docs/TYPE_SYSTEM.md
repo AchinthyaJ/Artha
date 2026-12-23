@@ -1,6 +1,6 @@
 # Type System Specification (`TYPE_SYSTEM.md`)
 
-> **Status:** `ACCEPTED` core decisions: static unboxed types (`ADR-002`), MVS non-escaping views with no lifetimes (`ADR-006`), `[T]`/`::[T]` generics & `i32` default literal (`ADR-007`), demand-driven canonical-deduplicated monomorphization (`ADR-012`). Inference/interface details are `PROPOSED`.
+> **Status:** `ACCEPTED` core decisions: static unboxed types (`ADR-002`), MVS non-escaping views with no lifetimes (`ADR-006`), `ADR-017` beginner-friendly type aliases (`int`=`i32`, `uint`=`u32`, `float`=`f64`, `str`=owned UTF-8) + family-checked representation overrides (`int x:i8`, `uint id:u16`, `float p:f32`) + local non-recursive return-type inference (superseding `ADR-016`/`ADR-007`), `[T]`/`::[T]` generics, demand-driven canonical-deduplicated monomorphization (`ADR-012`). Inference/interface details are `PROPOSED`.
 > Independent of parser syntax; see [SPEC.md](SPEC.md) for surface forms and [ABI.md](ABI.md) for byte layouts.
 
 ---

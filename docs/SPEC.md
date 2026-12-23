@@ -1,6 +1,51 @@
 # Artha Language Specification (`SPEC.md`)
 
-> **Status summary:** **`ADR-016`** (Python-style indentation syntax, superseding `ADR-007`) and **`ADR-006`** (MVS Option B) are **`ACCEPTED`**. Scalars, structs (`#[repr(C)]`/`#[repr(artha)]`), `extern "C"`, `const`/mutable vars, `if`/`elif`/`else`, `while`/`loop`/`for..in`, `print`/`println`, `Dev` overflow/shift traps, fixed arrays `[T; N]`, `enum` + exhaustive `match`, non-escaping `Slice[T]`/`MutSlice[T]`, `unsafe` raw pointers, saturating `float as int`, inherent `impl` methods, deterministic `Drop` + explicit `move` (`E0401`), demand-driven deduplicated generics (`[T]`/`::[T]`, `impl[T]`, `size_of`/`align_of`), multi-file `import`, minimal `stdlib/` (`core/option`, `alloc/box`, `alloc/vec`, `std/time`), and bidirectional SysV AMD64 C interop are **`IMPLEMENTED`**; `interface` bounds, `Send`/`Sync`, `HashMap`/FS/net, and incremental/parallel compilation remain `PROPOSED`/`DEFERRED`.
+> **Status summary:** **`ADR-017`** (Artha v0.2 type-first beginner-friendly syntax, superseding `ADR-016` and `ADR-007`) and **`ADR-006`** (MVS Option B) are **`ACCEPTED`**.
+> - **Currently `IMPLEMENTED` on `main` (`3312160`, pre-`ADR-017` migration):** scalars, structs (`#[repr(C)]`/`#[repr(artha)]`), `extern "C"`, `const`/mutable vars, `if`/`elif`/`else`, `while`/`loop`/`for..in`, `print`/`println`, `Dev` overflow/shift traps, fixed arrays `[T; N]`, `enum` + exhaustive `match`, non-escaping `Slice[T]`/`MutSlice[T]`, `unsafe` raw pointers, saturating `float as int`, inherent `impl` methods, deterministic `Drop` + explicit `move` (`E0401`), demand-driven deduplicated generics (`[T]`/`::[T]`, `impl[T]`, `size_of`/`align_of`), multi-file `import`, minimal `stdlib/`, parallel multi-CGU LLVM 23 codegen, and bidirectional SysV AMD64 C interop.
+> - **Newly `ACCEPTED` (`ADR-017`, migrating in Phase B/C):** type-first `int x = 10` / `int x:i8 = 10` overrides, `fn add(int a, int b):` (inferred return) / `fn int add(...)`, `output()`/`input()`, `if(cond):`/`while(cond):`, unified `for i in (n, i += 2):` (replacing `..`/`..=`), `int[5]`/`int[]`/`int[16][16][16]`, methods inside `struct`, `match(x): case ...: default:`, `import artha.* as alias`, `str` interpolation, `Map`/`Set`, `interface`/`implements`, `try`, `type` aliases, and human-readable diagnostics (`--verbose-errors`, `--diagnostics-json`).
+
+---
+
+## 0. Artha v0.2 Grammar Summary (`ACCEPTED`, ADR-017)
+
+```ebnf
+program     = { item } EOF ;
+item        = { attr } [ "pub" ] ( fn_decl | struct_decl | enum_decl | iface_decl
+                                 | impl_decl | extern_block | import_decl | const_decl | type_alias ) ;
+import_decl = "import" ident { "." ident } [ "as" ident ] NEWLINE ;
+type_alias  = "type" ident "=" type NEWLINE ;
+fn_decl     = "fn" [ type ] ident [ type_params ] "(" [ param_list ] ")" ( ":" block | NEWLINE ) ;
+param       = [ "let" | "inout" | "sink" ] ( "self" [ ":" type ] | type ident ) ;
+struct_decl = "struct" ident [ type_params ] [ "implements" type_list ] ":" NEWLINE INDENT
+              { [ "pub" ] ( type ident [ ":" width_override ] [ "=" expr ] NEWLINE | fn_decl ) } DEDENT ;
+enum_decl   = "enum" ident [ type_params ] ":" NEWLINE INDENT
+              { ident [ "(" [ enum_field_list ] ")" ] NEWLINE } DEDENT ;
+var_decl    = [ "const" ] type ident [ ":" width_override ] [ "=" expr ] NEWLINE ;
+stmt        = var_decl | assign_stmt | inc_dec_stmt | return_stmt | "break" | "continue"
+            | if_stmt | while_stmt | loop_stmt | for_stmt | match_stmt | unsafe_stmt | expr NEWLINE ;
+if_stmt     = "if" "(" expr ")" ":" block { "elif" "(" expr ")" ":" block } [ "else" ":" block ] ;
+while_stmt  = "while" "(" expr ")" ":" block ;
+loop_stmt   = "loop" ":" block ;
+for_stmt    = "for" ident "in" "(" for_spec ")" ":" block ;
+for_spec    = expr                                 (* single count 0..n OR collection *)
+            | expr "," for_step                    (* 0..n with positive step *)
+            | expr "," expr "," for_step ;         (* [start, end) with signed step *)
+for_step    = ident ( "++" | "--" | ( "+=" | "-=" ) expr ) ;
+match_stmt  = "match" "(" expr ")" ":" NEWLINE INDENT
+              { ( "case" pattern | "default" ) ":" block } DEDENT ;
+type        = ( prim_or_alias | ident ) [ "[" type_list "]" ] { "[" [ int_lit ] "]" }
+            | "*" ( "const" | "mut" ) type | "Slice" "[" type "]" | "MutSlice" "[" type "]" ;
+```
+
+**Edge cases ratified in `ADR-017`:**
+- `int`=`i32`, `uint`=`u32`, `float`=`f64`. Width overrides must match family (`int`→signed ints, `uint`→unsigned ints, `float`→floats) and literal bounds.
+- `for i in (10, i--):` is rejected (ambiguous start) with hint `for i in (10, 0, i--):`. Zero step and wrong-direction literal step rejected statically.
+- `continue` inside `for` ALWAYS runs the loop update clause.
+- Recursive/mutual-recursive/`extern "C"` functions require explicit `fn T name(...)` (no global return-type inference).
+- Braces `{}` appear **only** in map literals (`{"k": v}`) and string interpolation (`"{expr}"`).
+- `output()`/`input()` parse as normal function calls (no parser statement keyword!).
+
+---
 > Cross-references: [TYPE_SYSTEM.md](TYPE_SYSTEM.md), [MEMORY_MODEL.md](MEMORY_MODEL.md), [ABI.md](ABI.md), [STDLIB.md](STDLIB.md), [DECISIONS.md](DECISIONS.md).
 
 ---

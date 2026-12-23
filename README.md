@@ -15,7 +15,7 @@ Prototype target: **December 29, 2026**. Evaluation target: **January 20, 2027**
 
 ## Status
 
-Core architectural decisions (`ADR-001`–`ADR-006`, `ADR-008`–`ADR-012`, `ADR-014`–`ADR-016`) are **`ACCEPTED`** (`ADR-007` superseded by `ADR-016`).
+Core architectural decisions (`ADR-001`–`ADR-006`, `ADR-008`–`ADR-012`, `ADR-014`–`ADR-017`) are **`ACCEPTED`** (`ADR-017` supersedes `ADR-016`/`ADR-007`; `main` currently implements `ADR-016` and is migrating to `ADR-017` Phase B).
 
 ### Current `IMPLEMENTED` Compiler Status (`arthac 0.2.0-dev`)
 - 6-crate offline Rust workspace (`artha-syntax`, `artha-sema`, `artha-ir`, `artha-cg-llvm`, `artha-driver`, `artha-cli`), linked with `mold 3.0.0`, zero external Cargo dependencies.
@@ -58,7 +58,7 @@ Start with [AGENTS.md](AGENTS.md) for mandatory contributor/agent rules.
 - [docs/STDLIB.md](docs/STDLIB.md) — Layered `core`/`alloc`/`sys`/`std` library architecture
 - [docs/TESTING.md](docs/TESTING.md) — Testing pyramid, MVS negative tests, LLVM/AIR verification, differential & fuzz tests
 - [docs/ROADMAP.md](docs/ROADMAP.md) — Milestones from Dec 23, 2026 through post-Jan 20, 2027
-- [docs/DECISIONS.md](docs/DECISIONS.md) — Architectural Decision Records (ADR-001 to ADR-015)
+- [docs/DECISIONS.md](docs/DECISIONS.md) — Architectural Decision Records (ADR-001 to ADR-017)
 
 ## Legacy v0.1
 

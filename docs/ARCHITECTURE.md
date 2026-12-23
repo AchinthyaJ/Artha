@@ -1,6 +1,6 @@
 # Compiler Architecture (`ARCHITECTURE.md`)
 
-> **Status:** `ACCEPTED` host language (`ADR-001`), two-level IR (`ADR-003`), LLVM 23 C API priority / Cranelift deferred (`ADR-004`), MVS Option B (`ADR-006`), syntax (`ADR-007`), 6-crate graph (`ADR-011`), demand-driven mono (`ADR-012`), `panic=abort` (`ADR-014`). Internal layouts are `PROPOSED`.
+> **Status:** `ACCEPTED` host language (`ADR-001`), two-level IR (`ADR-003`), LLVM 23 C API priority / Cranelift deferred (`ADR-004`), MVS Option B (`ADR-006`), v0.2 type-first syntax & human-readable diagnostics (`ADR-017`, superseding `ADR-016`/`ADR-007`), 6-crate graph (`ADR-011`), demand-driven mono (`ADR-012`), `panic=abort` (`ADR-014`). Internal layouts are `PROPOSED`.
 > Cross-references: [IR.md](IR.md), [TYPE_SYSTEM.md](TYPE_SYSTEM.md), [MEMORY_MODEL.md](MEMORY_MODEL.md), [CODEGEN.md](CODEGEN.md), [PERFORMANCE.md](PERFORMANCE.md), [DECISIONS.md](DECISIONS.md).
 
 ---

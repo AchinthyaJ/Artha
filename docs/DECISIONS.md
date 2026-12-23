@@ -214,4 +214,34 @@
   - *Whitespace sensitivity*: Requires consistent spaces-only indentation (enforced cleanly by lexer).
 - **Consequences:** Supersedes `ADR-007`; `artha-syntax` emits `Newline`/`Indent`/`Dedent` tokens; `artha-sema` tracks `const` vs mutable variables and checks `inout` exclusivity solely from callee signatures; `tests/` migrated to indentation syntax.
 - **Evidence:** Explicit user decision 2026-12-23.
-- **Reconsider if:** Only via explicit superseding ADR before v1.0.
+- **Reconsider if:** Superseded by `ADR-017` below.
+
+---
+
+### ADR-017: Artha v0.2 Type-First Beginner-Friendly Syntax & Human-Readable Diagnostics (Supersedes ADR-016)
+- **Status:** `ACCEPTED` (ratified 2026-12-23; migration in progress — old `ADR-016` syntax remains what is `IMPLEMENTED` on `main` until Phase B commits land)
+- **Decision:**
+  1. **Indentation blocks:** Keep `:` + spaces-only `NEWLINE`/`INDENT`/`DEDENT` (no `{}` for blocks, no `;`). Braces `{}` are permitted **only** for map literals (`{"a": 1}`) and string interpolation (`"Hello, {name}!"`). Keep `//`, `/* ... */`, and `///` doc comments.
+  2. **Type-first variable declarations & overrides:** Default aliases `int`=`i32`, `uint`=`u32`, `float`=`f64`, `bool`, `char`, `str` (owned UTF-8). Declarations: `int x = 10`, `int x:i8 = 10`, `float p:f32 = 12.5`, `const int MAX = 1024`, inferred `x = 10`, deferred init `int x` (definite-init enforced). No `let`/`var`. Overrides must match type family (`int`→signed ints, `uint`→unsigned ints, `float`→floats) and literal bounds. Variables are mutable by default; once established, a variable's type cannot change.
+  3. **Functions & return inference:** Type-first params `fn add(int a, int b):` (no `->` syntax!). Non-recursive return types are inferred statically from `return` statements (void/`()` if none). Optional explicit return type goes **before** the name (`fn int add(int a, int b):`, `fn i64 factorial(int n):`, `extern "C": fn i32 puts(*const u8 text)`), required for recursive/mutual-recursive/foreign functions. Avoid unrestricted global return inference. `fn main():` returns `()` (exit 0) or `fn int main():` returns explicit exit code.
+  4. **Conditions & loops:** Mandatory parens on `if(cond):`, `elif(cond):`, `while(cond):`, `match(expr):`, with `and`/`or`/`not` (short-circuit). Unified `for` loops replace `..`/`..=`: `for i in (n):`, `for i in (n, i++):`, `for i in (n, i += k):`, `for i in (start, end, i++):`, `for i in (start, end, i--):`, `for item in (collection):`. End is exclusive; single count `<= 0` runs 0 iterations; bounds evaluated once; zero/invalid-direction steps rejected; `continue` runs the loop update; statement-level `++`/`--` supported (no complex expression-value semantics).
+  5. **Collections & arrays:** Fixed `int[5]`, multidimensional `int[16][16][16]`, growable `int[]` (`add`, `remove`, `clear`, `contains`, `.length`), bounds checks, non-escaping `Slice[T]`/`MutSlice[T]`.
+  6. **Structs, enums, matching:** Type-first struct fields with optional defaults (`int health = 100`), methods directly inside `struct Name:` (`self`, `inout self`, `sink self`); `match(x): case pat: ... default:` with exhaustiveness (`E0510`) and no fall-through. Named struct construction `Player(name: "Alex", health: 75)`.
+  7. **I/O & conversions:** Standard prelude `output(...)` (space-separated, trailing newline) and `input([prompt]) -> str`; explicit checked conversions `int(x)`, `uint(x)`, `float(x)`, `str(x)`. No `print()`/`println()`/`out <<`/`in >>` default syntax.
+  8. **Stdlib namespace & imports:** Official namespace is `artha` (`import artha.core`, `import artha.io`, `import artha.math`, etc.) plus alias `import engine.graphics as gfx`. Implicit minimal core prelude.
+  9. **Generics, interfaces, errors, strings, maps:** `[T]` generics with inference where possible + `::[T]` fallback (`ADR-012` preserved); `interface Drawable:` / `struct Cube implements Drawable:` / `fn render[T: Drawable](T object):` (static dispatch default); `Result[T, E]`, `Option[T]`, `try` propagation (no mandatory exceptions); `str` interpolation & multiline strings; `Map[K, V]` & `Set[T]`.
+  10. **Visibility & aliases:** `pub`, private-by-default, `type BlockID = u16`.
+  11. **MVS & safety unchanged:** `ADR-006` Option B (read-only default param, `inout` exclusive mut, `sink` + explicit `move`, deterministic `Drop`, non-escaping views, `unsafe:` gating, proven-only LLVM alias attrs) and `ADR-014` (`panic=abort`) remain **100% intact**.
+  12. **Human-readable diagnostics:** Default output explains *what went wrong*, *why*, and *how to fix* (`Try: ...`) with highlighted spans in plain English while suppressing cascading errors; internal `[E0xxx]` codes stay preserved for tests, `--verbose-errors`, and JSON IDE output (`--diagnostics-json`).
+- **Implementation choices flagged for transparency (pending override if desired):**
+  - `str` layout (`PROPOSED`): `{ ptr: *mut u8, len: usize, cap: usize }` with `cap == 0` tagging static ROM literals (zero heap alloc, no-op `drop`, preserves freestanding mode!) and `cap > 0` heap-owned.
+  - Ambiguous `for i in (10, i--):` is rejected with a diagnostic suggesting `for i in (10, 0, i--):`.
+  - `output(...)` parses as a normal `Call` expression and lowers via prelude I/O intrinsics until `interface` formatting lands (no special parser statement!).
+  - Exact-width type names (`i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`, `f32`, `f64`) remain directly usable alongside `int`/`uint`/`float` overrides.
+- **Alternatives considered:** Retain `ADR-016` (`x: T`, `-> T`, `..`, `println`, `impl`-only methods). Rejected by language designer in favor of beginner readability without losing static typing, MVS safety, or native speed.
+- **Trade-offs:**
+  - *Return-type inference:* Restricted to local/non-recursive functions to keep compilation near-linear (`O(N)`).
+  - *Type-first `T name` vs `ident = expr`:* Requires 1-token lookahead in parser (`TypeName ident` = decl, `TypeName(` = constructor/call), still LL(1)-fast with zero backtracking.
+- **Consequences:** Supersedes `ADR-016` (and historical `ADR-007`). Phase A updates all specs; Phase B migrates lexer/parser/sema/diagnostics/tests/stdlib/benchmarks incrementally; Phase C adds `str`, `int[]`, `interface`, `try`, `Map`/`Set`, `artha.*` modules, concurrency.
+- **Evidence:** Explicit language-designer specification 2026-12-23.
+- **Reconsider if:** Only via explicit superseding ADR.

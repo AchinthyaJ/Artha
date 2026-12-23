@@ -1,6 +1,6 @@
 # Memory and Ownership Model (`MEMORY_MODEL.md`)
 
-> **Status:** **`ACCEPTED` (ADR-006 — Option B):** Mutable Value Semantics (MVS) with restricted, non-escaping projections, explicit moves for non-copyable values, deterministic destruction, sound Law-of-Exclusivity aliasing, zero implicit deep copies, and explicit `unsafe` raw pointers.
+> **Status:** **`ACCEPTED` (ADR-006 — Option B):** Mutable Value Semantics (MVS) with restricted, non-escaping projections, explicit moves for non-copyable values, deterministic destruction, sound Law-of-Exclusivity aliasing, zero implicit deep copies, and explicit `unsafe` raw pointers. Unchanged under **`ADR-017`** (`str` owned UTF-8 uses proposed `cap == 0` static-literal tagging so string literals stay zero-alloc/freestanding).
 > Cross-references: [SPEC.md](SPEC.md), [TYPE_SYSTEM.md](TYPE_SYSTEM.md), [IR.md](IR.md), [ABI.md](ABI.md), [DECISIONS.md](DECISIONS.md).
 
 ---
