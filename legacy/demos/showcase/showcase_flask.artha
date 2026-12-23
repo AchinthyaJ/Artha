@@ -1,0 +1,86 @@
+// showcase_flask.artha
+// Web framework (artha-flask) test suite and stress tests
+
+import "artha-flask" as flask
+
+fn.run_web_server() {
+    a.t(c.bold(c.cyan("--- Launching artha-flask Web Server ---")))
+    port_str = a.i("Enter port to bind (default 5000):")
+    port = 5000
+    if (string.len(port_str) > 0) {
+        port = string.to_num(port_str)
+    }
+    
+    flask.init(port)
+    a.t("  Server running on http://localhost:" + port)
+    a.t("  Waiting for HTTP requests. Press Ctrl+C to terminate.")
+    
+    db_file = "flask_web_demo.db"
+    sqlite.execute(db_file, "CREATE TABLE IF NOT EXISTS web_logs (id INTEGER PRIMARY KEY, path TEXT, method TEXT)")
+    
+    while (1) {
+        req = flask.wait_request()
+        
+        a.t("  [HTTP Log] " + req.method + " " + req.path)
+        
+        // Log request to sqlite
+        sqlite.execute(db_file, "INSERT INTO web_logs (path, method) VALUES ('" + req.path + "', '" + req.method + "')")
+        
+        if (req.path == "/") {
+            body = "<html><body><h1>Welcome to artha-flask!</h1><p>Try endpoints:</p><ul><li><a href='/json'>/json</a></li><li><a href='/db'>/db</a></li><li><a href='/redirect'>/redirect</a></li><li><a href='/cookie'>/cookie</a></li></ul></body></html>"
+            flask.response(req.id, body)
+        }
+        if (req.path == "/json") {
+            api_res = json.parse("{}")
+            api_res.server = "artha-flask"
+            api_res.status = "OK"
+            flask.response(req.id, json.stringify(api_res))
+        }
+        if (req.path == "/db") {
+            rows = sqlite.query(db_file, "SELECT * FROM web_logs ORDER BY id DESC LIMIT 5")
+            flask.response(req.id, json.stringify(rows))
+        }
+        if (req.path == "/redirect") {
+            flask.response_headers(req.id, 302, "", "{\"Location\": \"/\"}")
+        }
+        if (req.path == "/cookie") {
+            flask.response_headers(req.id, 200, "Cookie has been set!", "{\"Set-Cookie\": \"session=artha_active_session_100; Path=/\"}")
+        }
+        // Fallback
+        flask.response_status(req.id, 404, "Route not found")
+    }
+}
+
+fn.test_flask_stress() {
+    a.t(c.bold(c.cyan("--- Flask Client Stress & Throughput Benchmarking ---")))
+    url = a.i("Enter the target endpoint (e.g. http://localhost:5000/json):")
+    count_str = a.i("Enter number of requests to send (default 50):")
+    count = 50
+    if (string.len(count_str) > 0) {
+        count = string.to_num(count_str)
+    }
+    
+    a.t("  Sending " + count + " client requests to " + url + "...")
+    start_time = time.unix()
+    
+    i = 0
+    success = 0
+    while (i < count) {
+        res = http.get(url)
+        if (res.status == 200) {
+            success = success + 1
+        }
+        i = i + 1
+    }
+    
+    end_time = time.unix()
+    duration = end_time - start_time
+    
+    a.t("  Stress test completed:")
+    a.t("    Successful requests: " + success + " / " + count)
+    a.t("    Total Duration:      " + duration + " seconds")
+    if (duration > 0) {
+        a.t("    Throughput:          " + (count / duration) + " requests/sec")
+    }
+    a.i("Press Enter to continue...")
+}

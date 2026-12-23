@@ -1,0 +1,116 @@
+// flask_app.artha
+// Developer Console Web Application using artha-flask and SQLite
+
+import "artha-flask" as flask
+
+// Initialize Database
+db_file = "dev_portal.db"
+sqlite.execute(db_file, "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, description TEXT, status TEXT)")
+sqlite.execute(db_file, "CREATE TABLE IF NOT EXISTS http_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp INTEGER, method TEXT, path TEXT)")
+
+// Populate default tasks if empty
+check_empty = sqlite.query(db_file, "SELECT count(*) as cnt FROM tasks")
+empty_cnt = list.get(check_empty, 0).cnt
+if (empty_cnt == 0) {
+    sqlite.execute(db_file, "INSERT INTO tasks (title, description, status) VALUES ('Create Portal App', 'Build a beautiful artha-flask demo app', 'progress')")
+    sqlite.execute(db_file, "INSERT INTO tasks (title, description, status) VALUES ('Setup database schemas', 'Write SQLite schemas for persistence', 'done')")
+    sqlite.execute(db_file, "INSERT INTO tasks (title, description, status) VALUES ('Add system monitoring', 'Capture CPU usage metrics', 'backlog')")
+}
+
+// Start Server
+port = 5000
+os.clear()
+a.t("================================================")
+a.t("        ARTHA-FLASK DEVELOPER PORTAL SERVER     ")
+a.t("================================================")
+a.t("  Starting server on http://localhost:" + port)
+a.t("  Press Ctrl+C to terminate...")
+a.t("================================================")
+
+flask.init(port)
+
+start_time = time.now()
+
+while (1) {
+    req = flask.wait_request()
+    a.t("  Request: " + req.method + " " + req.path)
+    
+    // Log the request to SQLite
+    sqlite.execute(db_file, "INSERT INTO http_logs (timestamp, method, path) VALUES (" + time.now() + ", '" + req.method + "', '" + req.path + "')")
+    
+    // Router
+    if (req.method == "GET") {
+        if (req.path == "/") {
+            content = file.read("templates/dashboard.html")
+            flask.response_headers(req.id, 200, content, "{\"Content-Type\":\"text/html\"}")
+        }
+        elif (req.path == "/api/tasks") {
+            rows = sqlite.query(db_file, "SELECT * FROM tasks")
+            flask.response_headers(req.id, 200, json.stringify(rows), "{\"Content-Type\":\"application/json\"}")
+        }
+        elif (req.path == "/api/logs") {
+            rows = sqlite.query(db_file, "SELECT * FROM http_logs ORDER BY id DESC LIMIT 20")
+            // Reverse list to read top-to-bottom
+            rev = list.new()
+            i = list.len(rows) - 1
+            while (i >= 0) {
+                list.append(rev, list.get(rows, i))
+                i = i - 1
+            }
+            flask.response_headers(req.id, 200, json.stringify(rev), "{\"Content-Type\":\"application/json\"}")
+        }
+        elif (req.path == "/api/metrics") {
+            uptime = time.now() - start_time
+            
+            t_rows = sqlite.query(db_file, "SELECT count(*) as cnt FROM tasks")
+            tasks_count = list.get(t_rows, 0).cnt
+            
+            td_rows = sqlite.query(db_file, "SELECT count(*) as cnt FROM tasks WHERE status = 'done'")
+            tasks_done = list.get(td_rows, 0).cnt
+            
+            r_rows = sqlite.query(db_file, "SELECT count(*) as cnt FROM http_logs")
+            reqs_count = list.get(r_rows, 0).cnt
+            
+            // Calculate request rate
+            reqs_rate = 0
+            if (uptime > 0) {
+                reqs_rate = (reqs_count * 60) / uptime
+            }
+            
+            metrics = json.parse("{}")
+            metrics.uptime = uptime
+            metrics.tasks_count = tasks_count
+            metrics.tasks_done = tasks_done
+            metrics.reqs_count = reqs_count
+            metrics.reqs_per_min = reqs_rate
+            
+            flask.response_headers(req.id, 200, json.stringify(metrics), "{\"Content-Type\":\"application/json\"}")
+        }
+        else {
+            flask.response_status(req.id, 404, "Not Found")
+        }
+    }
+    elif (req.method == "POST") {
+        if (req.path == "/api/tasks") {
+            payload = json.parse(req.body)
+            sqlite.execute(db_file, "INSERT INTO tasks (title, description, status) VALUES ('" + payload.title + "', '" + payload.description + "', 'backlog')")
+            flask.response_headers(req.id, 200, "{\"success\":true}", "{\"Content-Type\":\"application/json\"}")
+        }
+        elif (req.path == "/api/tasks/move") {
+            payload = json.parse(req.body)
+            sqlite.execute(db_file, "UPDATE tasks SET status = '" + payload.status + "' WHERE id = " + payload.id)
+            flask.response_headers(req.id, 200, "{\"success\":true}", "{\"Content-Type\":\"application/json\"}")
+        }
+        elif (req.path == "/api/tasks/delete") {
+            payload = json.parse(req.body)
+            sqlite.execute(db_file, "DELETE FROM tasks WHERE id = " + payload.id)
+            flask.response_headers(req.id, 200, "{\"success\":true}", "{\"Content-Type\":\"application/json\"}")
+        }
+        else {
+            flask.response_status(req.id, 404, "Not Found")
+        }
+    }
+    else {
+        flask.response_status(req.id, 404, "Not Found")
+    }
+}

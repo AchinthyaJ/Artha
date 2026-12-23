@@ -1,0 +1,76 @@
+# Development Roadmap (`ROADMAP.md`)
+
+> **Current date:** December 23, 2026. All architectural decisions (`ADR-001`–`ADR-012`, `ADR-014`, `ADR-015`) are **`ACCEPTED`**.
+> **Execution priorities:** Day-1 `--timings` profiling, **early vertical integration** (minimal native executable through all 12 stages before expanding language surface), bounded parser/resource limits, proven-only LLVM alias attributes, expanded SysV AMD64 bidirectional ABI testing, and **smaller correct implementation over unsound deadlines**.
+> Cross-references: [AGENTS.md](../AGENTS.md), [ARCHITECTURE.md](ARCHITECTURE.md), [CODEGEN.md](CODEGEN.md), [BENCHMARKS.md](BENCHMARKS.md), [DECISIONS.md](DECISIONS.md).
+
+---
+
+## Milestone 1: Dec 23–29, 2026 — Functional Native Compiler Prototype
+
+**Essential scope ONLY** (single-threaded, zero external Cargo deps, direct `libLLVM-23.so` C API per `ADR-004`, `panic=abort` per `ADR-014`):
+- **Syntax (`ADR-007`):** `fn name`, `return`, `[T]` generic params, `::[T]` explicit generic args, `i32` default int literal, optional cond parens, mandatory braces; primitives (`i32`, `i64`, `u8`, `u32`, `u64`, `usize`, `f32`, `f64`, `bool`, `()`), `let`/`let mut`/`const`, ops, `if`/`elif`/`else`, `while`, `loop`, `for i in a..b`, `break`/`continue`, `struct`, `enum` + `match`, fixed arrays `[T; N]`, raw ptrs + `unsafe`, `extern "C"`, basic multi-file `import`.
+- **Generics (`ADR-012`):** Minimal demand-driven, canonical-deduplicated monomorphization for generic functions & structs (`Box[T]`, `Vec[T]`, `Option[T]`).
+- **Safety (`ADR-006` Option B):** Definite-init, explicit `move` + use-after-move (`E0401`), `let`/`inout`/`sink` conventions, basic Law of Exclusivity (`E0412`), non-escaping `Slice[T]`/`MutSlice[T]`/`Str` (`E0410`/`E0411`), `unsafe` gating, bounds checks & div-by-zero trap.
+- **Backend (`ADR-004`):** `artha-cg-llvm` handwritten FFI shim linking `/usr/lib/libLLVM.so.23.1` (verified 2026-12-23!), `LLVMVerifyModule`, ELF64 `.o` emission, linked via `mold 3.0.0`.
+- **Minimal libs:** `core` (primitives, `Option`/`Result`, `core.ptr`/`mem`, `Slice`/`MutSlice`/`Str`), `alloc` (`Box[T]`, `Vec[T]` via `malloc`/`free`), `std.io` (`print_i64`, `print_str`), `std.time` (`monotonic_ns`).
+
+**Explicitly `DEFERRED` out of Dec 29:** Cranelift (`artha-cg-clif`), erased generics / layout-level sharing, optional hosted unwinding, `Send`/`Sync` & threads, `comptime`, incremental cache, parallel compilation, SIMD intrinsics, DWARF debug info, `HashMap`/FS/net, REPL, package manager, self-hosting.
+
+| Deliverable | Dependencies | Acceptance Criteria | Validation |
+|---|---|---|---|
+| 6-crate workspace + `.cargo/config.toml` (`mold`) + Day-1 `--timings` + `artha-cg-llvm` smoke link | Plan approval | `cargo test` links `libLLVM-23.so` offline cleanly (0 external crates); `getrusage` timings work | Link + `LLVMContextCreate` + emit `.o` smoke test |
+| **Early vertical slice** (all 12 stages -> native ELF64 executable!) | Workspace | Compiles & executes minimal `fn main() -> i32` w/ arith, calls, `if`/`else`, `verify_function`, `LLVMVerifyModule` | End-to-end run + `--timings` output |
+| `artha-syntax` (SourceMap, SoA lexer w/ `::`, Pratt parser w/ `[T]`/`::[T]`/opt parens, arena AST, `Symbol(u32)`) | Workspace | Zero panics on malformed/fuzz inputs | Lexer/parser + stress tests |
+| `artha-sema` (resolve, local bidirectional typecheck w/ `i32` default & `TypeFlags`, HIR, MVS Option B checks) | `artha-syntax` | Passes positive & negative UI tests (`E0308`, `E0401`, `E0410`–`E0412`) | `tests/ui/` harness |
+| `artha-ir` (`AIR` SSA CFG, `PreSsa`→`Ssa` drop elaboration, demand-driven mono dedup, `verify_function`) | `artha-sema` | 100% verifier pass; `--emit-air` readable | IR golden + negative verifier tests |
+| `artha-cg-llvm` + `artha-driver` (`mold`) + `artha-cli` + minimal `core`/`alloc`/`std.io` | `artha-ir` | Native ELF64 binaries on `x86_64-unknown-linux-gnu`; `LLVMVerifyModule` green | 10+ differential tests vs `rustc` + `clang` ABI suite |
+
+**Risks & mitigations:**
+- *7-day schedule tightness:* If conditional drop flags slip, initially support unconditional scope-exit drops and reject conditional non-`Copy` moves with an explicit error diagnostic (never miscompile!).
+- *Generic interface bounds complexity:* Dec 29 prototype supports unconstrained generic structs/fns (`Box[T]`, `Vec[T]`, `identity[T]`) first; full user-defined `interface` bounds land immediately in Milestone 2/3 if tight!
+
+---
+
+## Milestone 2: Dec 30, 2026 – Jan 5, 2027 — Dual-Track Benchmarking & Perf Infrastructure
+
+**Dependencies:** Milestone 1 green.
+
+| Deliverable | Acceptance Criteria | Validation |
+|---|---|---|
+| Compiler `--timings` profiler (wall/CPU/RSS via `getrusage`, JSONL, raw vs dedup mono counts) | Sums match wall clock within 2% | Cross-check vs `/usr/bin/time -v` |
+| `benchmarks/run.py` implementing **Track A (Cargo default)** & **Track B (controlled `rustc`)** (`ADR-015`) | Enforces warmups, N=7/9/15 reps, SHA-256 checksums, logs LLVM 23.1.5 vs 22.1.8 delta, flags, CPU, linker, dep accounting | Clean end-to-end JSONL report |
+| Paired workloads: B1 (`nbody_primes`), B2 (`multimod_50k`, 10K→50K), B6 (`datastructs` + `HashMap`), B9 (`voxel_bench` kernel) | Identical algorithms, safety checks, exact stdout checksums | Checksum parity vs `rustc` |
+| Initial LLVM pass matrix sweep (`--llvm-passes=o0|lean|o2|o3`) & dev compile latency measurement | Quantifies LLVM startup/dev cost (decides whether Cranelift stays deferred!) | Raw Pareto table |
+
+---
+
+## Milestone 3: Jan 6–12, 2027 — Measured Compilation Bottleneck Optimization
+
+**Dependencies:** Milestone 2 `--timings` hotspots. **Optimize strictly by measured wall-time share!**
+1. `AIR` optimizations (const-prop/DCE/loop-range BCE/small inlining/SROA) to shrink IR fed to LLVM 23.
+2. LLVM New Pass Manager tuning (`lean` vs `o2` vs `o3`) validating ≤ 1.01× runtime parity at every step.
+3. Phase parallelism (file-parallel lex/parse/decl, fn-parallel sema/AIR, balanced CGU-parallel thread-local `LlvmContext` across 12 cores).
+4. Memory hygiene (`dhat`/`heaptrack` RSS cuts; drop AST/HIR immediately).
+5. Module interface-hash cache + per-CGU `.o` cache (incremental Track A/B runs).
+6. Complete remaining benchmark workloads: user-defined interfaces for B3 (`generic_heavy`), `std.thread`/`core.atomic`/`Send`/`Sync` for B4 (`mt_workqueue`), `Arena` for B5 (`mem_churn`), `simd[T; N]` for B7 (`simd_dot`), `std.fs` for B8 (`file_scan`).
+
+**Risk:** LLVM `-O3` itself may exceed 25% of `rustc` clean release time. Document exact share honestly; pivot via new ADR only with measured proof.
+
+---
+
+## Milestone 4: Jan 13–20, 2027 — Performance Validation & Stabilization
+
+- Full B1–B9 report across **both** Track A & Track B, all 4 build modes, raw data, CIs, RSS, binary sizes, honest gap analysis (noting LLVM 23.1.5 vs 22.1.8).
+- Seeded fuzzing (1M+ inputs), stress tests, SysV ABI suite under ASan/UBSan, full doc status sync audit.
+- Tag `v0.2-eval` + go/no-go review covering: whether to un-defer Cranelift dev backend, layout-level sharing / erased generics, optional hosted unwinding, or custom backend R&D.
+
+---
+
+## Milestone 5: Post-January 20, 2027 — Ecosystem, Platforms & Self-Hosting (`DEFERRED`)
+
+1. Un-defer as warranted by data: Cranelift dev backend (`artha-cg-clif`), layout-level sharing / erased generics (`ADR-012`), optional hosted unwinding (`UnwindMode::Unwind`, `ADR-014`).
+2. Full DWARF v5 debug info (`DIBuilder`), LSP, formatter, package/build manager.
+3. Freestanding OS kernel demo (`x86_64-unknown-none`), `aarch64`/`riscv64`/Windows x64, `cdylib`/`staticlib`, C `.h` emitter.
+4. `comptime` interpreter over `AIR`, PGO/ThinLTO.
+5. Multi-stage self-hosting bootstrap (Stage 0 → 1 → 2 → 3 byte-identical reproducibility check).

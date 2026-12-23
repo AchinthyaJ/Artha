@@ -1,0 +1,237 @@
+// showcase_lang.artha
+// Core Language and Built-in libraries test suite
+
+fn.test_language_basics() {
+    a.t(c.bold(c.cyan("--- Language Basics & Variables ---")))
+    a.t("Artha features block scoping, dynamic typing, and first-class functions.")
+    
+    x = 10
+    y = 20
+    name = "Artha Language"
+    a.t("Local variables initialized:")
+    a.t("  x = " + x)
+    a.t("  y = " + y)
+    a.t("  name = " + name)
+    
+    if (x == 10) {
+        x = 99
+        nested = "Inside Scope Value"
+        a.t("  Inside if block: x = " + x)
+        a.t("  Inside if block: nested = " + nested)
+    }
+    a.t("  Outside block: x = " + x)
+    a.i("Press Enter to continue...")
+}
+
+fn.test_arithmetic() {
+    a.t(c.bold(c.cyan("--- Arithmetic & Operators ---")))
+    sa = a.i("Enter number A:")
+    sb = a.i("Enter number B:")
+    
+    val_a = string.to_num(sa)
+    val_b = string.to_num(sb)
+    
+    a.t("  A + B = " + (val_a + val_b))
+    a.t("  A - B = " + (val_a - val_b))
+    a.t("  A * B = " + (val_a * val_b))
+    if (val_b != 0) {
+        a.t("  A / B = " + (val_a / val_b))
+    }
+    
+    // Boolean logic and comparison
+    a.t("  A > B : " + (val_a > val_b))
+    a.t("  A == B: " + (val_a == val_b))
+    
+    a.i("Press Enter to continue...")
+}
+
+fn.test_strings() {
+    a.t(c.bold(c.cyan("--- Strings & Unicode ---")))
+    s = a.i("Enter text (Unicode characters allowed):")
+    
+    a.t("  Uppercase: " + string.upper(s))
+    a.t("  Lowercase: " + string.lower(s))
+    a.t("  Length: " + string.len(s))
+    a.t("  Trimmed: " + string.trim(s))
+    
+    sub = a.i("Enter substring to search:")
+    if (string.contains(s, sub)) {
+        a.t("  Match found! String contains '" + sub + "'")
+    } else {
+        a.t("  No match found.")
+    }
+    a.i("Press Enter to continue...")
+}
+
+fn.test_lists() {
+    a.t(c.bold(c.cyan("--- Lists Demo ---")))
+    l = list.new()
+    
+    while (1) {
+        a.t("  Current List: " + json.stringify(l))
+        opt = a.i("Choose: 1 (Append), 2 (Pop), 3 (Get Index), 4 (Back):")
+        if (opt == "1") {
+            item = a.i("Enter value to append:")
+            list.append(l, item)
+        }
+        if (opt == "2") {
+            if (list.len(l) > 0) {
+                popped = list.pop(l)
+                a.t("  Popped element: " + popped)
+            } else {
+                a.t("  List is empty.")
+            }
+        }
+        if (opt == "3") {
+            idx_str = a.i("Enter index:")
+            idx = string.to_num(idx_str)
+            if (idx >= 0) {
+                if (idx < list.len(l)) {
+                    a.t("  Value at index " + idx + ": " + list.get(l, idx))
+                } else {
+                    a.t("  Index out of bounds.")
+                }
+            }
+        }
+        if (opt == "4") {
+            break
+        }
+    }
+}
+
+fn.test_dictionaries() {
+    a.t(c.bold(c.cyan("--- Dictionaries / JSON Objects ---")))
+    dict = json.parse("{}")
+    
+    a.t("Creating structured object via property assignments...")
+    dict.name = "Artha Showcase"
+    dict.version = "1.0"
+    dict.status = "Active"
+    
+    a.t("  Properties assigned:")
+    a.t("    dict.name    = " + dict.name)
+    a.t("    dict.version = " + dict.version)
+    a.t("    dict.status  = " + dict.status)
+    a.t("  Serialized JSON: " + json.stringify(dict))
+    
+    a.i("Press Enter to continue...")
+}
+
+fn.test_loops() {
+    a.t(c.bold(c.cyan("--- Loops, Break & Continue ---")))
+    max_str = a.i("Enter iteration limit N (loops 1 to N, skips even numbers, breaks if > 15):")
+    n = string.to_num(max_str)
+    
+    i = 1
+    while (i <= n) {
+        if (i > 15) {
+            a.t("  Reached loop break limit (>15). Breaking.")
+            break
+        }
+        // check even
+        rem = i - ((i / 2) * 2)
+        if (rem == 0) {
+            i = i + 1
+            continue
+        }
+        a.t("  Odd iteration: " + i)
+        i = i + 1
+    }
+    a.i("Press Enter to continue...")
+}
+
+class.Person {
+    fn.init(name, age) {
+        self.name = name
+        self.age = age
+    }
+    fn.greet() {
+        ans "Hello, my name is " + self.name + " and I am " + self.age + " years old."
+    }
+}
+
+fn.test_classes() {
+    a.t(c.bold(c.cyan("--- Object-Oriented Programming (Classes) ---")))
+    name = a.i("Enter Person Name:")
+    age = string.to_num(a.i("Enter Person Age:"))
+    
+    p = Person(name, age)
+    a.t("  Created Person object instance.")
+    a.t("  Greeter response: " + p.greet())
+    a.i("Press Enter to continue...")
+}
+
+fn.test_filesystem() {
+    a.t(c.bold(c.cyan("--- File I/O ---")))
+    filename = "artha_demo_file.txt"
+    content = a.i("Enter content to write to '" + filename + "':")
+    
+    file.write(filename, content)
+    a.t("  File written successfully.")
+    
+    read_back = file.read(filename)
+    a.t("  Read content back: '" + read_back + "'")
+    
+    a.i("Press Enter to continue...")
+}
+
+fn.test_json() {
+    a.t(c.bold(c.cyan("--- JSON Parsing & Stringifying ---")))
+    json_str = a.i("Enter a JSON string (e.g. {\"id\":101,\"label\":\"Showcase\"}):")
+    
+    parsed = json.parse(json_str)
+    a.t("  Parsed successfully as dynamic JSON object.")
+    a.t("  Re-serialized output: " + json.stringify(parsed))
+    
+    a.i("Press Enter to continue...")
+}
+
+fn.test_http() {
+    a.t(c.bold(c.cyan("--- HTTP Requests (Client) ---")))
+    url = a.i("Enter HTTP GET URL (e.g. https://httpbin.org/get):")
+    
+    a.t("  Sending HTTP GET request...")
+    res = http.get(url)
+    a.t("  Response Status: " + res.status)
+    a.t("  Response Body: " + string.trim(res.body))
+    
+    a.i("Press Enter to continue...")
+}
+
+fn.test_sqlite() {
+    a.t(c.bold(c.cyan("--- SQLite Database ---")))
+    db_file = "artha_demo.db"
+    
+    a.t("  Initializing database '" + db_file + "' and creating 'users' table...")
+    sqlite.execute(db_file, "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT, role TEXT)")
+    
+    name = a.i("Enter new user name to register:")
+    role = a.i("Enter user role:")
+    
+    sqlite.execute(db_file, "INSERT INTO users (name, role) VALUES ('" + name + "', '" + role + "')")
+    a.t("  User inserted successfully.")
+    
+    a.t("  Querying users table...")
+    rows = sqlite.query(db_file, "SELECT * FROM users")
+    a.t("  Rows found: " + json.stringify(rows))
+    
+    a.i("Press Enter to continue...")
+}
+
+fn.test_templates() {
+    a.t(c.bold(c.cyan("--- Templates Rendering ---")))
+    tpl = "<html><body><h1>{{ title }}</h1><p>Welcome, {{ username }}!</p></body></html>"
+    
+    title = a.i("Enter page title:")
+    username = a.i("Enter username:")
+    
+    data = json.parse("{}")
+    data.title = title
+    data.username = username
+    
+    rendered = template.render(tpl, data)
+    a.t("  Rendered template output:")
+    a.t("    " + rendered)
+    
+    a.i("Press Enter to continue...")
+}

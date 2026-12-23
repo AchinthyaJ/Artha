@@ -1,7 +1,0 @@
-[package]
-name = "artha-stdlib"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-artha-core = { path = "../artha-core" }

@@ -1,0 +1,68 @@
+# Testing & Validation Strategy (`TESTING.md`)
+
+> **Status:** `ACCEPTED` quality policy; test suites are **not yet `IMPLEMENTED`** on `main` (`legacy-v0.1` had only 3 tests in `artha-core/src/lib.rs`).
+> **Rule:** Compiler correctness strictly outranks benchmark scores. Never weaken safety or delete a failing test to turn CI green.
+> Cross-references: [SPEC.md](SPEC.md), [TYPE_SYSTEM.md](TYPE_SYSTEM.md), [MEMORY_MODEL.md](MEMORY_MODEL.md), [IR.md](IR.md), [CODEGEN.md](CODEGEN.md), [BENCHMARKS.md](BENCHMARKS.md).
+
+---
+
+## 1. Test Pyramid & Categories
+
+| Category | Scope & Method | Must Pass When |
+|---|---|---|
+| **1. Lexer tests** | Golden tokens: `::`, keywords (`fn`, `return`, `inout`, `sink`, `move`), no lifetime ticks (`'` always `char_lit`), numeric bases/suffixes, escapes, nested comments, invalid UTF-8, overflow literals, zero-panic check | Every lexer PR |
+| **2. Parser tests** | AST snapshots: `[T]` decls, `::[T]` expr args vs `arr[i]` indexing, optional cond parens (`if cond { }` and `if (cond) { }`), mandatory braces rejection (`if cond return 1;`), precedence, error recovery | Every parser PR |
+| **3. Name resolution tests** | Shadowing, forward refs, circular imports, private visibility, duplicate def, ambiguous import | Every sema PR |
+| **4. Positive & negative type tests** | `// @pass` and `// @fail EXXXX @line:col`: `i32` default literal, no implicit widening, `::[T]` instantiation, demand-driven mono, escaping bound rejection (`Vec::[Slice[i32]]` → `E0410`), recursive unsized types, exhaustiveness, depth guards | Every type-system PR |
+| **5. MVS memory safety tests (`ADR-006`)** | Definite-init, missing `move` on non-`Copy` lvalue, use-after-move (`E0401`), conditional move drop/no-double-free, `inout` exclusivity (`f(inout x, x)` & `f(inout x, inout x)` rejected `E0412`; disjoint `f(inout s.a, inout s.b)` & `f(x, x)` pass!), non-escaping view stored in struct/enum/Vec rejected (`E0410`), returning local view rejected (`E0411`), conservative multi-param view return enforced, no implicit deep copy, `unsafe` gate, `Send`/`Sync` (post-prototype) | Every Stage 8 PR |
+| **6. IR & LLVM verification** | `verify_function` (`AIR`) **and** `LLVMVerifyModule` (`libLLVM-23.so`) **always on** in debug/test/fuzz/CI + negative verifier tests | Every IR / codegen PR |
+| **7. Optimization & alias soundness tests** | Compare `--llvm-passes=o0` vs `lean`/`o2`/`o3` stdout/exit code; specifically test `f(a, a)` with two `let` params to verify `let` does **NOT** receive unsound `noalias`, while `inout` does; verify `nounwind` (`ADR-014`) & wrap-vs-trap overflow | Every opt / LLVM PR |
+| **8. Codegen & ABI tests** | Exhaustive SysV AMD64 suite (paired `clang` + Artha `.o`): aggregate classification (`INTEGER`, `SSE`, `MEMORY`), mixed int/float struct fields, padding/alignment, register + stack-spill argument passing, scalar/2-reg/`xmm0`+`xmm1`/`sret` return values, `let`/`inout`/`sink` lowering, callbacks, `rsp % 16 == 0`, and **bidirectional C interop (`Artha -> C` and `C -> Artha`)** | Every codegen / ABI PR |
+| **9. Differential testing** | Identical algorithms compiled with Artha (LLVM 23.1.5) and `rustc 1.98.1` (LLVM 22.1.8); assert byte-identical stdout and exit code (including panic-abort traps via subprocess) | Every language / opt PR |
+| **10. Fuzz testing** | Seeded deterministic mutator (offline-safe) + `cargo-fuzz` when available, targeting lexer, parser, sema, `AIR` verifier, `LLVMVerifyModule` — zero panics/OOM/stack overflow | Continuous / nightly |
+| **11. Property-based testing** | PRNG-generated ASTs for precedence, wrapping/trapping identities, struct layout alignment (`offset % align == 0`, non-overlapping fields) | Weekly / layout PRs |
+| **12. Crash prevention** | Adversarial fixtures (10,000 nested parens/blocks, deep `A[B[C[...]]]` mono exceeding `MAX_MONO_DEPTH = 128`, error cap) | Before Dec 29 & Jan 20 |
+| **13. Integration tests** | End-to-end compile → `mold` link → execute: multi-module, freestanding `-nostdlib`, CLI flags, cache invalidation | Every driver / CLI PR |
+| **14. Regression tests** | Permanent reproducer `tests/regressions/issue_<id>.artha` for every fixed bug | Every bugfix PR |
+| **15. Benchmark automation** | `benchmarks/run.py` Track A (Cargo release) + Track B (controlled `rustc`): checksums first, then regression gates ([BENCHMARKS.md](BENCHMARKS.md)) | Post-Jan 5 |
+
+---
+
+## 2. Test Directory Layout (`PROPOSED`)
+
+```text
+tests/
+  ui/            # lex/ parse/ resolve/ types/ mvs/ unsafe/
+  ir/            # Golden --emit-air snapshots + LLVM IR attribute checks
+  abi/           # Paired .c + .artha SysV AMD64 FFI tests (clang + artha)
+  run/           # End-to-end native executables + expected stdout
+  differential/  # Paired .artha + .rs parity checks
+  stress/        # Deep nesting, MAX_MONO_DEPTH, adversarial inputs
+  regressions/   # Permanent bug reproducers
+```
+
+---
+
+## 3. UI Test Annotation Format (`PROPOSED`)
+
+Zero external crates (~200-LOC Rust harness parsing header comments):
+```artha
+// @mode: fail
+// @stage: typecheck
+// @error: E0308
+// @span: 6:19
+
+fn main() -> i32 {
+    let x: i32 = "not an int";
+    return x;
+}
+```
+Note: `panic=abort` tests assert nonzero abort exit code via subprocess (`@mode: trap`), since in-process unwind catching is deferred (`ADR-014`).
+
+---
+
+## 4. Sanitizers & Minimum Dec 29 Validation Gate
+
+- Host `unsafe` modules (`artha-cg-llvm/src/sys.rs`, arena internals, `mmap`): test under Valgrind/ASan/UBSan or Miri where applicable.
+- C-FFI ABI test binaries: compile C side with `clang -fsanitize=address,undefined` to catch stack misalignment or overrun bugs.
+- **Dec 29 gate:** Zero lexer/parser panics; UI tests for `ADR-006`/`ADR-007` core rules (explicit `move`, `inout` exclusivity, non-escaping `Slice`/`Str`, `if`/`elif`/`else` chaining, `::[T]`, `i32` default, optional cond parens, mandatory braces); `clang` ABI scalar + >16B struct test; 10+ differential tests vs `rustc`; 100% `verify_function` + `LLVMVerifyModule` pass rate.

@@ -1,0 +1,152 @@
+// showcase_apps.artha
+// Interactive mini applications built on top of Artha features
+
+fn.run_calculator() {
+    a.t(c.bold(c.cyan("--- Mini Calculator App ---")))
+    while (1) {
+        opt = a.i("Choose: 1 (Add), 2 (Subtract), 3 (Multiply), 4 (Divide), 5 (Back):")
+        if (opt == "5") {
+            break
+        }
+        
+        sa = a.i("Enter number A:")
+        sb = a.i("Enter number B:")
+        val_a = string.to_num(sa)
+        val_b = string.to_num(sb)
+        
+        if (opt == "1") {
+            a.t("  Result: " + (val_a + val_b))
+        }
+        if (opt == "2") {
+            a.t("  Result: " + (val_a - val_b))
+        }
+        if (opt == "3") {
+            a.t("  Result: " + (val_a * val_b))
+        }
+        if (opt == "4") {
+            if (val_b != 0) {
+                a.t("  Result: " + (val_a / val_b))
+            } else {
+                a.t("  Error: Division by zero!")
+            }
+        }
+        a.t("")
+    }
+}
+
+fn.run_todo_app() {
+    a.t(c.bold(c.cyan("--- Mini Todo App ---")))
+    todos = list.new()
+    
+    while (1) {
+        a.t("  Current Todos: " + json.stringify(todos))
+        opt = a.i("Choose: 1 (Add Task), 2 (Complete/Remove Task), 3 (Back):")
+        if (opt == "3") {
+            break
+        }
+        if (opt == "1") {
+            task = a.i("Enter task description:")
+            list.append(todos, task)
+            a.t("  Task added.")
+        }
+        if (opt == "2") {
+            if (list.len(todos) > 0) {
+                idx_str = a.i("Enter task index to remove:")
+                idx = string.to_num(idx_str)
+                if (idx >= 0) {
+                    if (idx < list.len(todos)) {
+                        new_todos = list.new()
+                        i = 0
+                        while (i < list.len(todos)) {
+                            if (i != idx) {
+                                list.append(new_todos, list.get(todos, i))
+                            }
+                            i = i + 1
+                        }
+                        todos = new_todos
+                        a.t("  Task completed and removed.")
+                    } else {
+                        a.t("  Index out of bounds.")
+                    }
+                }
+            } else {
+                a.t("  No tasks to remove.")
+            }
+        }
+        a.t("")
+    }
+}
+
+fn.run_student_db() {
+    a.t(c.bold(c.cyan("--- Student Database App (SQLite) ---")))
+    db_file = "students.db"
+    sqlite.execute(db_file, "CREATE TABLE IF NOT EXISTS students (id INTEGER PRIMARY KEY, name TEXT, grade REAL)")
+    
+    while (1) {
+        opt = a.i("Choose: 1 (Add Student), 2 (List All Students), 3 (Back):")
+        if (opt == "3") {
+            break
+        }
+        if (opt == "1") {
+            name = a.i("Enter student name:")
+            grade_str = a.i("Enter student grade:")
+            grade = string.to_num(grade_str)
+            sqlite.execute(db_file, "INSERT INTO students (name, grade) VALUES ('" + name + "', " + grade + ")")
+            a.t("  Student registered.")
+        }
+        if (opt == "2") {
+            rows = sqlite.query(db_file, "SELECT * FROM students")
+            a.t("  All students:")
+            a.t("    " + json.stringify(rows))
+        }
+        a.t("")
+    }
+}
+
+fn.run_spam_detector() {
+    a.t(c.bold(c.cyan("--- Spam Detector App ---")))
+    
+    spam_words = list.new()
+    list.append(spam_words, "free")
+    list.append(spam_words, "money")
+    list.append(spam_words, "win")
+    list.append(spam_words, "offer")
+    list.append(spam_words, "click")
+    list.append(spam_words, "prize")
+    list.append(spam_words, "subscribe")
+    list.append(spam_words, "technoblade")
+    
+    text = a.i("Enter message text to analyze:")
+    text_lower = string.lower(text)
+    
+    spam_count = 0
+    i = 0
+    while (i < list.len(spam_words)) {
+        w = list.get(spam_words, i)
+        
+        // Count repeated occurrences of this spam keyword
+        orig_len = string.len(text_lower)
+        replaced = string.replace(text_lower, w, "")
+        replaced_len = string.len(replaced)
+        word_len = string.len(w)
+        
+        occurrences = 0
+        if (word_len > 0) {
+            occurrences = (orig_len - replaced_len) / word_len
+        }
+        
+        if (occurrences > 0) {
+            spam_count = spam_count + occurrences
+        }
+        i = i + 1
+    }
+    
+    a.t("  Spam score: " + spam_count)
+    if (spam_count >= 2) {
+        a.t("  Classification: " + c.red("SPAM"))
+    } else {
+        a.t("  Classification: " + c.green("HAM (Clean)"))
+    }
+    
+    a.i("Press Enter to continue...")
+}

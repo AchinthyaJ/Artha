@@ -1,0 +1,6 @@
+fn.add(a, b) {
+    ans a + b
+}
+
+res = add(5, 10)
+a.t("res: {}", res)

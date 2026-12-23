@@ -1,1 +1,18 @@
+# Build outputs
 /target
+*.o
+*.obj
+*.out
+*.exe
+
+# Benchmark artifacts
+/benchmarks/bin/
+/benchmarks/results/
+
+# Local databases (including legacy demo DBs)
+*.db
+*.db-shm
+*.db-wal
+
+# Local notes
+LAW_OF_CHILDREN.md

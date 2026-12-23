@@ -1,0 +1,383 @@
+# Artha Language Specification (`SPEC.md`)
+
+> **Status summary:** Nothing in the new native compiler is `IMPLEMENTED` on `main`. Features marked `IMPLEMENTED (legacy-v0.1 only)` exist in git ref `legacy-v0.1` (`5355e21`) as a dynamically typed bytecode VM. Core syntax (`ADR-007`), MVS ownership (`ADR-006`), `panic=abort` (`ADR-014`), and mono rules (`ADR-012`) are **`ACCEPTED`**.
+> Cross-references: [TYPE_SYSTEM.md](TYPE_SYSTEM.md), [MEMORY_MODEL.md](MEMORY_MODEL.md), [ABI.md](ABI.md), [STDLIB.md](STDLIB.md), [DECISIONS.md](DECISIONS.md).
+
+---
+
+## 1. Language Philosophy (`ACCEPTED`)
+
+1. **Mechanical sympathy & predictability:** Static types, explicit value vs pointer layouts, no hidden allocations, no implicit deep copies, no mandatory GC, no hidden unwinding (`panic=abort` prototype).
+2. **Fast to compile by construction:** LL(1)/Pratt grammar without context-sensitive parsing, `[T]`/`::[T]` generics free of angle-bracket ambiguity, no named lifetime parameters, explicit function signatures, flat modules.
+3. **Zero-cost abstractions:** Structs, enums, demand-driven monomorphized generics, static interfaces, and non-escaping `let`/`inout` projections compile to the same machine code as careful C/Rust.
+4. **Honest safety:** Undefined behavior is restricted strictly to `unsafe` blocks and foreign calls; safe code prevents memory corruption and data races via mutable value semantics (`ADR-006`).
+5. **Freestanding first:** Language semantics require no OS, allocator, or runtime startup beyond a stack and entry point.
+
+---
+
+## 2. Existing v0.1 Audit (`IMPLEMENTED (legacy-v0.1 only)`)
+
+Inspected from `legacy-v0.1` (`artha-core/src/{lexer.rs,parser.rs,interpret.rs,lib.rs}`, `artha-cli/src/main.rs`, `legacy/demos/`):
+
+| Area | v0.1 Reality | Disposition (`ADR-007`) |
+|---|---|---|
+| Comments | `//` line comments | **Keep** (`ACCEPTED`) |
+| Blocks | `{ ... }` braces | **Keep mandatory** (`ACCEPTED`) |
+| Control flow | `if (...)`, `elif (...)`, `else`, `while (...)`, `for (i; c; s)`, `for x in xs`, `break`, `continue` | **Keep keywords**, make cond parens **optional**, fix `if`/`elif`/`else` bug (`interpret.rs:292-320` ran `else` unconditionally) |
+| Functions | `fn.name(a, b) { ans expr }` (`return` aliased to `Token::Ans`) | **Replaced** by `fn name(...) -> T { return expr; }` (`ACCEPTED`, ADR-007) |
+| Classes | `class.Name { fn.init(...) { self.x = ... } }` | **Replaced** by static `struct`/`enum`/`interface`/`impl` (`PROPOSED`; `class.` dropped) |
+| Variables | Dynamic, implicit declaration on assignment (`x = 10`) | **Replaced** by explicit `let` / `let mut` / `const` (`PROPOSED`) |
+| Types | Only `i64`, `String`, `Nil`, `List`, `JsonObject`, `Instance`, `Response` (all boxed in `Value`) | **Replaced** by static unboxed types, `i32` literal default (`ACCEPTED`, ADR-002/ADR-007) |
+| Operators | `+`, `-`, `*`, `/`, `==`, `!=`, `<`, `<=`, `>`, `>=` (precedence fixed in `artha-core`, missing in stale root `src/`) | **Keep**, add unary `-`/`!`, `%`, `&&`, `||`, bitwise ops, compound assignments, `::` (`PROPOSED`) |
+| Lexer bugs | `Vec<char>` scan, panics on `i64` overflow, silently drops unknown chars including standalone `!` | **Fix** (UTF-8 byte slice, structured errors) |
+| Parser bugs | Panics on error, no bounds checks on `tokens[*current]`, lookahead hack for `fn.name(...)` def vs call | **Fix** (error recovery, explicit diagnostics) |
+| Stdlib namespaces | Hardcoded `a.t`, `a.i`, `list`, `string`, `math`, `random`, `time`, `file`, `http`, `json`, `color`, `os`, `sqlite`, `template` | Move to layered imports ([STDLIB.md](STDLIB.md)); drop `sqlite`/`http`/`template` from compiler core |
+| FFI | `call_dynamic_lib` reloads `.so` per call, marshals JSON via `CString`, leaks returned `*mut c_char` | **Drop**; replace with direct `extern "C"` ABI ([ABI.md](ABI.md)) |
+
+`legacy/demos/` (`showcase/`, `flask_app.artha`, `test_func.artha`) are preserved strictly as historical references, **not** compatibility targets.
+
+---
+
+## 3. Lexical Grammar (`ACCEPTED` core / `PROPOSED` extensions)
+
+Encoding: valid UTF-8 source files. Byte-slice scanning; `\r\n` treated as `\n`.
+
+```ebnf
+token       = ident | keyword | int_lit | float_lit | str_lit | char_lit
+            | punct | comment | whitespace ;
+
+whitespace  = (" " | "\t" | "\r" | "\n")+ ;          (* discarded *)
+comment     = "//" { any - "\n" }
+            | "/*" block_comment_body "*/" ;          (* nestable *)
+
+ident       = (ascii_alpha | "_") { ascii_alnum | "_" } ;
+(* Unicode identifiers: DEFERRED to keep lexing strictly ASCII fast-path initially *)
+
+int_lit     = dec_lit [int_suffix]
+            | "0x" hex_digit { hex_digit | "_" } [int_suffix]
+            | "0b" ("0" | "1") { "0" | "1" | "_" } [int_suffix]
+            | "0o" oct_digit { oct_digit | "_" } [int_suffix] ;
+dec_lit     = digit { digit | "_" } ;
+int_suffix  = "i8" | "i16" | "i32" | "i64" | "isize"
+            | "u8" | "u16" | "u32" | "u64" | "usize" ;
+
+float_lit   = dec_lit "." dec_lit [exponent] [float_suffix]
+            | dec_lit exponent [float_suffix] ;
+exponent    = ("e" | "E") ["+" | "-"] dec_lit ;
+float_suffix= "f32" | "f64" ;
+
+str_lit     = '"' { str_char | escape } '"' ;
+char_lit    = "'" (char_scalar | escape) "'" ;
+escape      = "\" ('"' | "'" | "\" | "n" | "r" | "t" | "0"
+            | "x" hex_digit hex_digit
+            | "u{" hex_digit+ "}") ;
+```
+
+Key multi-character punctuation includes `::` (used for `::[T]` explicit generic arguments), `->`, `=>`, `..`, `..=`, `==`, `!=`, `<=`, `>=`, `&&`, `||`, `<<`, `>>`, and compound assignments (`+=`, `-=`, etc.).  
+**Note:** No lifetime tick tokens exist (`ADR-006` Option B removes `'a`!). A single `'` always starts a `char_lit`.  
+**Error rule (`ACCEPTED`):** Unrecognized bytes, unterminated strings/comments, invalid escapes, and integer literal overflow MUST emit a spanned lexical diagnostic — never drop characters silently or panic.
+
+### Keywords
+
+- **Core (`ACCEPTED` / `PROPOSED`):** `fn`, `let`, `mut`, `inout`, `sink`, `move`, `const`, `type`, `struct`, `enum`, `interface`, `impl`, `if`, `elif`, `else`, `match`, `while`, `for`, `in`, `loop`, `break`, `continue`, `return`, `import`, `pub`, `as`, `true`, `false`, `unsafe`, `extern`, `where`, `Self`, `self`.
+- **Removed from v0.1 (`legacy-v0.1 only`):** `ans`, `class`, `namespace` (not keywords in the new compiler; treated as normal identifiers or rejected cleanly if misused).
+- **Reserved / `DEFERRED`:** `comptime`, `async`, `await`, `try`, `defer`, `region`.
+
+---
+
+## 4. Syntax Grammar (`ACCEPTED` ADR-006/ADR-007 core; `PROPOSED` minor items)
+
+LL(1) declarations + Pratt expressions with **zero** semantic feedback into the parser and **zero** angle-bracket ambiguity.
+
+```ebnf
+program     = { item } EOF ;
+
+item        = { attribute } [ "pub" ]
+              ( fn_decl | struct_decl | enum_decl | interface_decl
+              | impl_block | type_alias | const_decl | import_decl
+              | extern_block ) ;
+
+attribute   = "#" "[" ident [ "(" attr_args ")" ] "]" ;
+
+import_decl = "import" ( mod_path | str_lit ) [ "as" ident ] ";" ;
+mod_path    = ident { "." ident } ;
+
+fn_decl     = "fn" ident [ generic_params ] "(" [ param_list ] ")"
+              [ "->" type_expr ] [ where_clause ] ( block | ";" ) ;
+
+param_list  = param { "," param } [ "," ] ;
+param       = [ "let" | "inout" | "sink" ] ident ":" type_expr
+            | [ "let" | "inout" | "sink" ] "self" ;
+(* Default parameter convention is `let` (immutable non-escaping projection).
+   `inout` = exclusive mutable projection; `sink` = takes ownership (move). *)
+
+struct_decl = "struct" ident [ generic_params ] [ where_clause ]
+              "{" { [ "pub" ] ident ":" type_expr "," } "}" ;
+
+enum_decl   = "enum" ident [ generic_params ] [ where_clause ]
+              "{" { variant "," } "}" ;
+variant     = ident [ "(" type_list ")" | "{" { ident ":" type_expr "," } "}" ] ;
+
+interface_decl = "interface" ident [ generic_params ] [ ":" bounds ]
+                 "{" { fn_decl } "}" ;
+impl_block  = "impl" [ generic_params ] [ interface_ref "for" ] type_expr
+              [ where_clause ] "{" { [ "pub" ] fn_decl } "}" ;
+
+type_alias  = "type" ident [ generic_params ] "=" type_expr ";" ;
+const_decl  = "const" ident ":" type_expr "=" expr ";" ;
+extern_block= "extern" str_lit "{" { fn_decl } "}" ;
+
+generic_params = "[" generic_param { "," generic_param } [ "," ] "]" ;
+generic_param  = ident [ ":" bounds ] | "const" ident ":" type_expr ;
+generic_args   = "::[" ( type_expr | expr ) { "," ( type_expr | expr ) } [ "," ] "]" ;
+bounds         = interface_ref { "+" interface_ref } ;
+where_clause   = "where" { type_expr ":" bounds "," } ;
+
+type_expr   = prim_type
+            | ident [ generic_args | "[" type_arg_list "]" ]
+            (* In type position, `Vec[i32]` and `Vec::[i32]` are both clear;
+               canonical style in type position is `Vec[i32]`; in expression
+               position `::[T]` is MANDATORY: `foo::[i32](x)`, `Vec::[u8].new()`. *)
+            | "[" type_expr ";" expr "]"        (* fixed-size array *)
+            | "Slice" "[" type_expr "]"         (* non-escaping shared view *)
+            | "MutSlice" "[" type_expr "]"      (* non-escaping exclusive view *)
+            | "Str"                             (* non-escaping UTF-8 view *)
+            | "*" ( "const" | "mut" ) type_expr (* raw pointer; deref is unsafe *)
+            | "(" [ type_list ] ")"             (* unit () or tuple *)
+            | "fn" "(" [ type_list ] ")" [ "->" type_expr ]
+            | "!" ;                             (* never type *)
+
+block       = "{" { stmt } [ expr ] "}" ;       (* MANDATORY braces *)
+
+stmt        = let_stmt | assign_stmt | expr_stmt
+            | "return" [ expr ] ";"
+            | "break" [ label ] [ expr ] ";"
+            | "continue" [ label ] ";"
+            | "defer" expr ";" ;                (* DEFERRED *)
+
+let_stmt    = "let" [ "mut" ] pattern [ ":" type_expr ] "=" expr ";" ;
+assign_stmt = place_expr assign_op expr ";" ;
+assign_op   = "=" | "+=" | "-=" | "*=" | "/=" | "%="
+            | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
+expr_stmt   = expr [ ";" ] ;
+
+expr        = pratt_expr ;
+call_arg    = [ "inout" | "move" ] expr ;       (* call-site mutation/move visibility! *)
+primary     = literal
+            | "move" place_expr                 (* explicit ownership transfer *)
+            | ident [ generic_args ] [ struct_lit ]
+            | "(" [ expr_list ] ")"
+            | "[" [ expr_list ] "]"
+            | if_expr | match_expr | while_expr | for_expr | loop_expr
+            | unsafe_expr | block ;
+
+cond_expr   = expr | "(" expr ")" ;             (* optional parens; ADR-007 *)
+(* Disambiguation rule: because `{` is MANDATORY after `cond_expr`, parsing
+   disallows bare struct literals directly in top-level condition position
+   unless parenthesized: `if (Point { x: 1 }.x == 1) { ... }`. *)
+
+if_expr     = "if" cond_expr block
+              { "elif" cond_expr block }
+              [ "else" block ] ;
+while_expr  = "while" cond_expr block ;
+for_expr    = "for" pattern "in" expr block ;
+loop_expr   = "loop" block ;
+match_expr  = "match" cond_expr "{" { pattern [ "if" expr ] "=>" ( expr "," | block ) } "}" ;
+unsafe_expr = "unsafe" block ;
+```
+
+**Why `::[T]` in expressions (`ACCEPTED`, ADR-007):** Eliminates every ambiguity between `a[i]` (indexing), `a < b > c` (comparison), and `foo::[T](x)` (explicit generic arguments), with zero parser backtracking!
+
+---
+
+## 5. Primitive & Compound Types (`ACCEPTED` / `PROPOSED`)
+
+Full representation, compatibility, and layout rules live in [TYPE_SYSTEM.md](TYPE_SYSTEM.md) and [ABI.md](ABI.md):
+
+- **Integers:** `i8`, `i16`, `i32` (**default unconstrained integer literal type**, ADR-007), `i64`, `i128` (`DEFERRED`), `isize`, `u8`, `u16`, `u32`, `u64`, `u128` (`DEFERRED`), `usize`. Two's complement.
+- **Floats:** `f32`, `f64` (default unconstrained float literal `PROPOSED`; IEEE 754).
+- **Boolean:** `bool` (`true`, `false`; 1 byte, `0`/`1`). Replaces v0.1's `1`/`0` ints.
+- **Char:** `char` (Unicode scalar value, 32-bit, `0..=0x10FFFF` excluding surrogates).
+- **Unit & Never:** `()` (zero-sized), `!` (uninhabited / diverging).
+- **Non-escaping views (`ADR-006` Option B):** `Str` (UTF-8 byte view `{ ptr, len }`), `Slice[T]`, `MutSlice[T]`. May appear as function parameters, local bindings, or conservatively scoped return views — **cannot** be stored in structs, enums, or heap containers! Owned UTF-8 text is `String` in `alloc` ([STDLIB.md](STDLIB.md)).
+- **Compound:** tuples `(T1, T2)`, fixed arrays `[T; N]`, `struct`, tagged union `enum`, raw pointers `*const T` / `*mut T`, function pointers `fn(...) -> R`.
+- **No safe stored reference types (`&T`, `&mut T`, `&'a T`):** Removed per `ADR-006` Option B.
+- **SIMD vectors (`PROPOSED`, post-Dec 29):** `simd[T; N]`.
+
+---
+
+## 6. Variables, Mutability, Explicit Moves & Shadowing (`ACCEPTED` ADR-006 / `PROPOSED`)
+
+- Variables are **immutable by default**: `let x = 10;` (inferred `i32`). Mutability requires `let mut y = 0;`.
+- `const` requires explicit type annotation: `const MAX_CHUNKS: usize = 4096;`.
+- **Explicit moves (`ACCEPTED`, ADR-006):**
+  - `Copy` types (trivial POD scalars and opted-in POD structs/arrays) copy bitwise implicitly.
+  - Non-`Copy` types (`Box[T]`, `Vec[T]`, `String`, owning structs) **never implicitly deep-copy**.
+  - Rvalues/temporaries (e.g., `Vec::[i32].new()`) move directly into their destination.
+  - **Lvalues of non-`Copy` type require explicit `move x`** when transferred into a `sink` parameter, reassigned, stored in a struct/enum/container, or rebound (`let b = move a;`). Using `a` after `move a` is a compile error (`E0401`). Returning a local non-`Copy` binding requires `return move x;` (or explicit `move x` tail expression) — zero hidden ownership transfers!
+- **Explicit call-site mutation:** Passing an argument to an `inout` parameter requires `inout` at the call site: `push(inout buf, 42)`.
+- Lexical block scoping; shadowing allowed; reading uninitialized bindings rejected statically.
+- **Assignment is a statement, not an expression.**
+
+---
+
+## 7. Functions, Expressions & Evaluation Order (`ACCEPTED` / `PROPOSED`)
+
+- Explicit parameter (with `let`/`inout`/`sink`, default `let`) and return types (no global signature inference).
+- Trailing block expression without `;` is the block's value; `return expr;` exits early.
+- **Explicit Evaluation Order (`ACCEPTED`):**
+  1. Function arguments: left-to-right before the call.
+  2. Binary expressions `a op b`: `a` before `b` (`&&` and `||` short-circuit left-to-right).
+  3. Struct/tuple/array literals: source order.
+  4. Assignment `lhs = rhs` (and compound assignment): **evaluate `rhs` first, then `lhs` place** (`PROPOSED`) to preserve exclusivity on patterns like `arr[i] = arr.len()`.
+  5. Method calls `recv.f(a, b)`: `recv`, then `a`, then `b`.
+
+### Operator Precedence (Highest to Lowest, `PROPOSED`)
+
+| Level | Operators | Associativity |
+|---|---|---|
+| 1 | Path `::[T]`, field `.f`, call `()`, index `[]`, cast `as`, try `?` | Left |
+| 2 | Unary `-`, `!`, `move`, `*` (deref, `unsafe`) | Right |
+| 3 | `*`, `/`, `%` | Left |
+| 4 | `+`, `-` | Left |
+| 5 | `<<`, `>>` | Left |
+| 6 | `&` (bitwise) | Left |
+| 7 | `^` (bitwise) | Left |
+| 8 | `|` (bitwise) | Left |
+| 9 | `==`, `!=`, `<`, `<=`, `>`, `>=` | None (no chaining) |
+| 10 | `&&` | Left (short-circuit) |
+| 11 | `||` | Left (short-circuit) |
+
+**Integer arithmetic semantics (`ACCEPTED`):**
+- Div/rem by zero: checked trap in safe code (elided when divisor proven non-zero).
+- Overflow: checked trap in debug builds; two's complement wrapping in release builds (`PROPOSED`, matching Rust; explicit `wrapping_*`/`checked_*`/`saturating_*` in `core.math`). Never UB.
+- Shift count `>= width`: trap in debug; masked in release. Never LLVM `poison`/UB.
+
+---
+
+## 8. Control Flow (`ACCEPTED` ADR-007 / `PROPOSED`)
+
+- `if`/`elif`/`else` are expressions when all branches share a compatible type; conditions must be `bool`; **parentheses optional, braces mandatory**. Fixes the v0.1 independent-statement bug.
+- `while cond { ... }`, `loop { ... }`, `for pat in iter { ... }` (range `0..n` / `0..=n` lowers to counted loops). Mandatory braces.
+- `break` may yield a value from `loop`; `break`/`continue` outside loops is a compile error.
+- `match` requires **exhaustive** coverage over enums, bools, and integer ranges (`_` wildcard) with mandatory outer braces.
+
+---
+
+## 9. Structs, Enums, Pattern Matching & Generics (`ACCEPTED` ADR-007/012 / `PROPOSED`)
+
+- `struct`: named value fields, deterministic layout ([ABI.md](ABI.md)), **no safe stored projections/references**, no inheritance.
+- `enum`: tagged unions; unit-only enums act as C-compatible discriminants.
+- Generics: `[T: Bound]` declarations, `::[T]` explicit call-site args, body type-checked **once** against bounds, **demand-driven canonical-deduplicated monomorphization** (`ADR-012`).
+- `interface` and `impl`: static dispatch default; dynamic dispatch (`dyn Interface`) `DEFERRED`.
+
+---
+
+## 10. Modules & Visibility (`PROPOSED`)
+
+- One file maps to one module (`foo.artha` or `dir/mod.artha`).
+- Private by default; `pub` exports. Forward top-level references allowed across/within modules; circular `const` value cycles rejected.
+- Explicit imports (`import core.mem;`, `import std.io;`).
+
+---
+
+## 11. Error Handling (`ACCEPTED` ADR-014; `Result`/`?` `PROPOSED`)
+
+- **Prototype & default:** **`panic=abort`** — unrecoverable errors (bounds trap, div-by-zero, debug overflow, failed `assert`) call the panic handler and abort (`nounwind` on LLVM functions, omitting unwind landing-pad tables; ELF64 `.eh_frame` CFI sections may still be emitted by LLVM/linker).
+- **Reserved:** Optional hosted unwinding (`UnwindMode::Unwind`) is `DEFERRED` to post-Jan 20 releases without altering source-level recoverable error design.
+- **Recoverable errors (`PROPOSED`):** `Result[T, E]` + postfix `?` operator.
+
+---
+
+## 12. Compile-Time Evaluation (`DEFERRED`, ADR-013)
+
+- **Dec 29 prototype:** Primitive `const` literal/arithmetic/boolean folding only.
+- **Post-Jan 20:** `comptime` interpreter over verified `AIR`.
+
+---
+
+## 13. Undefined Behavior (`ACCEPTED`)
+
+**Safe Artha MUST have zero undefined behavior.**
+
+| Condition | Safe Artha Behavior |
+|---|---|
+| Out-of-bounds slice/array index | Compile-time rejection (constant) or runtime trap |
+| Integer div/rem by zero | Runtime trap (elided if proven non-zero) |
+| Integer overflow | Debug trap / release wrapping (never UB) |
+| Shift `>= width` | Debug trap / release mask (never UB) |
+| Use-after-move / double-free | Rejected statically (`E0401`) |
+| Escaping projection / stored view | Rejected statically (`ADR-006`) |
+| Aliasing conflict with `inout` | Rejected statically (Law of Exclusivity) |
+| Null dereference | Safe values/views non-null; raw pointers require `unsafe` |
+| Data race | Prevented statically (`Send`/`Sync`, post-prototype) |
+| Uninitialized read | Rejected statically (definite assignment) |
+
+Inside `unsafe { ... }`, the **programmer** is responsible for valid/aligned/non-null raw pointer dereferences, aliasing invariants, valid `bool`/`char`/`enum` bit patterns, `extern "C"` ABI matching, and `Send`/`Sync` invariants.
+
+---
+
+## 14. Representative Artha Code Example (`ACCEPTED` ADR-006/007 syntax)
+
+```artha
+import alloc.vec;
+
+pub struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl Vec3 {
+    pub fn dot(self, other: Vec3) -> f32 {
+        self.x * other.x + self.y * other.y + self.z * other.z
+    }
+
+    pub fn scale(inout self, factor: f32) {
+        self.x *= factor;
+        self.y *= factor;
+        self.z *= factor;
+    }
+}
+
+pub enum VoxelKind {
+    Air,
+    Solid(u16),
+    Fluid { level: u8, id: u16 },
+}
+
+pub fn voxel_opacity(v: VoxelKind) -> u8 {
+    match v {
+        VoxelKind.Air => 0u8,
+        VoxelKind.Solid(_) => 255u8,
+        VoxelKind.Fluid { level, id: _ } => level,
+    }
+}
+
+pub fn sum_slice(xs: Slice[i64]) -> i64 {
+    let mut total: i64 = 0;
+    for i in 0..xs.len() {
+        total += xs[i];
+    }
+    total
+}
+
+pub fn identity[T](sink x: T) -> T {
+    return move x;
+}
+
+pub fn main() -> i32 {
+    let mut v = Vec3 { x: 1.0f32, y: 2.0f32, z: 3.0f32 };
+    v.scale(2.0f32);
+
+    let data: [i64; 4] = [10, 20, 30, 40];
+    let s = sum_slice(data.as_slice());
+
+    let n = identity::[i32](42); // explicit ::[T]; default int literal is i32
+    if s == 100 && n == 42 {     // optional parens, mandatory braces
+        0
+    } else {
+        1
+    }
+}
+```
