@@ -49,7 +49,6 @@ fn vertical_slice_runs_across_all_opt_levels() {
     ] {
         let (bin, ir) = compile_src(&format!("vs_{tag}"), &src, opt, tag == "dev").expect("compile failed");
         if let Some(ir_text) = ir {
-            // Correction 1: never emit `noalias` or `readonly` blindly from syntax!
             assert!(!ir_text.contains("noalias"), "unexpected unproved noalias in IR:\n{ir_text}");
             assert!(!ir_text.contains("readonly"), "unexpected unproved readonly in IR:\n{ir_text}");
             assert!(ir_text.contains("nounwind"), "expected nounwind for UnwindMode::Abort");
@@ -66,37 +65,37 @@ fn negative_mvs_type_unsafe_and_syntax_diagnostics() {
     // extern "C" outside unsafe
     let e = compile_src(
         "neg_unsafe",
-        r#"extern "C" { fn puts(s: *const u8) -> i32; } fn main() -> i32 { unsafe { } puts("x"); return 0; }"#,
+        "extern \"C\":\n    fn puts(s: *const u8) -> i32\nfn main() -> i32:\n    puts(\"x\")\n    return 0\n",
         OptLevel::Dev,
         false,
     )
     .unwrap_err();
     assert!(e.contains("E0133"), "expected E0133, got: {e}");
 
-    // overlapping inout + let
+    // overlapping inout + let (still rejected without call-site inout keyword!)
     let e = compile_src(
         "neg_alias",
-        r#"fn f(inout a: i32, b: i32) { a += b; } fn main() -> i32 { let mut x = 1; f(inout x, x); return x; }"#,
+        "fn f(inout a: i32, b: i32):\n    a += b\nfn main() -> i32:\n    x = 1\n    f(x, x)\n    return x\n",
         OptLevel::Dev,
         false,
     )
     .unwrap_err();
     assert!(e.contains("E0412"), "expected E0412, got: {e}");
 
-    // missing inout at call site
+    // const immutable reassignment
     let e = compile_src(
-        "neg_inout_mark",
-        r#"fn f(inout a: i32) { a += 1; } fn main() -> i32 { let mut x = 1; f(x); return x; }"#,
+        "neg_const",
+        "fn main() -> i32:\n    const x = 1\n    x = 2\n    return x\n",
         OptLevel::Dev,
         false,
     )
     .unwrap_err();
-    assert!(e.contains("E0412"), "expected E0412, got: {e}");
+    assert!(e.contains("E0384"), "expected E0384, got: {e}");
 
-    // immutable assign
+    // passing const to inout param
     let e = compile_src(
-        "neg_mut",
-        r#"fn main() -> i32 { let x = 1; x = 2; return x; }"#,
+        "neg_const_inout",
+        "fn bump(inout a: i32):\n    a += 1\nfn main() -> i32:\n    const x = 1\n    bump(x)\n    return x\n",
         OptLevel::Dev,
         false,
     )
@@ -106,7 +105,7 @@ fn negative_mvs_type_unsafe_and_syntax_diagnostics() {
     // i32 default literal vs i64 parameter
     let e = compile_src(
         "neg_i32_default",
-        r#"fn take64(x: i64) -> i64 { return x; } fn main() -> i32 { let x = 5; let y = take64(x); return y as i32; }"#,
+        "fn take64(x: i64) -> i64:\n    return x\nfn main() -> i32:\n    x = 5\n    y = take64(x)\n    return y as i32\n",
         OptLevel::Dev,
         false,
     )
@@ -114,31 +113,19 @@ fn negative_mvs_type_unsafe_and_syntax_diagnostics() {
     assert!(e.contains("E0308"), "expected E0308, got: {e}");
 
     // legacy fn.name rejected
-    let e = compile_src(
-        "neg_fn_dot",
-        r#"fn.main() -> i32 { return 0; }"#,
-        OptLevel::Dev,
-        false,
-    )
-    .unwrap_err();
+    let e = compile_src("neg_fn_dot", "fn.main() -> i32:\n    return 0\n", OptLevel::Dev, false).unwrap_err();
     assert!(e.contains("E0014"), "expected E0014, got: {e}");
 
-    // mandatory braces enforced
-    let e = compile_src(
-        "neg_braces",
-        r#"fn main() -> i32 { if true return 1; return 0; }"#,
-        OptLevel::Dev,
-        false,
-    )
-    .unwrap_err();
-    assert!(e.contains("E0010"), "expected E0010, got: {e}");
+    // braces rejected under ADR-016
+    let e = compile_src("neg_braces", "fn main() -> i32 { return 0; }\n", OptLevel::Dev, false).unwrap_err();
+    assert!(e.contains("E0015") || e.contains("E0010"), "expected E0015/E0010, got: {e}");
 }
 
 #[test]
 fn two_let_params_same_var_succeeds_and_div_by_zero_traps() {
     let (bin, _) = compile_src(
         "ok_alias_let",
-        r#"fn add(a: i32, b: i32) -> i32 { return a + b; } fn main() -> i32 { let x = 21; return add(x, x) - 42; }"#,
+        "fn add(a: i32, b: i32) -> i32:\n    return a + b\nfn main() -> i32:\n    x = 21\n    return add(x, x) - 42\n",
         OptLevel::ReleaseO2,
         false,
     )
@@ -149,7 +136,7 @@ fn two_let_params_same_var_succeeds_and_div_by_zero_traps() {
 
     let (tbin, _) = compile_src(
         "trap_div0",
-        r#"fn div(a: i32, b: i32) -> i32 { return a / b; } fn main() -> i32 { return div(10, 0); }"#,
+        "fn div(a: i32, b: i32) -> i32:\n    return a / b\nfn main() -> i32:\n    return div(10, 0)\n",
         OptLevel::ReleaseO2,
         false,
     )
@@ -161,29 +148,27 @@ fn two_let_params_same_var_succeeds_and_div_by_zero_traps() {
 
 #[test]
 fn differential_vs_rustc() {
-    let artha_src = r#"
-extern "C" { fn printf(fmt: *const u8, v: i64) -> i32; }
-fn collatz(n0: i64) -> i64 {
-    let mut n = n0;
-    let mut steps: i64 = 0;
-    while n != 1 {
-        if n % 2 == 0 {
-            n = n / 2;
-        } else {
-            n = n * 3 + 1;
-        }
-        steps += 1;
-    }
-    return steps;
-}
-fn main() -> i32 {
-    let mut total: i64 = 0;
-    for i in 1..=200 {
-        total += collatz(i as i64);
-    }
-    unsafe { printf("%lld\n", total); }
-    return 0;
-}
+    let artha_src = r#"extern "C":
+    fn printf(fmt: *const u8, v: i64) -> i32
+
+fn collatz(n0: i64) -> i64:
+    n = n0
+    steps: i64 = 0
+    while n != 1:
+        if n % 2 == 0:
+            n = n / 2
+        else:
+            n = n * 3 + 1
+        steps += 1
+    return steps
+
+fn main() -> i32:
+    total: i64 = 0
+    for i in 1..=200:
+        total += collatz(i as i64)
+    unsafe:
+        printf("%lld\n", total)
+    return 0
 "#;
     let rs_src = r#"
 fn collatz(mut n: i64) -> i64 {

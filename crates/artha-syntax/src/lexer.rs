@@ -1,13 +1,19 @@
-//! UTF-8 byte-slice SoA lexer (ADR-005, ADR-007).
+//! UTF-8 byte-slice SoA lexer with Python-style indentation tokens
+//! (`Newline`, `Indent`, `Dedent` — ADR-016, ADR-005).
 //!
-//! Zero `Vec<char>`, zero per-token `String` clones, never drops invalid bytes,
-//! and enforces `MAX_TOKENS` cleanly via diagnostics.
+//! Spaces-only indentation; rejects tabs cleanly; implicit line continuation
+//! inside `(...)` and `[...]`; enforces `MAX_TOKENS`.
 
 use crate::{DiagSink, FileId, Span, MAX_TOKENS};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TokenKind {
+    // Indentation / layout (ADR-016)
+    Newline,
+    Indent,
+    Dedent,
+
     // Identifiers & literals
     Ident,
     IntLit,
@@ -15,7 +21,7 @@ pub enum TokenKind {
     StrLit,
     CharLit,
 
-    // Keywords (ADR-006, ADR-007)
+    // Keywords
     KwFn,
     KwLet,
     KwMut,
@@ -42,6 +48,9 @@ pub enum TokenKind {
     KwImport,
     KwPub,
     KwAs,
+    KwAnd,
+    KwOr,
+    KwNot,
     KwTrue,
     KwFalse,
     KwUnsafe,
@@ -62,12 +71,12 @@ pub enum TokenKind {
     Comma,
     Semicolon,
     Colon,
-    ColonColon, // `::` for `::[T]` (ADR-007)
+    ColonColon,
     Dot,
     DotDot,
     DotDotEq,
-    Arrow,    // `->`
-    FatArrow, // `=>`
+    Arrow,
+    FatArrow,
     Plus,
     Minus,
     Star,
@@ -105,7 +114,6 @@ pub enum TokenKind {
     Eof,
 }
 
-/// Struct-of-arrays token stream (~7 bytes/token on the common path).
 #[derive(Debug, Default)]
 pub struct TokenStream {
     pub kinds: Vec<TokenKind>,
@@ -143,6 +151,10 @@ impl TokenStream {
         self.starts.push(start as u32);
         self.lens.push((end - start) as u32);
     }
+
+    fn last_kind(&self) -> Option<TokenKind> {
+        self.kinds.last().copied()
+    }
 }
 
 fn keyword_kind(word: &str) -> TokenKind {
@@ -173,6 +185,9 @@ fn keyword_kind(word: &str) -> TokenKind {
         "import" => TokenKind::KwImport,
         "pub" => TokenKind::KwPub,
         "as" => TokenKind::KwAs,
+        "and" => TokenKind::KwAnd,
+        "or" => TokenKind::KwOr,
+        "not" => TokenKind::KwNot,
         "true" => TokenKind::KwTrue,
         "false" => TokenKind::KwFalse,
         "unsafe" => TokenKind::KwUnsafe,
@@ -204,6 +219,10 @@ pub fn lex(file: FileId, source: &str, diags: &mut DiagSink) -> TokenStream {
         file,
     };
 
+    let mut indent_stack: Vec<usize> = vec![0];
+    let mut at_line_start = true;
+    let mut bracket_depth: usize = 0;
+
     let mut i = 0usize;
     while i < n {
         if out.kinds.len() >= MAX_TOKENS {
@@ -215,14 +234,116 @@ pub fn lex(file: FileId, source: &str, diags: &mut DiagSink) -> TokenStream {
             break;
         }
 
+        // Handle start-of-line indentation when not inside `(...)` or `[...]`.
+        if at_line_start && bracket_depth == 0 {
+            let line_start = i;
+            let mut col = 0usize;
+            while i < n {
+                match bytes[i] {
+                    b' ' => {
+                        col += 1;
+                        i += 1;
+                    }
+                    b'\t' => {
+                        diags.error(
+                            "E0003",
+                            "tab indentation is disallowed; use spaces (ADR-016)",
+                            Span::new(file, i as u32, (i + 1) as u32),
+                        );
+                        col += 4;
+                        i += 1;
+                    }
+                    b'\r' => {
+                        i += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if i >= n {
+                break;
+            }
+            // Blank line — stay at line start, don't emit Indent/Dedent!
+            if bytes[i] == b'\n' {
+                i += 1;
+                continue;
+            }
+            // Comment-only line — skip without changing indentation!
+            if bytes[i] == b'/' && i + 1 < n && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') {
+                if bytes[i + 1] == b'/' {
+                    i += 2;
+                    while i < n && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    if i < n {
+                        i += 1;
+                    }
+                    continue;
+                } else {
+                    let cstart = i;
+                    i += 2;
+                    let mut depth = 1u32;
+                    while i < n && depth > 0 {
+                        if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                            depth += 1;
+                            i += 2;
+                        } else if bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                            depth -= 1;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if depth > 0 {
+                        diags.error(
+                            "E0003",
+                            "unterminated block comment",
+                            Span::new(file, cstart as u32, i as u32),
+                        );
+                    }
+                    continue;
+                }
+            }
+
+            let cur = *indent_stack.last().unwrap();
+            if col > cur {
+                indent_stack.push(col);
+                out.push(TokenKind::Indent, line_start, i);
+            } else if col < cur {
+                while col < *indent_stack.last().unwrap() {
+                    indent_stack.pop();
+                    out.push(TokenKind::Dedent, line_start, i);
+                }
+                if col != *indent_stack.last().unwrap() {
+                    diags.error(
+                        "E0004",
+                        "inconsistent dedent level",
+                        Span::new(file, line_start as u32, i as u32),
+                    );
+                }
+            }
+            at_line_start = false;
+        }
+
         let b = bytes[i];
-        // Fast-path whitespace
-        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+        if matches!(b, b' ' | b'\t' | b'\r') {
             i += 1;
             continue;
         }
+        if b == b'\n' {
+            i += 1;
+            if bracket_depth == 0 {
+                if !matches!(
+                    out.last_kind(),
+                    None | Some(TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent)
+                ) {
+                    out.push(TokenKind::Newline, i - 1, i);
+                }
+                at_line_start = true;
+            }
+            continue;
+        }
 
-        // Comments
+        // Comments mid-line
         if b == b'/' && i + 1 < n {
             if bytes[i + 1] == b'/' {
                 i += 2;
@@ -263,12 +384,11 @@ pub fn lex(file: FileId, source: &str, diags: &mut DiagSink) -> TokenStream {
             while i < n && is_ident_cont(bytes[i]) {
                 i += 1;
             }
-            let kind = keyword_kind(&source[start..i]);
-            out.push(kind, start, i);
+            out.push(keyword_kind(&source[start..i]), start, i);
             continue;
         }
 
-        // Numeric literals (int & float)
+        // Numeric literals
         if b.is_ascii_digit() {
             let start = i;
             let mut is_float = false;
@@ -301,7 +421,6 @@ pub fn lex(file: FileId, source: &str, diags: &mut DiagSink) -> TokenStream {
                     i += 1;
                 }
             }
-            // Optional type suffix (`i32`, `u64`, `f32`, ...)
             if i < n && is_ident_start(bytes[i]) {
                 let suf_start = i;
                 while i < n && is_ident_cont(bytes[i]) {
@@ -333,17 +452,13 @@ pub fn lex(file: FileId, source: &str, diags: &mut DiagSink) -> TokenStream {
                 i += 1;
             }
             if !closed {
-                diags.error(
-                    "E0004",
-                    "unterminated string literal",
-                    Span::new(file, start as u32, i as u32),
-                );
+                diags.error("E0004", "unterminated string literal", Span::new(file, start as u32, i as u32));
             }
             out.push(TokenKind::StrLit, start, i);
             continue;
         }
 
-        // Char literal (no lifetime ticks under ADR-006 Option B!)
+        // Char literal
         if b == b'\'' {
             let start = i;
             i += 1;
@@ -364,11 +479,7 @@ pub fn lex(file: FileId, source: &str, diags: &mut DiagSink) -> TokenStream {
                 i += 1;
             }
             if !closed {
-                diags.error(
-                    "E0005",
-                    "unterminated character literal",
-                    Span::new(file, start as u32, i as u32),
-                );
+                diags.error("E0005", "unterminated character literal", Span::new(file, start as u32, i as u32));
             }
             out.push(TokenKind::CharLit, start, i);
             continue;
@@ -379,24 +490,30 @@ pub fn lex(file: FileId, source: &str, diags: &mut DiagSink) -> TokenStream {
         let next2 = if i + 2 < n { bytes[i + 2] } else { 0 };
 
         let (kind, len) = match b {
-            b'(' => (TokenKind::LParen, 1),
-            b')' => (TokenKind::RParen, 1),
+            b'(' => {
+                bracket_depth += 1;
+                (TokenKind::LParen, 1)
+            }
+            b')' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                (TokenKind::RParen, 1)
+            }
+            b'[' => {
+                bracket_depth += 1;
+                (TokenKind::LBracket, 1)
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                (TokenKind::RBracket, 1)
+            }
             b'{' => (TokenKind::LBrace, 1),
             b'}' => (TokenKind::RBrace, 1),
-            b'[' => (TokenKind::LBracket, 1),
-            b']' => (TokenKind::RBracket, 1),
             b',' => (TokenKind::Comma, 1),
             b';' => (TokenKind::Semicolon, 1),
             b'?' => (TokenKind::Question, 1),
             b'#' => (TokenKind::Hash, 1),
             b'~' => (TokenKind::Tilde, 1),
-            b':' => {
-                if next == b':' {
-                    (TokenKind::ColonColon, 2)
-                } else {
-                    (TokenKind::Colon, 1)
-                }
-            }
+            b':' => if next == b':' { (TokenKind::ColonColon, 2) } else { (TokenKind::Colon, 1) },
             b'.' => {
                 if next == b'.' && next2 == b'=' {
                     (TokenKind::DotDotEq, 3)
@@ -471,7 +588,6 @@ pub fn lex(file: FileId, source: &str, diags: &mut DiagSink) -> TokenStream {
                 }
             }
             _ => {
-                // Advance full UTF-8 character without panicking or silently dropping.
                 let ch_len = source[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
                 diags.error(
                     "E0001",
@@ -486,11 +602,20 @@ pub fn lex(file: FileId, source: &str, diags: &mut DiagSink) -> TokenStream {
         out.push(kind, start, i);
     }
 
+    if !matches!(
+        out.last_kind(),
+        None | Some(TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent)
+    ) {
+        out.push(TokenKind::Newline, n, n);
+    }
+    while indent_stack.len() > 1 {
+        indent_stack.pop();
+        out.push(TokenKind::Dedent, n, n);
+    }
     out.push(TokenKind::Eof, n, n);
     out
 }
 
-/// Decodes an integer literal slice (base prefix, `_` separators, optional suffix).
 pub fn decode_int_literal(raw: &str) -> Result<(u128, Option<&str>), String> {
     let bytes = raw.as_bytes();
     let (radix, body_start) = if bytes.len() >= 2 && bytes[0] == b'0' {
@@ -503,29 +628,22 @@ pub fn decode_int_literal(raw: &str) -> Result<(u128, Option<&str>), String> {
     } else {
         (10u32, 0)
     };
-
     let mut split = raw.len();
     for (idx, b) in bytes[body_start..].iter().enumerate() {
-        let is_valid = match radix {
+        let ok = match radix {
             2 => matches!(b, b'0' | b'1' | b'_'),
             8 => matches!(b, b'0'..=b'7' | b'_'),
             10 => matches!(b, b'0'..=b'9' | b'_'),
             16 => b.is_ascii_hexdigit() || *b == b'_',
             _ => false,
         };
-        if !is_valid {
+        if !ok {
             split = body_start + idx;
             break;
         }
     }
-
     let digits = &raw[body_start..split];
-    let suffix = if split < raw.len() {
-        Some(&raw[split..])
-    } else {
-        None
-    };
-
+    let suffix = if split < raw.len() { Some(&raw[split..]) } else { None };
     let mut acc: u128 = 0;
     let mut saw_digit = false;
     for b in digits.bytes() {
@@ -547,7 +665,6 @@ pub fn decode_int_literal(raw: &str) -> Result<(u128, Option<&str>), String> {
     Ok((acc, suffix))
 }
 
-/// Decodes a string literal (including surrounding quotes) into raw UTF-8 bytes.
 pub fn decode_str_literal(raw: &str) -> Result<Vec<u8>, String> {
     let inner = raw
         .strip_prefix('"')

@@ -81,7 +81,7 @@ Complexities use source bytes `B`, tokens `T`, AST nodes `N`, definitions `D`, I
 
 ### Stage 2 — Lexical Analysis (`ACCEPTED` design)
 - **In / Out:** `&[u8]` → SoA `TokenStream { kinds: Vec<TokenKind>, starts: Vec<u32>, lens: Vec<u16> }`.
-- **Responsibilities:** ASCII fast-path lookup table, `::` (`ColonColon`), keywords (`fn`, `return`, `let`, `inout`, `sink`, `move`, etc.), literals (no lifetime ticks — `'` always begins `char_lit`). Never panics or drops bytes.
+- **Responsibilities:** ASCII fast-path lookup table, Python-style `NEWLINE`/`INDENT`/`DEDENT` stack (spaces-only; rejects tabs cleanly; implicit line continuation inside `()`/`[]`), `::` (`ColonColon`), keywords (`fn`, `return`, `const`, `and`, `or`, `not`, `inout`, `sink`, `move`, etc.), literals (no lifetime ticks — `'` always begins `char_lit`). Never panics or drops bytes.
 - **Parallel / Cache:** Embarrassingly parallel per file. **Complexity:** `O(B)`.
 
 ### Stage 3 — Parsing (`ACCEPTED` design)

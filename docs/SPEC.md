@@ -1,6 +1,6 @@
 # Artha Language Specification (`SPEC.md`)
 
-> **Status summary:** Nothing in the new native compiler is `IMPLEMENTED` on `main`. Features marked `IMPLEMENTED (legacy-v0.1 only)` exist in git ref `legacy-v0.1` (`5355e21`) as a dynamically typed bytecode VM. Core syntax (`ADR-007`), MVS ownership (`ADR-006`), `panic=abort` (`ADR-014`), and mono rules (`ADR-012`) are **`ACCEPTED`**.
+> **Status summary:** **`ADR-016`** (Python-style indentation syntax, superseding `ADR-007`) and **`ADR-006`** (MVS Option B) are **`ACCEPTED`**. Scalars, structs (`#[repr(C)]`/`#[repr(artha)]`), `extern "C"`, `const`/mutable vars, `if`/`elif`/`else`, `while`/`loop`/`for..in`, and bidirectional SysV AMD64 C interop are **`IMPLEMENTED`**; enums, `match`, generics, views, and `std` remain `PROPOSED`/`DEFERRED`.
 > Cross-references: [TYPE_SYSTEM.md](TYPE_SYSTEM.md), [MEMORY_MODEL.md](MEMORY_MODEL.md), [ABI.md](ABI.md), [STDLIB.md](STDLIB.md), [DECISIONS.md](DECISIONS.md).
 
 ---
@@ -22,7 +22,7 @@ Inspected from `legacy-v0.1` (`artha-core/src/{lexer.rs,parser.rs,interpret.rs,l
 | Area | v0.1 Reality | Disposition (`ADR-007`) |
 |---|---|---|
 | Comments | `//` line comments | **Keep** (`ACCEPTED`) |
-| Blocks | `{ ... }` braces | **Keep mandatory** (`ACCEPTED`) |
+| Blocks | `{ ... }` braces | **Replaced** by `:` + spaces-only indentation (`NEWLINE`/`INDENT`/`DEDENT`, no `{}` or `;`, **`ACCEPTED` ADR-016**) |
 | Control flow | `if (...)`, `elif (...)`, `else`, `while (...)`, `for (i; c; s)`, `for x in xs`, `break`, `continue` | **Keep keywords**, make cond parens **optional**, fix `if`/`elif`/`else` bug (`interpret.rs:292-320` ran `else` unconditionally) |
 | Functions | `fn.name(a, b) { ans expr }` (`return` aliased to `Token::Ans`) | **Replaced** by `fn name(...) -> T { return expr; }` (`ACCEPTED`, ADR-007) |
 | Classes | `class.Name { fn.init(...) { self.x = ... } }` | **Replaced** by static `struct`/`enum`/`interface`/`impl` (`PROPOSED`; `class.` dropped) |
@@ -79,7 +79,7 @@ Key multi-character punctuation includes `::` (used for `::[T]` explicit generic
 
 ### Keywords
 
-- **Core (`ACCEPTED` / `PROPOSED`):** `fn`, `let`, `mut`, `inout`, `sink`, `move`, `const`, `type`, `struct`, `enum`, `interface`, `impl`, `if`, `elif`, `else`, `match`, `while`, `for`, `in`, `loop`, `break`, `continue`, `return`, `import`, `pub`, `as`, `true`, `false`, `unsafe`, `extern`, `where`, `Self`, `self`.
+- **Core (`ACCEPTED` ADR-016 / `PROPOSED`):** `fn`, `const`, `let` (parameter mode only), `inout`, `sink`, `move`, `type`, `struct`, `enum`, `interface`, `impl`, `if`, `elif`, `else`, `match`, `while`, `for`, `in`, `loop`, `break`, `continue`, `return`, `import`, `pub`, `as`, `and`, `or`, `not`, `true`, `false`, `unsafe`, `extern`, `where`, `Self`, `self`.
 - **Removed from v0.1 (`legacy-v0.1 only`):** `ans`, `class`, `namespace` (not keywords in the new compiler; treated as normal identifiers or rejected cleanly if misused).
 - **Reserved / `DEFERRED`:** `comptime`, `async`, `await`, `try`, `defer`, `region`.
 
@@ -320,64 +320,31 @@ Inside `unsafe { ... }`, the **programmer** is responsible for valid/aligned/non
 ## 14. Representative Artha Code Example (`ACCEPTED` ADR-006/007 syntax)
 
 ```artha
-import alloc.vec;
+#[repr(C)]
+struct Point:
+    x: i32
+    y: i32
 
-pub struct Vec3 {
-    pub x: f32,
-    pub y: f32,
-    pub z: f32,
-}
+fn move_point(inout p: Point, dx: i32, dy: i32):
+    p.x += dx
+    p.y += dy
 
-impl Vec3 {
-    pub fn dot(self, other: Vec3) -> f32 {
-        self.x * other.x + self.y * other.y + self.z * other.z
-    }
+fn fib(n: i32) -> i32:
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
 
-    pub fn scale(inout self, factor: f32) {
-        self.x *= factor;
-        self.y *= factor;
-        self.z *= factor;
-    }
-}
+fn main() -> i32:
+    total = 0
+    for i in 1..=10:
+        total += i
 
-pub enum VoxelKind {
-    Air,
-    Solid(u16),
-    Fluid { level: u8, id: u16 },
-}
+    pt = Point(x: 1, y: 2)
+    move_point(pt, 4, 8)         // `inout` checked statically from signature!
 
-pub fn voxel_opacity(v: VoxelKind) -> u8 {
-    match v {
-        VoxelKind.Air => 0u8,
-        VoxelKind.Solid(_) => 255u8,
-        VoxelKind.Fluid { level, id: _ } => level,
-    }
-}
-
-pub fn sum_slice(xs: Slice[i64]) -> i64 {
-    let mut total: i64 = 0;
-    for i in 0..xs.len() {
-        total += xs[i];
-    }
-    total
-}
-
-pub fn identity[T](sink x: T) -> T {
-    return move x;
-}
-
-pub fn main() -> i32 {
-    let mut v = Vec3 { x: 1.0f32, y: 2.0f32, z: 3.0f32 };
-    v.scale(2.0f32);
-
-    let data: [i64; 4] = [10, 20, 30, 40];
-    let s = sum_slice(data.as_slice());
-
-    let n = identity::[i32](42); // explicit ::[T]; default int literal is i32
-    if s == 100 && n == 42 {     // optional parens, mandatory braces
-        0
-    } else {
-        1
-    }
-}
+    if pt.x == 5 and pt.y == 10 and total == 55 and fib(10) == 55:
+        unsafe:
+            puts("hello from artha")
+        return 0
+    return 1
 ```

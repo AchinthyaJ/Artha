@@ -145,14 +145,14 @@ pub struct StmtAst {
 
 #[derive(Clone, Debug)]
 pub enum StmtKind {
-    Let {
-        mutable: bool,
+    Const {
         name: Symbol,
         ty: Option<TypeAstId>,
         init: ExprId,
     },
     Assign {
         target: Symbol,
+        ty: Option<TypeAstId>,
         fields: Vec<Symbol>,
         op: AssignOp,
         value: ExprId,
@@ -165,7 +165,7 @@ pub enum StmtKind {
 
 #[derive(Clone, Debug)]
 pub struct CallArg {
-    pub mode: CallArgMode,
+    pub is_move: bool,
     pub expr: ExprId,
     pub span: Span,
 }

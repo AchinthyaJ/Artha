@@ -84,7 +84,7 @@ fn repr_artha_reorders_fields_and_rejects_recursive_structs() {
     // Recursive struct rejected with E0072
     let bad = std::env::temp_dir().join(format!("artha_cycle_{}.artha", std::process::id()));
     let out = std::env::temp_dir().join(format!("artha_cycle_{}.o", std::process::id()));
-    fs::write(&bad, "struct Node { next: Node } fn main() -> i32 { return 0; }").unwrap();
+    fs::write(&bad, "struct Node:\n    next: Node\nfn main() -> i32:\n    return 0\n").unwrap();
     let mut t = Timings::start();
     let err = compile_file(
         &CompileOptions {

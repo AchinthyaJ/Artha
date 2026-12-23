@@ -70,7 +70,7 @@
 
 ### ADR-006: Mutable Value Semantics with Restricted Non-Escaping Projections (Option B)
 - **Status:** `ACCEPTED`
-- **Decision:** Adopt **Option B — Mutable Value Semantics (MVS)** with restricted, non-escaping projections (`let` shared, `inout` exclusive mutable, `sink` consuming), **explicit `move`** for non-copyable lvalues, deterministic reverse-order destruction (`Drop`), sound Law of Exclusivity aliasing rules, **zero implicit deep copies**, and explicit `unsafe` raw pointers (`*const T`, `*mut T`) for low-level programming.
+- **Decision:** Adopt **Option B — Mutable Value Semantics (MVS)** with restricted, non-escaping projections (`let` shared, `inout` exclusive mutable, `sink` consuming), **explicit `move`** for non-copyable lvalues, deterministic reverse-order destruction (`Drop`), sound Law of Exclusivity aliasing rules, **zero implicit deep copies**, and explicit `unsafe` raw pointers (`*const T`, `*mut T`) for low-level programming. *(Call-site `inout` keyword dropped by `ADR-016`; `inout` remains required on `fn` signatures and all exclusivity checks are unchanged.)*
 - **Alternatives considered:** Option A (affine ownership + named lifetime parameters `&'a T` stored in structs); full Rust NLL/Polonius; tracing GC (rejected, ADR-002); mandatory default ARC (fails ≤1% multi-threaded runtime target); unchecked manual default (unsound).
 - **Rationale:** Eliminates named lifetime parameter syntax (`'a`) and complex CFG outlives solvers — **hypothesized** (not yet measured) to reduce frontend compile time and developer annotation burden — while keeping full spatial, temporal, and data-race safety and enabling LLVM `readonly`/`noalias` optimizations **strictly where provenance/exclusivity and `!CONTAINS_UNSAFE_CELL` are proven**.
 - **Trade-offs:**
@@ -84,7 +84,7 @@
 ---
 
 ### ADR-007: Surface Syntax (`fn name`, `return`, `[T]`, `::[T]`, `i32` default, optional cond parens, mandatory braces)
-- **Status:** `ACCEPTED`
+- **Status:** `DEFERRED` (superseded by **`ADR-016`** — kept for historical record)
 - **Decision:**
   1. Function definitions: `fn name(...) -> T { ... }` (drop v0.1 `fn.name`).
   2. Returns: `return expr;` (drop v0.1 `ans` keyword; keep implicit tail expression in blocks).
@@ -194,3 +194,24 @@
 - **Consequences:** `benchmarks/run.py` implements both tracks and fails if metadata or checksum verification is missing.
 - **Evidence:** [BENCHMARKS.md](BENCHMARKS.md).
 - **Reconsider if:** New `rustc` release changes default release profile settings (record versioned profile diff).
+
+---
+
+### ADR-016: Python-Style Indentation Syntax (Supersedes ADR-007)
+- **Status:** `ACCEPTED`
+- **Decision:**
+  1. **Indentation-delimited blocks:** `:` followed by `NEWLINE` + `INDENT` ... `DEDENT` replaces `{}` on `fn`, `struct`, `enum`, `interface`, `impl`, `if`, `elif`, `else`, `while`, `for`, `loop`, `match`, `unsafe`, and `extern "C"`. No `;` line terminators (newlines terminate statements; implicit line continuation inside `(...)` and `[...]`). Spaces-only indentation (tab indentation rejected cleanly to avoid width ambiguity).
+  2. **Variables:** `x = expr` (optional type `x: T = expr`) declares a **mutable** statically typed variable on first assignment in scope, or reassigns an existing mutable variable in the current/enclosing scope. **`const x = expr`** (or `const x: T = expr`) declares an immutable binding (reassigning or passing to `inout` fails with `E0384`).
+  3. **Keywords & comments:** Keep `fn`, `struct`, `enum`, `interface`, `impl`, `return`, `if`, `elif`, `else`, `while`, `for`, `in`, `loop`, `break`, `continue`, `unsafe`, `extern`, `pub`, `as`, `true`, `false`, `const`, `inout`, `sink`, `move`, `match`, `where`, `import`, `type`, `self`, `Self`. Support `and`/`or`/`not` (preferred) alongside `&&`/`||`/`!`. Keep `//` and `/* ... */` comments (so `#` stays unambiguous for `#[repr(C)]` / `#[no_mangle]` attributes).
+  4. **Struct literals:** `Point(x: 1, y: 2)` (no braces; LL(1) disambiguation via `Ident :` lookahead inside parens).
+  5. **Call-site `inout` removed (refines `ADR-006` ergonomics only):** Callers write `move_point(pt, 4, 8)` while `inout` remains mandatory on `fn` signatures (`fn move_point(inout p: Point, ...):`). **All `ADR-006` safety guarantees** (explicit `move`, Law of Exclusivity `E0412`, `const` immutability `E0384`, non-escaping views, deterministic destruction) remain **100% unchanged**.
+  6. **Preserved from `ADR-007`:** `[T]` generic params, `::[T]` explicit generic args, `i32` default unconstrained integer literal (`f64` float default), optional condition parens (`if cond:` and `if (cond):`).
+- **Alternatives considered:** Retain `ADR-007` mandatory `{}` / `;` / `let` / call-site `inout`; switch to `def` and `#` comments (rejected to keep `#[attr]` clean and preserve systems-language familiarity).
+- **Rationale:** Minimizes syntactic friction when writing algorithms while preserving full static typing, MVS safety, and negligible lexer/parser cost (`INDENT`/`DEDENT` stack runs in `O(B)`).
+- **Trade-offs:**
+  - *Implicit mutable declaration (`x = 1`)*: A typo like `totla = 1` inside a branch declares a new local instead of failing with `E0425` (classic Python trade-off accepted explicitly by project owner).
+  - *No call-site `inout`*: Mutation is visible on the callee signature rather than at every call site (zero soundness impact — checked statically against callee signature!).
+  - *Whitespace sensitivity*: Requires consistent spaces-only indentation (enforced cleanly by lexer).
+- **Consequences:** Supersedes `ADR-007`; `artha-syntax` emits `Newline`/`Indent`/`Dedent` tokens; `artha-sema` tracks `const` vs mutable variables and checks `inout` exclusivity solely from callee signatures; `tests/` migrated to indentation syntax.
+- **Evidence:** Explicit user decision 2026-12-23.
+- **Reconsider if:** Only via explicit superseding ADR before v1.0.

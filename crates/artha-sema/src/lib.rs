@@ -756,19 +756,14 @@ impl<'a> FnChecker<'a> {
         for &sid in &b.stmts {
             let st = &self.ast.stmts[sid.0 as usize];
             match &st.kind {
-                StmtKind::Let {
-                    mutable,
-                    name,
-                    ty,
-                    init,
-                } => {
+                StmtKind::Const { name, ty, init } => {
                     let ann_ty = ty.map(|tid| {
                         resolve_type_ast(self.ast, tid, self.interner, self.types, self.struct_map, self.diags)
                     });
                     let init_hir = self.check_expr(*init, ann_ty);
                     let final_ty = ann_ty.unwrap_or(init_hir.ty);
                     self.expect_ty(final_ty, init_hir.ty, init_hir.span);
-                    let lid = self.add_local(*name, final_ty, *mutable, false, st.span);
+                    let lid = self.add_local(*name, final_ty, false, false, st.span);
                     self.initialized.insert(lid);
                     self.moved.remove(&lid);
                     stmts.push(HirStmt::Let {
@@ -779,10 +774,33 @@ impl<'a> FnChecker<'a> {
                 }
                 StmtKind::Assign {
                     target,
+                    ty,
                     fields,
                     op,
                     value,
                 } => {
+                    // ADR-016: `x = expr` declares a new mutable local if not in scope (or if typed).
+                    if fields.is_empty()
+                        && *op == AssignOp::Assign
+                        && (ty.is_some() || self.lookup_local(*target).is_none())
+                    {
+                        let ann_ty = ty.map(|tid| {
+                            resolve_type_ast(self.ast, tid, self.interner, self.types, self.struct_map, self.diags)
+                        });
+                        let init_hir = self.check_expr(*value, ann_ty);
+                        let final_ty = ann_ty.unwrap_or(init_hir.ty);
+                        self.expect_ty(final_ty, init_hir.ty, init_hir.span);
+                        let lid = self.add_local(*target, final_ty, true, false, st.span);
+                        self.initialized.insert(lid);
+                        self.moved.remove(&lid);
+                        stmts.push(HirStmt::Let {
+                            local: lid,
+                            init: init_hir,
+                            span: st.span,
+                        });
+                        continue;
+                    }
+
                     let Some(lid) = self.lookup_local(*target) else {
                         self.diags.error(
                             "E0425",
@@ -795,7 +813,7 @@ impl<'a> FnChecker<'a> {
                         self.diags.error(
                             "E0384",
                             format!(
-                                "cannot assign to immutable variable '{}' (declare with `let mut`)",
+                                "cannot assign to immutable `const` variable '{}'",
                                 self.interner.get(*target)
                             ),
                             st.span,
@@ -1335,24 +1353,8 @@ impl<'a> FnChecker<'a> {
                         .get(i)
                         .copied()
                         .unwrap_or((ParamMode::Let, TypeInterner::ERROR));
-                    let actual_mode = match arg.mode {
-                        CallArgMode::Let => ParamMode::Let,
-                        CallArgMode::Inout => ParamMode::Inout,
-                        CallArgMode::Move => ParamMode::Sink,
-                    };
-                    if expected_mode == ParamMode::Inout && actual_mode != ParamMode::Inout {
-                        self.diags.error(
-                            "E0412",
-                            "argument to `inout` parameter requires `inout` at call site",
-                            arg.span,
-                        );
-                    } else if expected_mode != ParamMode::Inout && actual_mode == ParamMode::Inout {
-                        self.diags.error(
-                            "E0412",
-                            "unexpected `inout` for non-`inout` parameter",
-                            arg.span,
-                        );
-                    }
+                    // ADR-016: call-site `inout` removed; `inout` enforced from callee signature!
+                    let actual_move = arg.is_move;
 
                     let e = self.check_expr(arg.expr, Some(expected_ty));
                     self.expect_ty(expected_ty, e.ty, arg.span);
@@ -1360,7 +1362,7 @@ impl<'a> FnChecker<'a> {
                     if expected_mode == ParamMode::Sink
                         && !self.types.flags(e.ty).has(TypeFlags::IS_COPY)
                         && matches!(e.kind, HirExprKind::Local(_))
-                        && actual_mode != ParamMode::Sink
+                        && !actual_move
                     {
                         self.diags.error(
                             "E0401",
@@ -1374,7 +1376,7 @@ impl<'a> FnChecker<'a> {
                             if !self.locals[lid.0 as usize].mutable {
                                 self.diags.error(
                                     "E0384",
-                                    "cannot pass immutable variable as `inout`",
+                                    "cannot pass immutable `const` variable to `inout` parameter",
                                     arg.span,
                                 );
                             }
@@ -1389,15 +1391,13 @@ impl<'a> FnChecker<'a> {
                             if inout_locals.contains(&lid) {
                                 self.diags.error(
                                     "E0412",
-                                    "aliasing violation: variable already borrowed `inout` in this call (ADR-006)",
+                                    "aliasing violation: variable already passed to `inout` in this call (ADR-006)",
                                     arg.span,
                                 );
                             }
                             let_locals.insert(lid);
                         }
-                        if actual_mode == ParamMode::Sink
-                            && !self.types.flags(e.ty).has(TypeFlags::IS_COPY)
-                        {
+                        if actual_move && !self.types.flags(e.ty).has(TypeFlags::IS_COPY) {
                             self.moved.insert(lid);
                         }
                     } else if expected_mode == ParamMode::Inout {

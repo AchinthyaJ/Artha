@@ -43,7 +43,7 @@ Every parameter has one of three passing conventions (no `&T` or `&mut T` types!
 | Convention | Syntax (decl / call) | Semantics | Optimizer Guarantee (Soundness!) |
 |---|---|---|---|
 | **Shared projection** (default) | `fn f(x: T)` or `fn f(let x: T)` / `f(a)` | Read-only non-escaping access for the duration of the call | **`readonly` only when proven** (NOT `noalias` against other `let` params; `f(a, a)` is legal!) |
-| **Exclusive projection** | `fn f(inout x: T)` / `f(inout a)` | Mutable non-escaping access; modifies caller's storage in place | **`noalias` only when exclusivity is proven** (never blindly from syntax!) |
+| **Exclusive projection** | `fn f(inout x: T):` / `f(a)` *(call-site `inout` removed by `ADR-016`; checked from signature!)* | Mutable non-escaping access; modifies caller's storage in place | **`noalias` only when exclusivity is proven** (never blindly from syntax!) |
 | **Consuming (sink)** | `fn f(sink x: T)` / `f(move a)` or `f(make())` | Transfers unique ownership into callee; callee drops or returns it | **`noalias` only when unique ownership is proven** |
 
 > **Critical soundness invariant (LLVM `noalias`):** Marking two `let` parameters `noalias` would cause **silent miscompilation** when called as `f(a, a)` if one is read via an indirect pointer alias or compared by address. **Only `inout` parameters** (and `sink` owning pointers) carry LLVM `noalias`! `let` parameters carry `readonly` (and are only `noalias` against `inout` params — already satisfied by exclusivity!).

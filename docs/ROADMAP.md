@@ -1,6 +1,6 @@
 # Development Roadmap (`ROADMAP.md`)
 
-> **Current date:** December 23, 2026. All architectural decisions (`ADR-001`–`ADR-012`, `ADR-014`, `ADR-015`) are **`ACCEPTED`**.
+> **Current date:** December 23, 2026. All architectural decisions (`ADR-001`–`ADR-006`, `ADR-008`–`ADR-012`, `ADR-014`–`ADR-016`; `ADR-007` superseded by `ADR-016`) are **`ACCEPTED`**.
 > **Execution priorities:** Day-1 `--timings` profiling, **early vertical integration** (minimal native executable through all 12 stages before expanding language surface), bounded parser/resource limits, proven-only LLVM alias attributes, expanded SysV AMD64 bidirectional ABI testing, and **smaller correct implementation over unsound deadlines**.
 > Cross-references: [AGENTS.md](../AGENTS.md), [ARCHITECTURE.md](ARCHITECTURE.md), [CODEGEN.md](CODEGEN.md), [BENCHMARKS.md](BENCHMARKS.md), [DECISIONS.md](DECISIONS.md).
 

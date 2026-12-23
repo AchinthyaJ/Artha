@@ -260,11 +260,11 @@ mod tests {
     #[test]
     fn parser_bounds_deep_nesting_without_stack_overflow() {
         let depth = (MAX_PARSE_DEPTH as usize) + 50;
-        let mut src = String::from("fn main() -> i32 { return ");
+        let mut src = String::from("fn main() -> i32:\n    return ");
         src.extend(std::iter::repeat('(').take(depth));
         src.push('1');
         src.extend(std::iter::repeat(')').take(depth));
-        src.push_str("; }");
+        src.push('\n');
         let mut diags = DiagSink::new();
         let mut interner = Interner::new();
         let toks = lexer::lex(FileId(0), &src, &mut diags);
@@ -274,19 +274,24 @@ mod tests {
     }
 
     #[test]
-    fn parser_requires_braces_and_allows_optional_parens() {
+    fn parser_uses_indentation_and_rejects_tabs_and_braces() {
         let mut diags = DiagSink::new();
         let mut it = Interner::new();
-        let ok = "fn main() -> i32 { if true { return 1; } elif (false) { return 2; } else { return 3; } }";
+        let ok = "fn main() -> i32:\n    if true and not false:\n        return 1\n    elif (false):\n        return 2\n    else:\n        return 3\n";
         let toks = lexer::lex(FileId(0), ok, &mut diags);
         let _ast = parser::parse(&toks, ok, &mut it, &mut diags);
         assert!(!diags.has_errors(), "unexpected errors: {:?}", diags.diagnostics);
 
-        let mut bad_diags = DiagSink::new();
-        let bad = "fn main() -> i32 { if true return 1; }";
-        let btoks = lexer::lex(FileId(0), bad, &mut bad_diags);
-        let _ast = parser::parse(&btoks, bad, &mut it, &mut bad_diags);
-        assert!(bad_diags.has_errors());
+        let mut tab_diags = DiagSink::new();
+        let tab = "fn main() -> i32:\n\treturn 0\n";
+        let _ = lexer::lex(FileId(0), tab, &mut tab_diags);
+        assert!(tab_diags.diagnostics.iter().any(|d| d.code == "E0003"));
+
+        let mut brace_diags = DiagSink::new();
+        let bad = "fn main() -> i32 { return 0; }\n";
+        let btoks = lexer::lex(FileId(0), bad, &mut brace_diags);
+        let _ast = parser::parse(&btoks, bad, &mut it, &mut brace_diags);
+        assert!(brace_diags.has_errors());
     }
 
     #[test]

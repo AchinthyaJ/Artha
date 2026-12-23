@@ -1,112 +1,132 @@
 #[repr(C)]
-struct S3 { a: u8, b: u8, c: u8 }
+struct S3:
+    a: u8
+    b: u8
+    c: u8
 
 #[repr(C)]
-struct Mixed8 { a: i32, b: f32 }
+struct Mixed8:
+    a: i32
+    b: f32
 
 #[repr(C)]
-struct Vec2f { x: f32, y: f32 }
+struct Vec2f:
+    x: f32
+    y: f32
 
 #[repr(C)]
-struct SseInt16 { d: f64, a: i32, b: i32 }
+struct SseInt16:
+    d: f64
+    a: i32
+    b: i32
 
 #[repr(C)]
-struct IntSse16 { a: i64, d: f64 }
+struct IntSse16:
+    a: i64
+    d: f64
 
 #[repr(C)]
-struct SseSse16 { a: f64, b: f64 }
+struct SseSse16:
+    a: f64
+    b: f64
 
 #[repr(C)]
-struct Padded16 { a: i64, b: u8 }
+struct Padded16:
+    a: i64
+    b: u8
 
 #[repr(C)]
-struct Big24 { a: i64, b: i64, c: u8 }
+struct Big24:
+    a: i64
+    b: i64
+    c: u8
 
 #[repr(artha)]
-struct Compact { a: u8, b: i64, c: u8 }
+struct Compact:
+    a: u8
+    b: i64
+    c: u8
 
-extern "C" {
-    fn c_roundtrip_s3(s: S3) -> S3;
-    fn c_bump_mixed8(m: Mixed8) -> Mixed8;
-    fn c_add_vec2f(a: Vec2f, b: Vec2f) -> Vec2f;
-    fn c_pad16(p: Padded16) -> Padded16;
-    fn c_bump_big24(x: Big24) -> Big24;
-    fn c_check_si16(s: SseInt16) -> SseInt16;
-    fn c_straddle(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, s: IntSse16, a6: i64) -> i64;
-}
-
-#[no_mangle]
-pub fn artha_make_mixed8(a: i32, b: f32) -> Mixed8 {
-    return Mixed8 { a: a, b: b };
-}
+extern "C":
+    fn c_roundtrip_s3(s: S3) -> S3
+    fn c_bump_mixed8(m: Mixed8) -> Mixed8
+    fn c_add_vec2f(a: Vec2f, b: Vec2f) -> Vec2f
+    fn c_pad16(p: Padded16) -> Padded16
+    fn c_bump_big24(x: Big24) -> Big24
+    fn c_check_si16(s: SseInt16) -> SseInt16
+    fn c_straddle(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, s: IntSse16, a6: i64) -> i64
 
 #[no_mangle]
-pub fn artha_add_vec2f(a: Vec2f, b: Vec2f) -> Vec2f {
-    return Vec2f { x: a.x + b.x, y: a.y + b.y };
-}
+pub fn artha_make_mixed8(a: i32, b: f32) -> Mixed8:
+    return Mixed8(a: a, b: b)
 
 #[no_mangle]
-pub fn artha_swap_si16(s: SseInt16) -> SseInt16 {
-    return SseInt16 { d: s.d * 2.0, a: s.b, b: s.a };
-}
+pub fn artha_add_vec2f(a: Vec2f, b: Vec2f) -> Vec2f:
+    return Vec2f(x: a.x + b.x, y: a.y + b.y)
 
 #[no_mangle]
-pub fn artha_make_is16(a: i64, d: f64) -> IntSse16 {
-    return IntSse16 { a: a, d: d };
-}
+pub fn artha_swap_si16(s: SseInt16) -> SseInt16:
+    return SseInt16(d: s.d * 2.0, a: s.b, b: s.a)
 
 #[no_mangle]
-pub fn artha_scale_ss16(s: SseSse16, k: f64) -> SseSse16 {
-    return SseSse16 { a: s.a * k, b: s.b * k };
-}
+pub fn artha_make_is16(a: i64, d: f64) -> IntSse16:
+    return IntSse16(a: a, d: d)
 
 #[no_mangle]
-pub fn artha_make_big24(a: i64, b: i64, c: u8) -> Big24 {
-    return Big24 { a: a, b: b, c: c };
-}
+pub fn artha_scale_ss16(s: SseSse16, k: f64) -> SseSse16:
+    return SseSse16(a: s.a * k, b: s.b * k)
+
+#[no_mangle]
+pub fn artha_make_big24(a: i64, b: i64, c: u8) -> Big24:
+    return Big24(a: a, b: b, c: c)
 
 #[no_mangle]
 pub fn artha_sum_many(
     a0: i64, a1: i64, a2: i64, a3: i64,
     a4: i64, straddle: IntSse16, a6: i64, a7: i64
-) -> i64 {
-    return a0 + a1 + a2 + a3 + a4 + straddle.a + (straddle.d as i64) + a6 + a7;
-}
+) -> i64:
+    return a0 + a1 + a2 + a3 + a4 + straddle.a + (straddle.d as i64) + a6 + a7
 
 #[no_mangle]
 pub fn artha_sum_f64_10(
     f0: f64, f1: f64, f2: f64, f3: f64, f4: f64,
     f5: f64, f6: f64, f7: f64, f8: f64, f9: f64
-) -> f64 {
-    return f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9;
-}
+) -> f64:
+    return f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9
 
 #[no_mangle]
-pub fn artha_call_c_suite() -> i32 {
-    unsafe {
-        let s3 = c_roundtrip_s3(S3 { a: 1u8, b: 2u8, c: 3u8 });
-        if s3.a != 2u8 || s3.b != 4u8 || s3.c != 6u8 { return 1; }
+pub fn artha_call_c_suite() -> i32:
+    unsafe:
+        s3 = c_roundtrip_s3(S3(a: 1u8, b: 2u8, c: 3u8))
+        if s3.a != 2u8 or s3.b != 4u8 or s3.c != 6u8:
+            return 1
 
-        let m = c_bump_mixed8(Mixed8 { a: 5, b: 1.5f32 });
-        if m.a != 15 || m.b != 4.0f32 { return 2; }
+        m = c_bump_mixed8(Mixed8(a: 5, b: 1.5f32))
+        if m.a != 15 or m.b != 4.0f32:
+            return 2
 
-        let v = c_add_vec2f(Vec2f { x: 1.0f32, y: 2.0f32 }, Vec2f { x: 3.0f32, y: 4.0f32 });
-        if v.x != 4.0f32 || v.y != 6.0f32 { return 3; }
+        v = c_add_vec2f(Vec2f(x: 1.0f32, y: 2.0f32), Vec2f(x: 3.0f32, y: 4.0f32))
+        if v.x != 4.0f32 or v.y != 6.0f32:
+            return 3
 
-        let p = c_pad16(Padded16 { a: 10i64, b: 3u8 });
-        if p.a != 30i64 || p.b != 10u8 { return 4; }
+        p = c_pad16(Padded16(a: 10i64, b: 3u8))
+        if p.a != 30i64 or p.b != 10u8:
+            return 4
 
-        let b = c_bump_big24(Big24 { a: 1i64, b: 2i64, c: 3u8 });
-        if b.a != 101i64 || b.b != 202i64 || b.c != 8u8 { return 5; }
+        b = c_bump_big24(Big24(a: 1i64, b: 2i64, c: 3u8))
+        if b.a != 101i64 or b.b != 202i64 or b.c != 8u8:
+            return 5
 
-        let si = c_check_si16(SseInt16 { d: 3.0, a: 10, b: 20 });
-        if si.d != 6.0 || si.a != 11 || si.b != 22 { return 6; }
+        si = c_check_si16(SseInt16(d: 3.0, a: 10, b: 20))
+        if si.d != 6.0 or si.a != 11 or si.b != 22:
+            return 6
 
-        let st = c_straddle(1i64, 2i64, 3i64, 4i64, 5i64, IntSse16 { a: 100i64, d: 10.0 }, 6i64);
-        if st != 131i64 { return 7; }
-    }
-    let mut comp = Compact { a: 1u8, b: 99i64, c: 2u8 };
-    comp.c = 7u8;
-    if comp.b != 99i64 || comp.c != 7u8 { return 8; }
-    return 0;
-}
+        st = c_straddle(1i64, 2i64, 3i64, 4i64, 5i64, IntSse16(a: 100i64, d: 10.0), 6i64)
+        if st != 131i64:
+            return 7
+
+    comp = Compact(a: 1u8, b: 99i64, c: 2u8)
+    comp.c = 7u8
+    if comp.b != 99i64 or comp.c != 7u8:
+        return 8
+    return 0
