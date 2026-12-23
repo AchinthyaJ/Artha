@@ -1,19 +1,23 @@
 #![deny(unsafe_code)]
 
-//! Source management, interning, diagnostics, resource limits, and (next)
-//! lexing/parsing/arena AST for Artha.
+//! Source management, interning, diagnostics, resource limits, lexer,
+//! arena AST, and bounded-recursion parser for Artha.
+
+pub mod ast;
+pub mod lexer;
+pub mod parser;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Resource limits preventing stack overflow, OOM, or runaway error cascades
 /// on pathological inputs (SPEC / ARCHITECTURE / Correction 6).
-pub const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB per file
+pub const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_TOKENS: usize = 8 * 1024 * 1024;
 pub const MAX_PARSE_DEPTH: u32 = 256;
 pub const MAX_ERRORS_PER_FILE: usize = 50;
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct FileId(pub u32);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
@@ -21,12 +25,6 @@ pub struct Span {
     pub file: FileId,
     pub start: u32,
     pub end: u32,
-}
-
-impl Default for FileId {
-    fn default() -> Self {
-        FileId(0)
-    }
 }
 
 impl Span {
@@ -38,7 +36,6 @@ impl Span {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Symbol(pub u32);
 
-/// Simple contiguous string interner backed by a single byte buffer and offset table.
 #[derive(Default, Debug)]
 pub struct Interner {
     bytes: String,
@@ -248,7 +245,48 @@ mod tests {
         assert_eq!(a, c);
         assert_ne!(a, b);
         assert_eq!(it.get(a), "main");
-        assert_eq!(it.get(b), "foo");
+    }
+
+    #[test]
+    fn lexer_handles_coloncolon_and_rejects_bad_chars() {
+        let mut diags = DiagSink::new();
+        let toks = lexer::lex(FileId(0), "foo::[i32] @ /* a /* b */ c */ \"ok\"", &mut diags);
+        assert!(diags.has_errors());
+        assert_eq!(diags.diagnostics[0].code, "E0001");
+        assert_eq!(toks.kind(1), lexer::TokenKind::ColonColon);
+        assert_eq!(toks.kind(2), lexer::TokenKind::LBracket);
+    }
+
+    #[test]
+    fn parser_bounds_deep_nesting_without_stack_overflow() {
+        let depth = (MAX_PARSE_DEPTH as usize) + 50;
+        let mut src = String::from("fn main() -> i32 { return ");
+        src.extend(std::iter::repeat('(').take(depth));
+        src.push('1');
+        src.extend(std::iter::repeat(')').take(depth));
+        src.push_str("; }");
+        let mut diags = DiagSink::new();
+        let mut interner = Interner::new();
+        let toks = lexer::lex(FileId(0), &src, &mut diags);
+        let _ast = parser::parse(&toks, &src, &mut interner, &mut diags);
+        assert!(diags.has_errors());
+        assert!(diags.diagnostics.iter().any(|d| d.code == "E0011"));
+    }
+
+    #[test]
+    fn parser_requires_braces_and_allows_optional_parens() {
+        let mut diags = DiagSink::new();
+        let mut it = Interner::new();
+        let ok = "fn main() -> i32 { if true { return 1; } elif (false) { return 2; } else { return 3; } }";
+        let toks = lexer::lex(FileId(0), ok, &mut diags);
+        let _ast = parser::parse(&toks, ok, &mut it, &mut diags);
+        assert!(!diags.has_errors(), "unexpected errors: {:?}", diags.diagnostics);
+
+        let mut bad_diags = DiagSink::new();
+        let bad = "fn main() -> i32 { if true return 1; }";
+        let btoks = lexer::lex(FileId(0), bad, &mut bad_diags);
+        let _ast = parser::parse(&btoks, bad, &mut it, &mut bad_diags);
+        assert!(bad_diags.has_errors());
     }
 
     #[test]

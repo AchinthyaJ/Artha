@@ -1,13 +1,21 @@
 #![deny(unsafe_code)]
 
-//! Semantic analysis: name resolution, type interning/checking, HIR, and
+//! Semantic analysis: type interning, two-pass name resolution, local
+//! bidirectional type checking (`i32` default per ADR-007), HIR lowering, and
 //! MVS Option B safety analysis (ADR-006).
+
+use artha_syntax::ast::*;
+use artha_syntax::{DiagSink, Interner, Span, Symbol};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TypeId(pub u32);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ParamModeFlags(pub u8);
+pub struct FuncId(pub u32);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LocalId(pub u32);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ParamMode {
@@ -16,7 +24,6 @@ pub enum ParamMode {
     Sink,
 }
 
-/// Compact per-type property bitfield enabling O(1) Copy/escape/drop/UnsafeCell checks.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub struct TypeFlags(pub u8);
 
@@ -26,9 +33,1335 @@ impl TypeFlags {
     pub const NEEDS_DROP: u8 = 1 << 2;
     pub const CONTAINS_UNSAFE_CELL: u8 = 1 << 3;
     pub const IS_ZST: u8 = 1 << 4;
-    pub const HAS_INFER: u8 = 1 << 5;
 
     pub const fn has(self, bit: u8) -> bool {
         (self.0 & bit) != 0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TypeKind {
+    Unit,
+    Never,
+    Bool,
+    Char,
+    I8,
+    I16,
+    I32,
+    I64,
+    ISize,
+    U8,
+    U16,
+    U32,
+    U64,
+    USize,
+    F32,
+    F64,
+    RawPtr { mutable: bool, inner: TypeId },
+    Error,
+}
+
+pub struct TypeInterner {
+    kinds: Vec<TypeKind>,
+    flags: Vec<TypeFlags>,
+    map: HashMap<TypeKind, TypeId>,
+}
+
+impl TypeInterner {
+    pub const UNIT: TypeId = TypeId(0);
+    pub const NEVER: TypeId = TypeId(1);
+    pub const BOOL: TypeId = TypeId(2);
+    pub const CHAR: TypeId = TypeId(3);
+    pub const I8: TypeId = TypeId(4);
+    pub const I16: TypeId = TypeId(5);
+    pub const I32: TypeId = TypeId(6);
+    pub const I64: TypeId = TypeId(7);
+    pub const ISIZE: TypeId = TypeId(8);
+    pub const U8: TypeId = TypeId(9);
+    pub const U16: TypeId = TypeId(10);
+    pub const U32: TypeId = TypeId(11);
+    pub const U64: TypeId = TypeId(12);
+    pub const USIZE: TypeId = TypeId(13);
+    pub const F32: TypeId = TypeId(14);
+    pub const F64: TypeId = TypeId(15);
+    pub const ERROR: TypeId = TypeId(16);
+
+    pub fn new() -> Self {
+        let mut ti = TypeInterner {
+            kinds: Vec::new(),
+            flags: Vec::new(),
+            map: HashMap::new(),
+        };
+        let copy = TypeFlags(TypeFlags::IS_COPY);
+        let zst_copy = TypeFlags(TypeFlags::IS_COPY | TypeFlags::IS_ZST);
+        for (k, f) in [
+            (TypeKind::Unit, zst_copy),
+            (TypeKind::Never, zst_copy),
+            (TypeKind::Bool, copy),
+            (TypeKind::Char, copy),
+            (TypeKind::I8, copy),
+            (TypeKind::I16, copy),
+            (TypeKind::I32, copy),
+            (TypeKind::I64, copy),
+            (TypeKind::ISize, copy),
+            (TypeKind::U8, copy),
+            (TypeKind::U16, copy),
+            (TypeKind::U32, copy),
+            (TypeKind::U64, copy),
+            (TypeKind::USize, copy),
+            (TypeKind::F32, copy),
+            (TypeKind::F64, copy),
+            (TypeKind::Error, copy),
+        ] {
+            let id = TypeId(ti.kinds.len() as u32);
+            ti.map.insert(k.clone(), id);
+            ti.kinds.push(k);
+            ti.flags.push(f);
+        }
+        ti
+    }
+
+    pub fn intern(&mut self, kind: TypeKind) -> TypeId {
+        if let Some(&id) = self.map.get(&kind) {
+            return id;
+        }
+        let f = match kind {
+            TypeKind::RawPtr { .. } => TypeFlags(TypeFlags::IS_COPY),
+            _ => TypeFlags::default(),
+        };
+        let id = TypeId(self.kinds.len() as u32);
+        self.map.insert(kind.clone(), id);
+        self.kinds.push(kind);
+        self.flags.push(f);
+        id
+    }
+
+    pub fn kind(&self, id: TypeId) -> &TypeKind {
+        &self.kinds[id.0 as usize]
+    }
+
+    pub fn flags(&self, id: TypeId) -> TypeFlags {
+        self.flags[id.0 as usize]
+    }
+
+    pub fn is_int(&self, id: TypeId) -> bool {
+        matches!(
+            self.kind(id),
+            TypeKind::I8
+                | TypeKind::I16
+                | TypeKind::I32
+                | TypeKind::I64
+                | TypeKind::ISize
+                | TypeKind::U8
+                | TypeKind::U16
+                | TypeKind::U32
+                | TypeKind::U64
+                | TypeKind::USize
+        )
+    }
+
+    pub fn is_signed_int(&self, id: TypeId) -> bool {
+        matches!(
+            self.kind(id),
+            TypeKind::I8 | TypeKind::I16 | TypeKind::I32 | TypeKind::I64 | TypeKind::ISize
+        )
+    }
+
+    pub fn is_float(&self, id: TypeId) -> bool {
+        matches!(self.kind(id), TypeKind::F32 | TypeKind::F64)
+    }
+
+    pub fn by_name(&self, name: &str) -> Option<TypeId> {
+        Some(match name {
+            "()" => Self::UNIT,
+            "bool" => Self::BOOL,
+            "char" => Self::CHAR,
+            "i8" => Self::I8,
+            "i16" => Self::I16,
+            "i32" => Self::I32,
+            "i64" => Self::I64,
+            "isize" => Self::ISIZE,
+            "u8" => Self::U8,
+            "u16" => Self::U16,
+            "u32" => Self::U32,
+            "u64" => Self::U64,
+            "usize" => Self::USIZE,
+            "f32" => Self::F32,
+            "f64" => Self::F64,
+            _ => return None,
+        })
+    }
+
+    pub fn display(&self, id: TypeId) -> String {
+        match self.kind(id) {
+            TypeKind::Unit => "()".into(),
+            TypeKind::Never => "!".into(),
+            TypeKind::Bool => "bool".into(),
+            TypeKind::Char => "char".into(),
+            TypeKind::I8 => "i8".into(),
+            TypeKind::I16 => "i16".into(),
+            TypeKind::I32 => "i32".into(),
+            TypeKind::I64 => "i64".into(),
+            TypeKind::ISize => "isize".into(),
+            TypeKind::U8 => "u8".into(),
+            TypeKind::U16 => "u16".into(),
+            TypeKind::U32 => "u32".into(),
+            TypeKind::U64 => "u64".into(),
+            TypeKind::USize => "usize".into(),
+            TypeKind::F32 => "f32".into(),
+            TypeKind::F64 => "f64".into(),
+            TypeKind::RawPtr { mutable: false, inner } => format!("*const {}", self.display(*inner)),
+            TypeKind::RawPtr { mutable: true, inner } => format!("*mut {}", self.display(*inner)),
+            TypeKind::Error => "<error>".into(),
+        }
+    }
+}
+
+impl Default for TypeInterner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HirParam {
+    pub local: LocalId,
+    pub mode: ParamMode,
+    pub ty: TypeId,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct HirLocal {
+    pub id: LocalId,
+    pub name: Symbol,
+    pub ty: TypeId,
+    pub mutable: bool,
+    pub is_param_inout: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct HirFn {
+    pub id: FuncId,
+    pub name: Symbol,
+    pub name_str: String,
+    pub is_pub: bool,
+    pub is_extern_c: bool,
+    pub no_mangle: bool,
+    pub params: Vec<HirParam>,
+    pub ret: TypeId,
+    pub locals: Vec<HirLocal>,
+    pub body: Option<HirBlock>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct HirBlock {
+    pub stmts: Vec<HirStmt>,
+    pub tail: Option<Box<HirExpr>>,
+    pub ty: TypeId,
+}
+
+#[derive(Clone, Debug)]
+pub enum HirStmt {
+    Let {
+        local: LocalId,
+        init: HirExpr,
+        span: Span,
+    },
+    Assign {
+        local: LocalId,
+        value: HirExpr,
+        span: Span,
+    },
+    Expr(HirExpr),
+    Return(Option<HirExpr>, Span),
+    Break(Span),
+    Continue(Span),
+}
+
+#[derive(Clone, Debug)]
+pub struct HirCallArg {
+    pub mode: ParamMode,
+    pub expr: HirExpr,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct HirExpr {
+    pub kind: HirExprKind,
+    pub ty: TypeId,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum HirExprKind {
+    IntLit(u128),
+    FloatLit(f64),
+    BoolLit(bool),
+    StrLit(Vec<u8>),
+    UnitLit,
+    Local(LocalId),
+    Unary {
+        op: UnaryOp,
+        expr: Box<HirExpr>,
+    },
+    Binary {
+        op: BinOp,
+        lhs: Box<HirExpr>,
+        rhs: Box<HirExpr>,
+    },
+    Cast {
+        expr: Box<HirExpr>,
+        to: TypeId,
+    },
+    Call {
+        callee: FuncId,
+        args: Vec<HirCallArg>,
+    },
+    If {
+        cond: Box<HirExpr>,
+        then_block: HirBlock,
+        else_block: Option<HirBlock>,
+    },
+    While {
+        cond: Box<HirExpr>,
+        body: HirBlock,
+    },
+    Loop {
+        body: HirBlock,
+    },
+    Unsafe {
+        body: HirBlock,
+    },
+    Block(HirBlock),
+    Error,
+}
+
+pub struct HirProgram {
+    pub fns: Vec<HirFn>,
+    pub types: TypeInterner,
+    pub entry_fn: Option<FuncId>,
+}
+
+impl HirProgram {
+    pub fn node_count(&self) -> usize {
+        self.fns.iter().map(|f| f.locals.len() + 1).sum()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FnSig {
+    id: FuncId,
+    is_extern_c: bool,
+    params: Vec<(ParamMode, TypeId)>,
+    ret: TypeId,
+    span: Span,
+}
+
+pub fn analyze(
+    ast: &Ast,
+    interner: &Interner,
+    diags: &mut DiagSink,
+) -> HirProgram {
+    let mut types = TypeInterner::new();
+    let mut fn_map: HashMap<Symbol, FnSig> = HashMap::new();
+    let mut entry_fn = None;
+
+    // Pass 1: collect all top-level function & extern "C" signatures (forward refs allowed).
+    for (idx, decl) in ast.fns.iter().enumerate() {
+        let id = FuncId(idx as u32);
+        if fn_map.contains_key(&decl.name) {
+            diags.error(
+                "E0428",
+                format!("duplicate function definition '{}'", interner.get(decl.name)),
+                decl.span,
+            );
+            continue;
+        }
+        let mut params = Vec::with_capacity(decl.params.len());
+        for p in &decl.params {
+            let mode = match p.mode {
+                ParamPass::Let => ParamMode::Let,
+                ParamPass::Inout => ParamMode::Inout,
+                ParamPass::Sink => ParamMode::Sink,
+            };
+            let ty = resolve_type_ast(ast, p.ty, interner, &mut types, diags);
+            params.push((mode, ty));
+        }
+        let ret = match decl.ret {
+            Some(r) => resolve_type_ast(ast, r, interner, &mut types, diags),
+            None => TypeInterner::UNIT,
+        };
+        if interner.get(decl.name) == "main" {
+            entry_fn = Some(id);
+        }
+        fn_map.insert(
+            decl.name,
+            FnSig {
+                id,
+                is_extern_c: decl.is_extern_c,
+                params,
+                ret,
+                span: decl.span,
+            },
+        );
+    }
+
+    // Pass 2: typecheck, lower to HIR, and run MVS Option B safety checks per function.
+    let mut hir_fns = Vec::with_capacity(ast.fns.len());
+    for (idx, decl) in ast.fns.iter().enumerate() {
+        let id = FuncId(idx as u32);
+        let Some(sig) = fn_map.get(&decl.name).cloned() else {
+            continue;
+        };
+        let mut checker = FnChecker {
+            ast,
+            interner,
+            types: &mut types,
+            fns: &fn_map,
+            diags,
+            ret_ty: sig.ret,
+            locals: Vec::new(),
+            scopes: vec![HashMap::new()],
+            initialized: HashSet::new(),
+            moved: HashSet::new(),
+            in_unsafe: false,
+            loop_depth: 0,
+            temp_counter: 0,
+        };
+        let mut hir_params = Vec::with_capacity(decl.params.len());
+        for (p, (mode, ty)) in decl.params.iter().zip(sig.params.iter()) {
+            let lid = checker.add_local(
+                p.name,
+                *ty,
+                *mode == ParamMode::Inout || *mode == ParamMode::Sink,
+                *mode == ParamMode::Inout,
+                p.span,
+            );
+            checker.initialized.insert(lid);
+            hir_params.push(HirParam {
+                local: lid,
+                mode: *mode,
+                ty: *ty,
+                span: p.span,
+            });
+        }
+
+        let body = decl.body.map(|bid| {
+            let b = checker.check_block(bid, Some(sig.ret));
+            let bty = b.ty;
+            if bty != sig.ret && bty != TypeInterner::NEVER && bty != TypeInterner::ERROR && sig.ret != TypeInterner::ERROR {
+                // Allow implicit () return only if function returns ()
+                if !(sig.ret == TypeInterner::UNIT && b.tail.is_none()) {
+                    checker.diags.error(
+                        "E0308",
+                        format!(
+                            "mismatched return type in '{}': expected {}, found {}",
+                            checker.interner.get(decl.name),
+                            checker.types.display(sig.ret),
+                            checker.types.display(bty)
+                        ),
+                        decl.span,
+                    );
+                }
+            }
+            b
+        });
+
+        let _ = sig.span;
+        hir_fns.push(HirFn {
+            id,
+            name: decl.name,
+            name_str: interner.get(decl.name).to_owned(),
+            is_pub: decl.is_pub,
+            is_extern_c: decl.is_extern_c,
+            no_mangle: decl.no_mangle,
+            params: hir_params,
+            ret: sig.ret,
+            locals: checker.locals,
+            body,
+            span: decl.span,
+        });
+    }
+
+    HirProgram {
+        fns: hir_fns,
+        types,
+        entry_fn,
+    }
+}
+
+fn resolve_type_ast(
+    ast: &Ast,
+    id: TypeAstId,
+    interner: &Interner,
+    types: &mut TypeInterner,
+    diags: &mut DiagSink,
+) -> TypeId {
+    let t = &ast.types[id.0 as usize];
+    match t.kind {
+        TypeAstKind::Unit => TypeInterner::UNIT,
+        TypeAstKind::Never => TypeInterner::NEVER,
+        TypeAstKind::Error => TypeInterner::ERROR,
+        TypeAstKind::Named(sym) => {
+            let name = interner.get(sym);
+            match types.by_name(name) {
+                Some(ty) => ty,
+                None => {
+                    diags.error("E0412", format!("unknown type '{name}'"), t.span);
+                    TypeInterner::ERROR
+                }
+            }
+        }
+        TypeAstKind::RawPtr { mutable, inner } => {
+            let inner_ty = resolve_type_ast(ast, inner, interner, types, diags);
+            types.intern(TypeKind::RawPtr {
+                mutable,
+                inner: inner_ty,
+            })
+        }
+    }
+}
+
+struct FnChecker<'a> {
+    ast: &'a Ast,
+    interner: &'a Interner,
+    types: &'a mut TypeInterner,
+    fns: &'a HashMap<Symbol, FnSig>,
+    diags: &'a mut DiagSink,
+    ret_ty: TypeId,
+    locals: Vec<HirLocal>,
+    scopes: Vec<HashMap<Symbol, LocalId>>,
+    initialized: HashSet<LocalId>,
+    moved: HashSet<LocalId>,
+    in_unsafe: bool,
+    loop_depth: u32,
+    temp_counter: u32,
+}
+
+impl<'a> FnChecker<'a> {
+    fn add_local(
+        &mut self,
+        name: Symbol,
+        ty: TypeId,
+        mutable: bool,
+        is_param_inout: bool,
+        span: Span,
+    ) -> LocalId {
+        let id = LocalId(self.locals.len() as u32);
+        self.locals.push(HirLocal {
+            id,
+            name,
+            ty,
+            mutable,
+            is_param_inout,
+            span,
+        });
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name, id);
+        }
+        id
+    }
+
+    fn lookup_local(&self, name: Symbol) -> Option<LocalId> {
+        for sc in self.scopes.iter().rev() {
+            if let Some(&id) = sc.get(&name) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn check_block(&mut self, bid: BlockId, expected_tail: Option<TypeId>) -> HirBlock {
+        let b = &self.ast.blocks[bid.0 as usize];
+        self.scopes.push(HashMap::new());
+        let mut stmts = Vec::with_capacity(b.stmts.len());
+        let mut diverged = false;
+
+        for &sid in &b.stmts {
+            let st = &self.ast.stmts[sid.0 as usize];
+            match st.kind {
+                StmtKind::Let {
+                    mutable,
+                    name,
+                    ty,
+                    init,
+                } => {
+                    let ann_ty = ty.map(|tid| resolve_type_ast(self.ast, tid, self.interner, self.types, self.diags));
+                    let init_hir = self.check_expr(init, ann_ty);
+                    let final_ty = ann_ty.unwrap_or(init_hir.ty);
+                    self.expect_ty(final_ty, init_hir.ty, init_hir.span);
+                    let lid = self.add_local(name, final_ty, mutable, false, st.span);
+                    self.initialized.insert(lid);
+                    self.moved.remove(&lid);
+                    stmts.push(HirStmt::Let {
+                        local: lid,
+                        init: init_hir,
+                        span: st.span,
+                    });
+                }
+                StmtKind::Assign { target, op, value } => {
+                    let Some(lid) = self.lookup_local(target) else {
+                        self.diags.error(
+                            "E0425",
+                            format!("cannot find variable '{}'", self.interner.get(target)),
+                            st.span,
+                        );
+                        continue;
+                    };
+                    if !self.locals[lid.0 as usize].mutable {
+                        self.diags.error(
+                            "E0384",
+                            format!(
+                                "cannot assign to immutable variable '{}' (declare with `let mut`)",
+                                self.interner.get(target)
+                            ),
+                            st.span,
+                        );
+                    }
+                    let target_ty = self.locals[lid.0 as usize].ty;
+                    // Evaluation order (SPEC §7): rhs evaluated before lhs place update!
+                    let rhs_hir = self.check_expr(value, Some(target_ty));
+                    let final_val = match op {
+                        AssignOp::Assign => {
+                            self.expect_ty(target_ty, rhs_hir.ty, rhs_hir.span);
+                            rhs_hir
+                        }
+                        _ => {
+                            let bin_op = match op {
+                                AssignOp::Add => BinOp::Add,
+                                AssignOp::Sub => BinOp::Sub,
+                                AssignOp::Mul => BinOp::Mul,
+                                AssignOp::Div => BinOp::Div,
+                                AssignOp::Rem => BinOp::Rem,
+                                AssignOp::BitAnd => BinOp::BitAnd,
+                                AssignOp::BitOr => BinOp::BitOr,
+                                AssignOp::BitXor => BinOp::BitXor,
+                                AssignOp::Shl => BinOp::Shl,
+                                AssignOp::Shr => BinOp::Shr,
+                                AssignOp::Assign => unreachable!(),
+                            };
+                            let lhs_hir = HirExpr {
+                                kind: HirExprKind::Local(lid),
+                                ty: target_ty,
+                                span: st.span,
+                            };
+                            self.check_binary_types(bin_op, lhs_hir, rhs_hir, st.span)
+                        }
+                    };
+                    self.initialized.insert(lid);
+                    self.moved.remove(&lid);
+                    stmts.push(HirStmt::Assign {
+                        local: lid,
+                        value: final_val,
+                        span: st.span,
+                    });
+                }
+                StmtKind::Expr(eid) => {
+                    let e = self.check_expr(eid, None);
+                    if e.ty == TypeInterner::NEVER {
+                        diverged = true;
+                    }
+                    stmts.push(HirStmt::Expr(e));
+                }
+                StmtKind::Return(val_opt) => {
+                    let val_hir = val_opt.map(|eid| {
+                        let e = self.check_expr(eid, Some(self.ret_ty));
+                        self.expect_ty(self.ret_ty, e.ty, e.span);
+                        e
+                    });
+                    if val_hir.is_none() && self.ret_ty != TypeInterner::UNIT && self.ret_ty != TypeInterner::ERROR {
+                        self.diags.error(
+                            "E0308",
+                            format!(
+                                "missing return value: expected {}",
+                                self.types.display(self.ret_ty)
+                            ),
+                            st.span,
+                        );
+                    }
+                    diverged = true;
+                    stmts.push(HirStmt::Return(val_hir, st.span));
+                }
+                StmtKind::Break => {
+                    if self.loop_depth == 0 {
+                        self.diags.error("E0268", "`break` outside of loop", st.span);
+                    }
+                    diverged = true;
+                    stmts.push(HirStmt::Break(st.span));
+                }
+                StmtKind::Continue => {
+                    if self.loop_depth == 0 {
+                        self.diags.error("E0268", "`continue` outside of loop", st.span);
+                    }
+                    diverged = true;
+                    stmts.push(HirStmt::Continue(st.span));
+                }
+            }
+        }
+
+        let tail = b.tail.map(|eid| Box::new(self.check_expr(eid, expected_tail)));
+        let ty = if let Some(t) = &tail {
+            t.ty
+        } else if diverged {
+            TypeInterner::NEVER
+        } else {
+            TypeInterner::UNIT
+        };
+
+        self.scopes.pop();
+        HirBlock { stmts, tail, ty }
+    }
+
+    fn check_expr(&mut self, eid: ExprId, expected: Option<TypeId>) -> HirExpr {
+        let e = &self.ast.exprs[eid.0 as usize];
+        let sp = e.span;
+        match &e.kind {
+            ExprKind::IntLit(val, suf) => {
+                // Default unconstrained integer literal is `i32` (ADR-007)!
+                let ty = if let Some(suf_sym) = suf {
+                    let s = self.interner.get(*suf_sym);
+                    match self.types.by_name(s) {
+                        Some(t) if self.types.is_int(t) => t,
+                        _ => {
+                            self.diags
+                                .error("E0308", format!("invalid integer suffix '{s}'"), sp);
+                            TypeInterner::ERROR
+                        }
+                    }
+                } else if let Some(exp) = expected {
+                    if self.types.is_int(exp) {
+                        exp
+                    } else {
+                        TypeInterner::I32
+                    }
+                } else {
+                    TypeInterner::I32
+                };
+                if ty != TypeInterner::ERROR && !int_fits_type(*val, self.types.kind(ty)) {
+                    self.diags.error(
+                        "E0008",
+                        format!("integer literal {val} out of range for {}", self.types.display(ty)),
+                        sp,
+                    );
+                }
+                HirExpr {
+                    kind: HirExprKind::IntLit(*val),
+                    ty,
+                    span: sp,
+                }
+            }
+            ExprKind::FloatLit(val, suf) => {
+                let ty = if let Some(suf_sym) = suf {
+                    match self.interner.get(*suf_sym) {
+                        "f32" => TypeInterner::F32,
+                        "f64" => TypeInterner::F64,
+                        other => {
+                            self.diags
+                                .error("E0308", format!("invalid float suffix '{other}'"), sp);
+                            TypeInterner::ERROR
+                        }
+                    }
+                } else if let Some(exp) = expected {
+                    if self.types.is_float(exp) {
+                        exp
+                    } else {
+                        TypeInterner::F64
+                    }
+                } else {
+                    TypeInterner::F64
+                };
+                HirExpr {
+                    kind: HirExprKind::FloatLit(*val),
+                    ty,
+                    span: sp,
+                }
+            }
+            ExprKind::BoolLit(b) => HirExpr {
+                kind: HirExprKind::BoolLit(*b),
+                ty: TypeInterner::BOOL,
+                span: sp,
+            },
+            ExprKind::StrLit(sym) => {
+                let raw = self.interner.get(*sym);
+                match artha_syntax::lexer::decode_str_literal(raw) {
+                    Ok(bytes) => {
+                        let u8_ptr = self.types.intern(TypeKind::RawPtr {
+                            mutable: false,
+                            inner: TypeInterner::U8,
+                        });
+                        HirExpr {
+                            kind: HirExprKind::StrLit(bytes),
+                            ty: u8_ptr,
+                            span: sp,
+                        }
+                    }
+                    Err(msg) => {
+                        self.diags.error("E0009", msg, sp);
+                        HirExpr {
+                            kind: HirExprKind::Error,
+                            ty: TypeInterner::ERROR,
+                            span: sp,
+                        }
+                    }
+                }
+            }
+            ExprKind::UnitLit => HirExpr {
+                kind: HirExprKind::UnitLit,
+                ty: TypeInterner::UNIT,
+                span: sp,
+            },
+            ExprKind::Ident(sym) => {
+                let Some(lid) = self.lookup_local(*sym) else {
+                    self.diags.error(
+                        "E0425",
+                        format!("cannot find variable '{}'", self.interner.get(*sym)),
+                        sp,
+                    );
+                    return HirExpr {
+                        kind: HirExprKind::Error,
+                        ty: TypeInterner::ERROR,
+                        span: sp,
+                    };
+                };
+                if !self.initialized.contains(&lid) {
+                    self.diags.error(
+                        "E0381",
+                        format!("use of possibly uninitialized variable '{}'", self.interner.get(*sym)),
+                        sp,
+                    );
+                }
+                if self.moved.contains(&lid) {
+                    self.diags.error(
+                        "E0401",
+                        format!("use of moved variable '{}'", self.interner.get(*sym)),
+                        sp,
+                    );
+                }
+                HirExpr {
+                    kind: HirExprKind::Local(lid),
+                    ty: self.locals[lid.0 as usize].ty,
+                    span: sp,
+                }
+            }
+            ExprKind::Unary { op, expr } => {
+                let inner = self.check_expr(*expr, expected);
+                match op {
+                    UnaryOp::Neg => {
+                        if !self.types.is_signed_int(inner.ty)
+                            && !self.types.is_float(inner.ty)
+                            && inner.ty != TypeInterner::ERROR
+                        {
+                            self.diags.error(
+                                "E0600",
+                                format!("cannot apply unary `-` to {}", self.types.display(inner.ty)),
+                                sp,
+                            );
+                        }
+                        let ty = inner.ty;
+                        HirExpr {
+                            kind: HirExprKind::Unary {
+                                op: *op,
+                                expr: Box::new(inner),
+                            },
+                            ty,
+                            span: sp,
+                        }
+                    }
+                    UnaryOp::Not => {
+                        if inner.ty != TypeInterner::BOOL
+                            && !self.types.is_int(inner.ty)
+                            && inner.ty != TypeInterner::ERROR
+                        {
+                            self.diags.error(
+                                "E0600",
+                                format!("cannot apply `!` to {}", self.types.display(inner.ty)),
+                                sp,
+                            );
+                        }
+                        let ty = inner.ty;
+                        HirExpr {
+                            kind: HirExprKind::Unary {
+                                op: *op,
+                                expr: Box::new(inner),
+                            },
+                            ty,
+                            span: sp,
+                        }
+                    }
+                    UnaryOp::Move => {
+                        if let HirExprKind::Local(lid) = inner.kind {
+                            if !self.types.flags(inner.ty).has(TypeFlags::IS_COPY) {
+                                self.moved.insert(lid);
+                            }
+                        }
+                        let ty = inner.ty;
+                        HirExpr {
+                            kind: HirExprKind::Unary {
+                                op: UnaryOp::Move,
+                                expr: Box::new(inner),
+                            },
+                            ty,
+                            span: sp,
+                        }
+                    }
+                }
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let lhs_hint = if matches!(op, BinOp::And | BinOp::Or) {
+                    Some(TypeInterner::BOOL)
+                } else if matches!(
+                    op,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr
+                ) {
+                    expected
+                } else {
+                    None
+                };
+                let l = self.check_expr(*lhs, lhs_hint);
+                let r_hint = if matches!(op, BinOp::And | BinOp::Or) {
+                    Some(TypeInterner::BOOL)
+                } else if self.types.is_int(l.ty) || self.types.is_float(l.ty) {
+                    Some(l.ty)
+                } else {
+                    None
+                };
+                let r = self.check_expr(*rhs, r_hint);
+                self.check_binary_types(*op, l, r, sp)
+            }
+            ExprKind::Cast { expr, ty } => {
+                let inner = self.check_expr(*expr, None);
+                let to = resolve_type_ast(self.ast, *ty, self.interner, self.types, self.diags);
+                let ok = inner.ty == to
+                    || inner.ty == TypeInterner::ERROR
+                    || to == TypeInterner::ERROR
+                    || (self.types.is_int(inner.ty) && self.types.is_int(to))
+                    || (self.types.is_int(inner.ty) && self.types.is_float(to))
+                    || (self.types.is_float(inner.ty) && self.types.is_int(to))
+                    || (self.types.is_float(inner.ty) && self.types.is_float(to))
+                    || (inner.ty == TypeInterner::BOOL && self.types.is_int(to));
+                if !ok {
+                    self.diags.error(
+                        "E0605",
+                        format!(
+                            "invalid cast from {} to {}",
+                            self.types.display(inner.ty),
+                            self.types.display(to)
+                        ),
+                        sp,
+                    );
+                }
+                HirExpr {
+                    kind: HirExprKind::Cast {
+                        expr: Box::new(inner),
+                        to,
+                    },
+                    ty: to,
+                    span: sp,
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                let Some(sig) = self.fns.get(callee).cloned() else {
+                    self.diags.error(
+                        "E0425",
+                        format!("cannot find function '{}'", self.interner.get(*callee)),
+                        sp,
+                    );
+                    return HirExpr {
+                        kind: HirExprKind::Error,
+                        ty: TypeInterner::ERROR,
+                        span: sp,
+                    };
+                };
+                if sig.is_extern_c && !self.in_unsafe {
+                    self.diags.error(
+                        "E0133",
+                        format!(
+                            "call to extern \"C\" function '{}' requires an `unsafe` block",
+                            self.interner.get(*callee)
+                        ),
+                        sp,
+                    );
+                }
+                if args.len() != sig.params.len() {
+                    self.diags.error(
+                        "E0061",
+                        format!(
+                            "function '{}' expects {} argument(s), found {}",
+                            self.interner.get(*callee),
+                            sig.params.len(),
+                            args.len()
+                        ),
+                        sp,
+                    );
+                }
+
+                // Law of Exclusivity check across call arguments (ADR-006)!
+                let mut inout_locals: HashSet<LocalId> = HashSet::new();
+                let mut let_locals: HashSet<LocalId> = HashSet::new();
+                let mut hir_args = Vec::with_capacity(args.len());
+
+                for (i, arg) in args.iter().enumerate() {
+                    let (expected_mode, expected_ty) = sig
+                        .params
+                        .get(i)
+                        .copied()
+                        .unwrap_or((ParamMode::Let, TypeInterner::ERROR));
+                    let actual_mode = match arg.mode {
+                        CallArgMode::Let => ParamMode::Let,
+                        CallArgMode::Inout => ParamMode::Inout,
+                        CallArgMode::Move => ParamMode::Sink,
+                    };
+                    if expected_mode == ParamMode::Inout && actual_mode != ParamMode::Inout {
+                        self.diags.error(
+                            "E0412",
+                            "argument to `inout` parameter requires `inout` at call site",
+                            arg.span,
+                        );
+                    } else if expected_mode != ParamMode::Inout && actual_mode == ParamMode::Inout {
+                        self.diags.error(
+                            "E0412",
+                            "unexpected `inout` for non-`inout` parameter",
+                            arg.span,
+                        );
+                    }
+
+                    let e = self.check_expr(arg.expr, Some(expected_ty));
+                    self.expect_ty(expected_ty, e.ty, arg.span);
+
+                    if expected_mode == ParamMode::Sink
+                        && !self.types.flags(e.ty).has(TypeFlags::IS_COPY)
+                        && matches!(e.kind, HirExprKind::Local(_))
+                        && actual_mode != ParamMode::Sink
+                    {
+                        self.diags.error(
+                            "E0401",
+                            "passing non-Copy variable to `sink` parameter requires explicit `move` (ADR-006)",
+                            arg.span,
+                        );
+                    }
+
+                    if let HirExprKind::Local(lid) = e.kind {
+                        if expected_mode == ParamMode::Inout {
+                            if !self.locals[lid.0 as usize].mutable {
+                                self.diags.error(
+                                    "E0384",
+                                    "cannot pass immutable variable as `inout`",
+                                    arg.span,
+                                );
+                            }
+                            if !inout_locals.insert(lid) || let_locals.contains(&lid) {
+                                self.diags.error(
+                                    "E0412",
+                                    "aliasing violation: overlapping `inout` projection in call (ADR-006)",
+                                    arg.span,
+                                );
+                            }
+                        } else {
+                            if inout_locals.contains(&lid) {
+                                self.diags.error(
+                                    "E0412",
+                                    "aliasing violation: variable already borrowed `inout` in this call (ADR-006)",
+                                    arg.span,
+                                );
+                            }
+                            let_locals.insert(lid);
+                        }
+                        if actual_mode == ParamMode::Sink
+                            && !self.types.flags(e.ty).has(TypeFlags::IS_COPY)
+                        {
+                            self.moved.insert(lid);
+                        }
+                    } else if expected_mode == ParamMode::Inout {
+                        self.diags.error(
+                            "E0412",
+                            "`inout` argument must be a mutable variable place",
+                            arg.span,
+                        );
+                    }
+
+                    hir_args.push(HirCallArg {
+                        mode: expected_mode,
+                        expr: e,
+                        span: arg.span,
+                    });
+                }
+
+                HirExpr {
+                    kind: HirExprKind::Call {
+                        callee: sig.id,
+                        args: hir_args,
+                    },
+                    ty: sig.ret,
+                    span: sp,
+                }
+            }
+            ExprKind::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                let c = self.check_expr(*cond, Some(TypeInterner::BOOL));
+                self.expect_ty(TypeInterner::BOOL, c.ty, c.span);
+                let tb = self.check_block(*then_block, expected);
+                let eb = else_block.map(|b| self.check_block(b, expected.or(Some(tb.ty))));
+                let ty = match &eb {
+                    Some(else_b) => {
+                        if tb.ty == TypeInterner::NEVER {
+                            else_b.ty
+                        } else if else_b.ty == TypeInterner::NEVER {
+                            tb.ty
+                        } else {
+                            self.expect_ty(tb.ty, else_b.ty, sp);
+                            tb.ty
+                        }
+                    }
+                    None => TypeInterner::UNIT,
+                };
+                HirExpr {
+                    kind: HirExprKind::If {
+                        cond: Box::new(c),
+                        then_block: tb,
+                        else_block: eb,
+                    },
+                    ty,
+                    span: sp,
+                }
+            }
+            ExprKind::While { cond, body } => {
+                let c = self.check_expr(*cond, Some(TypeInterner::BOOL));
+                self.expect_ty(TypeInterner::BOOL, c.ty, c.span);
+                self.loop_depth += 1;
+                let b = self.check_block(*body, Some(TypeInterner::UNIT));
+                self.loop_depth -= 1;
+                HirExpr {
+                    kind: HirExprKind::While {
+                        cond: Box::new(c),
+                        body: b,
+                    },
+                    ty: TypeInterner::UNIT,
+                    span: sp,
+                }
+            }
+            ExprKind::Loop { body } => {
+                self.loop_depth += 1;
+                let b = self.check_block(*body, Some(TypeInterner::UNIT));
+                self.loop_depth -= 1;
+                HirExpr {
+                    kind: HirExprKind::Loop { body: b },
+                    ty: TypeInterner::UNIT,
+                    span: sp,
+                }
+            }
+            ExprKind::ForRange {
+                var,
+                start,
+                end,
+                inclusive,
+                body,
+            } => {
+                // Desugar `for v in start..end { body }` into `{ let mut v = start; let __end = end; while v < __end { body; v += 1; } }`
+                let s_expr = self.check_expr(*start, None);
+                let idx_ty = s_expr.ty;
+                let e_expr = self.check_expr(*end, Some(idx_ty));
+                self.expect_ty(idx_ty, e_expr.ty, e_expr.span);
+                if !self.types.is_int(idx_ty) && idx_ty != TypeInterner::ERROR {
+                    self.diags.error(
+                        "E0308",
+                        format!("for-range bounds must be integers, found {}", self.types.display(idx_ty)),
+                        sp,
+                    );
+                }
+
+                self.scopes.push(HashMap::new());
+                let v_lid = self.add_local(*var, idx_ty, true, false, sp);
+                self.initialized.insert(v_lid);
+                self.temp_counter += 1;
+                let end_lid = self.add_local(*var, idx_ty, false, false, sp);
+                // Re-register `var` name to point to loop variable `v_lid`!
+                if let Some(sc) = self.scopes.last_mut() {
+                    sc.insert(*var, v_lid);
+                }
+                self.initialized.insert(end_lid);
+
+                self.loop_depth += 1;
+                let mut loop_body = self.check_block(*body, Some(TypeInterner::UNIT));
+                self.loop_depth -= 1;
+                loop_body.stmts.push(HirStmt::Assign {
+                    local: v_lid,
+                    value: HirExpr {
+                        kind: HirExprKind::Binary {
+                            op: BinOp::Add,
+                            lhs: Box::new(HirExpr {
+                                kind: HirExprKind::Local(v_lid),
+                                ty: idx_ty,
+                                span: sp,
+                            }),
+                            rhs: Box::new(HirExpr {
+                                kind: HirExprKind::IntLit(1),
+                                ty: idx_ty,
+                                span: sp,
+                            }),
+                        },
+                        ty: idx_ty,
+                        span: sp,
+                    },
+                    span: sp,
+                });
+                let cmp_op = if *inclusive { BinOp::Le } else { BinOp::Lt };
+                let cond = HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: cmp_op,
+                        lhs: Box::new(HirExpr {
+                            kind: HirExprKind::Local(v_lid),
+                            ty: idx_ty,
+                            span: sp,
+                        }),
+                        rhs: Box::new(HirExpr {
+                            kind: HirExprKind::Local(end_lid),
+                            ty: idx_ty,
+                            span: sp,
+                        }),
+                    },
+                    ty: TypeInterner::BOOL,
+                    span: sp,
+                };
+                self.scopes.pop();
+                HirExpr {
+                    kind: HirExprKind::Block(HirBlock {
+                        stmts: vec![
+                            HirStmt::Let {
+                                local: v_lid,
+                                init: s_expr,
+                                span: sp,
+                            },
+                            HirStmt::Let {
+                                local: end_lid,
+                                init: e_expr,
+                                span: sp,
+                            },
+                            HirStmt::Expr(HirExpr {
+                                kind: HirExprKind::While {
+                                    cond: Box::new(cond),
+                                    body: loop_body,
+                                },
+                                ty: TypeInterner::UNIT,
+                                span: sp,
+                            }),
+                        ],
+                        tail: None,
+                        ty: TypeInterner::UNIT,
+                    }),
+                    ty: TypeInterner::UNIT,
+                    span: sp,
+                }
+            }
+            ExprKind::Unsafe { body } => {
+                let prev = self.in_unsafe;
+                self.in_unsafe = true;
+                let b = self.check_block(*body, expected);
+                self.in_unsafe = prev;
+                let ty = b.ty;
+                HirExpr {
+                    kind: HirExprKind::Unsafe { body: b },
+                    ty,
+                    span: sp,
+                }
+            }
+            ExprKind::Block(bid) => {
+                let b = self.check_block(*bid, expected);
+                let ty = b.ty;
+                HirExpr {
+                    kind: HirExprKind::Block(b),
+                    ty,
+                    span: sp,
+                }
+            }
+            ExprKind::Error => HirExpr {
+                kind: HirExprKind::Error,
+                ty: TypeInterner::ERROR,
+                span: sp,
+            },
+        }
+    }
+
+    fn check_binary_types(&mut self, op: BinOp, lhs: HirExpr, rhs: HirExpr, sp: Span) -> HirExpr {
+        self.expect_ty(lhs.ty, rhs.ty, rhs.span);
+        let ty = match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                if !self.types.is_int(lhs.ty)
+                    && !self.types.is_float(lhs.ty)
+                    && lhs.ty != TypeInterner::ERROR
+                {
+                    self.diags.error(
+                        "E0369",
+                        format!("binary op {op:?} unsupported for {}", self.types.display(lhs.ty)),
+                        sp,
+                    );
+                }
+                lhs.ty
+            }
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                if !self.types.is_int(lhs.ty) && lhs.ty != TypeInterner::ERROR {
+                    self.diags.error(
+                        "E0369",
+                        format!("bitwise op {op:?} requires integer, found {}", self.types.display(lhs.ty)),
+                        sp,
+                    );
+                }
+                lhs.ty
+            }
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                TypeInterner::BOOL
+            }
+            BinOp::And | BinOp::Or => {
+                self.expect_ty(TypeInterner::BOOL, lhs.ty, lhs.span);
+                TypeInterner::BOOL
+            }
+        };
+        HirExpr {
+            kind: HirExprKind::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            },
+            ty,
+            span: sp,
+        }
+    }
+
+    fn expect_ty(&mut self, expected: TypeId, found: TypeId, sp: Span) {
+        if expected == found
+            || expected == TypeInterner::ERROR
+            || found == TypeInterner::ERROR
+            || found == TypeInterner::NEVER
+        {
+            return;
+        }
+        self.diags.error(
+            "E0308",
+            format!(
+                "mismatched types: expected {}, found {}",
+                self.types.display(expected),
+                self.types.display(found)
+            ),
+            sp,
+        );
+    }
+}
+
+fn int_fits_type(val: u128, kind: &TypeKind) -> bool {
+    match kind {
+        TypeKind::I8 => val <= i8::MAX as u128,
+        TypeKind::I16 => val <= i16::MAX as u128,
+        TypeKind::I32 => val <= i32::MAX as u128,
+        TypeKind::I64 | TypeKind::ISize => val <= i64::MAX as u128,
+        TypeKind::U8 => val <= u8::MAX as u128,
+        TypeKind::U16 => val <= u16::MAX as u128,
+        TypeKind::U32 => val <= u32::MAX as u128,
+        TypeKind::U64 | TypeKind::USize => val <= u64::MAX as u128,
+        _ => true,
     }
 }

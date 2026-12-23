@@ -1,19 +1,235 @@
 #![deny(unsafe_code)]
 
-//! Backend-independent mid-level SSA IR (`AIR`) and codegen boundary (ADR-003, ADR-004).
+//! Backend-independent mid-level SSA IR (`AIR`) with explicit CFG verification
+//! (ADR-003, ADR-004, ADR-006, ADR-012, ADR-014).
+
+pub mod verify;
+
+use artha_sema::{FuncId, HirBlock, HirExpr, HirExprKind, HirFn, HirProgram, HirStmt, LocalId, ParamMode, TypeId, TypeInterner, TypeKind};
+use artha_syntax::ast::{BinOp, UnaryOp};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum UnwindMode {
-    /// Prototype default (`ADR-014`). `Unwind` is reserved for future hosted targets.
+    /// Prototype default (`ADR-014`). `Unwind` reserved for later hosted releases.
     Abort,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum OptLevel {
     Dev,
+    Lean,
     ReleaseO2,
     ReleaseO3,
-    Lean,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OverflowMode {
+    Trap,
+    Wrap,
+}
+
+/// Alias optimization proof attached to an `AIR` parameter (Correction 1).
+/// Backends MUST NOT emit `noalias` or `readonly` unless proven here!
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AliasProof {
+    None,
+    ProvenReadonly,
+    ProvenExclusive,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BlockId(pub u32);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ValueId(pub u32);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AirPhase {
+    PreSsa,
+    Ssa,
+}
+
+#[derive(Clone, Debug)]
+pub struct AirParam {
+    pub local: LocalId,
+    pub ty: TypeId,
+    pub mode: ParamMode,
+    pub alias_proof: AliasProof,
+}
+
+#[derive(Clone, Debug)]
+pub struct AirLocal {
+    pub id: LocalId,
+    pub ty: TypeId,
+    pub is_inout_ptr: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IntCmp {
+    Eq,
+    Ne,
+    SLt,
+    SLe,
+    SGt,
+    SGe,
+    ULt,
+    ULe,
+    UGt,
+    UGe,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FloatCmp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Debug)]
+pub enum InstKind {
+    ConstInt(u64),
+    ConstFloat(u64),
+    ConstBool(bool),
+    ConstUnit,
+    ConstBytes(Vec<u8>),
+    Param(u32),
+
+    LoadLocal(LocalId),
+    StoreLocal(LocalId, ValueId),
+    LocalAddr(LocalId),
+    LoadPtr(ValueId, TypeId),
+
+    Add(ValueId, ValueId, OverflowMode),
+    Sub(ValueId, ValueId, OverflowMode),
+    Mul(ValueId, ValueId, OverflowMode),
+    SDiv(ValueId, ValueId),
+    UDiv(ValueId, ValueId),
+    SRem(ValueId, ValueId),
+    URem(ValueId, ValueId),
+    BitAnd(ValueId, ValueId),
+    BitOr(ValueId, ValueId),
+    BitXor(ValueId, ValueId),
+    Shl(ValueId, ValueId),
+    LShr(ValueId, ValueId),
+    AShr(ValueId, ValueId),
+    Neg(ValueId),
+    Not(ValueId),
+
+    FAdd(ValueId, ValueId),
+    FSub(ValueId, ValueId),
+    FMul(ValueId, ValueId),
+    FDiv(ValueId, ValueId),
+    FNeg(ValueId),
+
+    ICmp(IntCmp, ValueId, ValueId),
+    FCmp(FloatCmp, ValueId, ValueId),
+
+    Trunc(ValueId),
+    ZExt(ValueId),
+    SExt(ValueId),
+    IntToFloat(ValueId, bool /* signed */),
+    FloatToInt(ValueId, bool /* signed */),
+    FloatCast(ValueId),
+
+    Call(FuncId, Vec<ValueId>),
+}
+
+#[derive(Clone, Debug)]
+pub struct InstData {
+    pub kind: InstKind,
+    pub ty: TypeId,
+}
+
+#[derive(Clone, Debug)]
+pub enum Terminator {
+    Jump(BlockId),
+    Branch {
+        cond: ValueId,
+        then_bb: BlockId,
+        else_bb: BlockId,
+    },
+    Return(Option<ValueId>),
+    Trap,
+    Unreachable,
+}
+
+#[derive(Clone, Debug)]
+pub struct BlockData {
+    pub insts: Vec<ValueId>,
+    pub term: Terminator,
+}
+
+#[derive(Clone, Debug)]
+pub struct AirFunction {
+    pub id: FuncId,
+    pub name: String,
+    pub is_pub: bool,
+    pub is_extern_c: bool,
+    pub no_mangle: bool,
+    pub params: Vec<AirParam>,
+    pub ret: TypeId,
+    pub locals: Vec<AirLocal>,
+    pub blocks: Vec<BlockData>,
+    pub insts: Vec<InstData>,
+    pub phase: AirPhase,
+    pub unwind: UnwindMode,
+}
+
+#[derive(Clone, Debug)]
+pub struct AirModule {
+    pub name: String,
+    pub fns: Vec<AirFunction>,
+    pub entry_fn: Option<FuncId>,
+}
+
+impl AirModule {
+    pub fn total_insts(&self) -> usize {
+        self.fns.iter().map(|f| f.insts.len()).sum()
+    }
+
+    pub fn format_text(&self, types: &TypeInterner) -> String {
+        let mut out = String::new();
+        for f in &self.fns {
+            if f.is_extern_c {
+                out.push_str(&format!("extern \"C\" fn @{}(", f.name));
+            } else {
+                out.push_str(&format!("fn @{}(", f.name));
+            }
+            for (i, p) in f.params.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let mode = match p.mode {
+                    ParamMode::Let => "let",
+                    ParamMode::Inout => "inout",
+                    ParamMode::Sink => "sink",
+                };
+                out.push_str(&format!("%p{}: {} [{mode}/{:?}]", i, types.display(p.ty), p.alias_proof));
+            }
+            out.push_str(&format!(") -> {} [{:?}]\n", types.display(f.ret), f.unwind));
+            if f.is_extern_c {
+                continue;
+            }
+            for (bi, b) in f.blocks.iter().enumerate() {
+                out.push_str(&format!("  bb{bi}:\n"));
+                for &vid in &b.insts {
+                    let inst = &f.insts[vid.0 as usize];
+                    out.push_str(&format!(
+                        "    v{}: {} = {:?}\n",
+                        vid.0,
+                        types.display(inst.ty),
+                        inst.kind
+                    ));
+                }
+                out.push_str(&format!("    {:?}\n", b.term));
+            }
+            out.push('\n');
+        }
+        out
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -57,20 +273,488 @@ impl CodegenError {
     }
 }
 
-/// Narrow placeholder container expanded during vertical slice implementation.
-#[derive(Clone, Debug, Default)]
-pub struct AirModule {
-    pub name: String,
-}
-
 pub trait CodegenBackend {
     fn name(&self) -> &'static str;
     fn compile_unit(
         &self,
         unit: &AirModule,
+        types: &TypeInterner,
         target: &TargetSpec,
         opt: OptLevel,
         verify_ir: bool,
         emit_ir_text: bool,
     ) -> Result<ObjectArtifact, CodegenError>;
+}
+
+pub fn lower_hir(module_name: &str, hir: &HirProgram, opt: OptLevel) -> AirModule {
+    let overflow = match opt {
+        OptLevel::Dev => OverflowMode::Trap,
+        OptLevel::Lean | OptLevel::ReleaseO2 | OptLevel::ReleaseO3 => OverflowMode::Wrap,
+    };
+
+    let mut fns = Vec::with_capacity(hir.fns.len());
+    for hf in &hir.fns {
+        fns.push(lower_fn(hf, &hir.types, overflow));
+    }
+    AirModule {
+        name: module_name.to_owned(),
+        fns,
+        entry_fn: hir.entry_fn,
+    }
+}
+
+fn lower_fn(hf: &HirFn, types: &TypeInterner, overflow: OverflowMode) -> AirFunction {
+    let params: Vec<AirParam> = hf
+        .params
+        .iter()
+        .map(|p| AirParam {
+            local: p.local,
+            ty: p.ty,
+            mode: p.mode,
+            // Correction 1: NEVER emit `noalias` or `readonly` blindly from syntax!
+            // Keep conservative `AliasProof::None` until formal exclusivity/escape proof runs.
+            alias_proof: AliasProof::None,
+        })
+        .collect();
+    let locals: Vec<AirLocal> = hf
+        .locals
+        .iter()
+        .map(|l| AirLocal {
+            id: l.id,
+            ty: l.ty,
+            is_inout_ptr: l.is_param_inout,
+        })
+        .collect();
+
+    let mut f = AirFunction {
+        id: hf.id,
+        name: hf.name_str.clone(),
+        is_pub: hf.is_pub,
+        is_extern_c: hf.is_extern_c,
+        no_mangle: hf.no_mangle,
+        params,
+        ret: hf.ret,
+        locals,
+        blocks: Vec::new(),
+        insts: Vec::new(),
+        phase: AirPhase::Ssa,
+        unwind: UnwindMode::Abort,
+    };
+
+    if let Some(body) = &hf.body {
+        let mut lb = FnLower {
+            f: &mut f,
+            types,
+            overflow,
+            cur_bb: BlockId(0),
+            terminated: Vec::new(),
+            loop_stack: Vec::new(),
+        };
+        let entry = lb.new_block();
+        lb.cur_bb = entry;
+        for (i, p) in hf.params.iter().enumerate() {
+            let is_inout = p.mode == ParamMode::Inout;
+            let pv = lb.emit(InstKind::Param(i as u32), p.ty);
+            if !is_inout {
+                lb.emit(InstKind::StoreLocal(p.local, pv), TypeInterner::UNIT);
+            } else {
+                // Inout param IS the caller's pointer; stored directly in its pointer slot by backend.
+                lb.emit(InstKind::StoreLocal(p.local, pv), TypeInterner::UNIT);
+            }
+        }
+        let val = lb.lower_block(body);
+        if !lb.is_terminated(lb.cur_bb) {
+            if hf.ret == TypeInterner::UNIT {
+                lb.set_term(lb.cur_bb, Terminator::Return(None));
+            } else if let Some(v) = val {
+                lb.set_term(lb.cur_bb, Terminator::Return(Some(v)));
+            } else {
+                lb.set_term(lb.cur_bb, Terminator::Unreachable);
+            }
+        }
+    }
+
+    f
+}
+
+struct FnLower<'a> {
+    f: &'a mut AirFunction,
+    types: &'a TypeInterner,
+    overflow: OverflowMode,
+    cur_bb: BlockId,
+    terminated: Vec<bool>,
+    loop_stack: Vec<(BlockId /* continue */, BlockId /* break */)>,
+}
+
+impl<'a> FnLower<'a> {
+    fn new_block(&mut self) -> BlockId {
+        let id = BlockId(self.f.blocks.len() as u32);
+        self.f.blocks.push(BlockData {
+            insts: Vec::new(),
+            term: Terminator::Unreachable,
+        });
+        self.terminated.push(false);
+        id
+    }
+
+    fn emit(&mut self, kind: InstKind, ty: TypeId) -> ValueId {
+        let id = ValueId(self.f.insts.len() as u32);
+        self.f.insts.push(InstData { kind, ty });
+        self.f.blocks[self.cur_bb.0 as usize].insts.push(id);
+        id
+    }
+
+    fn set_term(&mut self, bb: BlockId, term: Terminator) {
+        self.f.blocks[bb.0 as usize].term = term;
+        self.terminated[bb.0 as usize] = true;
+    }
+
+    fn is_terminated(&self, bb: BlockId) -> bool {
+        self.terminated[bb.0 as usize]
+    }
+
+    fn lower_block(&mut self, b: &HirBlock) -> Option<ValueId> {
+        for s in &b.stmts {
+            if self.is_terminated(self.cur_bb) {
+                break;
+            }
+            match s {
+                HirStmt::Let { local, init, .. } | HirStmt::Assign { local, value: init, .. } => {
+                    let v = self.lower_expr(init);
+                    if !self.is_terminated(self.cur_bb) {
+                        self.emit(InstKind::StoreLocal(*local, v), TypeInterner::UNIT);
+                    }
+                }
+                HirStmt::Expr(e) => {
+                    let _ = self.lower_expr(e);
+                }
+                HirStmt::Return(val_opt, _) => {
+                    let v = val_opt.as_ref().map(|e| self.lower_expr(e));
+                    if !self.is_terminated(self.cur_bb) {
+                        self.set_term(self.cur_bb, Terminator::Return(v));
+                    }
+                }
+                HirStmt::Break(_) => {
+                    if let Some(&(_, brk_bb)) = self.loop_stack.last() {
+                        self.set_term(self.cur_bb, Terminator::Jump(brk_bb));
+                    }
+                }
+                HirStmt::Continue(_) => {
+                    if let Some(&(cont_bb, _)) = self.loop_stack.last() {
+                        self.set_term(self.cur_bb, Terminator::Jump(cont_bb));
+                    }
+                }
+            }
+        }
+        if let Some(tail) = &b.tail {
+            if !self.is_terminated(self.cur_bb) {
+                return Some(self.lower_expr(tail));
+            }
+        }
+        None
+    }
+
+    fn lower_expr(&mut self, e: &HirExpr) -> ValueId {
+        match &e.kind {
+            HirExprKind::IntLit(v) => self.emit(InstKind::ConstInt(*v as u64), e.ty),
+            HirExprKind::FloatLit(v) => self.emit(InstKind::ConstFloat(v.to_bits()), e.ty),
+            HirExprKind::BoolLit(b) => self.emit(InstKind::ConstBool(*b), TypeInterner::BOOL),
+            HirExprKind::StrLit(bytes) => self.emit(InstKind::ConstBytes(bytes.clone()), e.ty),
+            HirExprKind::UnitLit => self.emit(InstKind::ConstUnit, TypeInterner::UNIT),
+            HirExprKind::Local(lid) => self.emit(InstKind::LoadLocal(*lid), e.ty),
+            HirExprKind::Unary { op, expr } => {
+                let v = self.lower_expr(expr);
+                match op {
+                    UnaryOp::Neg => {
+                        if self.types.is_float(e.ty) {
+                            self.emit(InstKind::FNeg(v), e.ty)
+                        } else {
+                            self.emit(InstKind::Neg(v), e.ty)
+                        }
+                    }
+                    UnaryOp::Not => self.emit(InstKind::Not(v), e.ty),
+                    UnaryOp::Move => v,
+                }
+            }
+            HirExprKind::Binary { op, lhs, rhs } => {
+                // Short-circuit && and ||
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    let res_local = LocalId(self.f.locals.len() as u32);
+                    self.f.locals.push(AirLocal {
+                        id: res_local,
+                        ty: TypeInterner::BOOL,
+                        is_inout_ptr: false,
+                    });
+                    let lv = self.lower_expr(lhs);
+                    let rhs_bb = self.new_block();
+                    let short_bb = self.new_block();
+                    let merge_bb = self.new_block();
+                    if *op == BinOp::And {
+                        self.set_term(
+                            self.cur_bb,
+                            Terminator::Branch {
+                                cond: lv,
+                                then_bb: rhs_bb,
+                                else_bb: short_bb,
+                            },
+                        );
+                    } else {
+                        self.set_term(
+                            self.cur_bb,
+                            Terminator::Branch {
+                                cond: lv,
+                                then_bb: short_bb,
+                                else_bb: rhs_bb,
+                            },
+                        );
+                    }
+                    self.cur_bb = short_bb;
+                    let sv = self.emit(InstKind::ConstBool(*op == BinOp::Or), TypeInterner::BOOL);
+                    self.emit(InstKind::StoreLocal(res_local, sv), TypeInterner::UNIT);
+                    self.set_term(self.cur_bb, Terminator::Jump(merge_bb));
+
+                    self.cur_bb = rhs_bb;
+                    let rv = self.lower_expr(rhs);
+                    if !self.is_terminated(self.cur_bb) {
+                        self.emit(InstKind::StoreLocal(res_local, rv), TypeInterner::UNIT);
+                        self.set_term(self.cur_bb, Terminator::Jump(merge_bb));
+                    }
+                    self.cur_bb = merge_bb;
+                    return self.emit(InstKind::LoadLocal(res_local), TypeInterner::BOOL);
+                }
+
+                let lv = self.lower_expr(lhs);
+                let rv = self.lower_expr(rhs);
+                let is_fp = self.types.is_float(lhs.ty);
+                let is_signed = self.types.is_signed_int(lhs.ty);
+                match op {
+                    BinOp::Add if is_fp => self.emit(InstKind::FAdd(lv, rv), e.ty),
+                    BinOp::Sub if is_fp => self.emit(InstKind::FSub(lv, rv), e.ty),
+                    BinOp::Mul if is_fp => self.emit(InstKind::FMul(lv, rv), e.ty),
+                    BinOp::Div if is_fp => self.emit(InstKind::FDiv(lv, rv), e.ty),
+                    BinOp::Add => self.emit(InstKind::Add(lv, rv, self.overflow), e.ty),
+                    BinOp::Sub => self.emit(InstKind::Sub(lv, rv, self.overflow), e.ty),
+                    BinOp::Mul => self.emit(InstKind::Mul(lv, rv, self.overflow), e.ty),
+                    BinOp::Div | BinOp::Rem => {
+                        // Safe div/rem by zero check (SPEC §13: never UB!)
+                        let zero = self.emit(InstKind::ConstInt(0), lhs.ty);
+                        let is_zero = self.emit(InstKind::ICmp(IntCmp::Eq, rv, zero), TypeInterner::BOOL);
+                        let trap_bb = self.new_block();
+                        let ok_bb = self.new_block();
+                        self.set_term(
+                            self.cur_bb,
+                            Terminator::Branch {
+                                cond: is_zero,
+                                then_bb: trap_bb,
+                                else_bb: ok_bb,
+                            },
+                        );
+                        self.cur_bb = trap_bb;
+                        self.set_term(self.cur_bb, Terminator::Trap);
+                        self.cur_bb = ok_bb;
+                        match (op, is_signed) {
+                            (BinOp::Div, true) => self.emit(InstKind::SDiv(lv, rv), e.ty),
+                            (BinOp::Div, false) => self.emit(InstKind::UDiv(lv, rv), e.ty),
+                            (BinOp::Rem, true) => self.emit(InstKind::SRem(lv, rv), e.ty),
+                            (BinOp::Rem, false) => self.emit(InstKind::URem(lv, rv), e.ty),
+                            _ => unreachable!(),
+                        }
+                    }
+                    BinOp::BitAnd => self.emit(InstKind::BitAnd(lv, rv), e.ty),
+                    BinOp::BitOr => self.emit(InstKind::BitOr(lv, rv), e.ty),
+                    BinOp::BitXor => self.emit(InstKind::BitXor(lv, rv), e.ty),
+                    BinOp::Shl => self.emit(InstKind::Shl(lv, rv), e.ty),
+                    BinOp::Shr if is_signed => self.emit(InstKind::AShr(lv, rv), e.ty),
+                    BinOp::Shr => self.emit(InstKind::LShr(lv, rv), e.ty),
+                    BinOp::Eq if is_fp => self.emit(InstKind::FCmp(FloatCmp::Eq, lv, rv), e.ty),
+                    BinOp::Ne if is_fp => self.emit(InstKind::FCmp(FloatCmp::Ne, lv, rv), e.ty),
+                    BinOp::Lt if is_fp => self.emit(InstKind::FCmp(FloatCmp::Lt, lv, rv), e.ty),
+                    BinOp::Le if is_fp => self.emit(InstKind::FCmp(FloatCmp::Le, lv, rv), e.ty),
+                    BinOp::Gt if is_fp => self.emit(InstKind::FCmp(FloatCmp::Gt, lv, rv), e.ty),
+                    BinOp::Ge if is_fp => self.emit(InstKind::FCmp(FloatCmp::Ge, lv, rv), e.ty),
+                    BinOp::Eq => self.emit(InstKind::ICmp(IntCmp::Eq, lv, rv), e.ty),
+                    BinOp::Ne => self.emit(InstKind::ICmp(IntCmp::Ne, lv, rv), e.ty),
+                    BinOp::Lt if is_signed => self.emit(InstKind::ICmp(IntCmp::SLt, lv, rv), e.ty),
+                    BinOp::Le if is_signed => self.emit(InstKind::ICmp(IntCmp::SLe, lv, rv), e.ty),
+                    BinOp::Gt if is_signed => self.emit(InstKind::ICmp(IntCmp::SGt, lv, rv), e.ty),
+                    BinOp::Ge if is_signed => self.emit(InstKind::ICmp(IntCmp::SGe, lv, rv), e.ty),
+                    BinOp::Lt => self.emit(InstKind::ICmp(IntCmp::ULt, lv, rv), e.ty),
+                    BinOp::Le => self.emit(InstKind::ICmp(IntCmp::ULe, lv, rv), e.ty),
+                    BinOp::Gt => self.emit(InstKind::ICmp(IntCmp::UGt, lv, rv), e.ty),
+                    BinOp::Ge => self.emit(InstKind::ICmp(IntCmp::UGe, lv, rv), e.ty),
+                    BinOp::And | BinOp::Or => unreachable!(),
+                }
+            }
+            HirExprKind::Cast { expr, to } => {
+                let v = self.lower_expr(expr);
+                let from = expr.ty;
+                if from == *to {
+                    return v;
+                }
+                if self.types.is_int(from) && self.types.is_int(*to) {
+                    let fb = int_bits(self.types.kind(from));
+                    let tb = int_bits(self.types.kind(*to));
+                    if tb < fb {
+                        self.emit(InstKind::Trunc(v), *to)
+                    } else if tb > fb {
+                        if self.types.is_signed_int(from) {
+                            self.emit(InstKind::SExt(v), *to)
+                        } else {
+                            self.emit(InstKind::ZExt(v), *to)
+                        }
+                    } else {
+                        v
+                    }
+                } else if from == TypeInterner::BOOL && self.types.is_int(*to) {
+                    self.emit(InstKind::ZExt(v), *to)
+                } else if self.types.is_int(from) && self.types.is_float(*to) {
+                    self.emit(InstKind::IntToFloat(v, self.types.is_signed_int(from)), *to)
+                } else if self.types.is_float(from) && self.types.is_int(*to) {
+                    self.emit(InstKind::FloatToInt(v, self.types.is_signed_int(*to)), *to)
+                } else if self.types.is_float(from) && self.types.is_float(*to) {
+                    self.emit(InstKind::FloatCast(v), *to)
+                } else {
+                    v
+                }
+            }
+            HirExprKind::Call { callee, args } => {
+                let mut arg_vals = Vec::with_capacity(args.len());
+                for a in args {
+                    if a.mode == ParamMode::Inout {
+                        if let HirExprKind::Local(lid) = a.expr.kind {
+                            let ptr_ty = self.types.kind(a.expr.ty);
+                            let _ = ptr_ty;
+                            // Pass local address; `e.ty` ignored by backend pointer lowering
+                            let addr = self.emit(InstKind::LocalAddr(lid), a.expr.ty);
+                            arg_vals.push(addr);
+                        } else {
+                            arg_vals.push(self.lower_expr(&a.expr));
+                        }
+                    } else {
+                        arg_vals.push(self.lower_expr(&a.expr));
+                    }
+                }
+                self.emit(InstKind::Call(*callee, arg_vals), e.ty)
+            }
+            HirExprKind::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                let cv = self.lower_expr(cond);
+                let then_bb = self.new_block();
+                let else_bb = self.new_block();
+                let merge_bb = self.new_block();
+                let has_val = e.ty != TypeInterner::UNIT && e.ty != TypeInterner::NEVER;
+                let res_local = has_val.then(|| {
+                    let lid = LocalId(self.f.locals.len() as u32);
+                    self.f.locals.push(AirLocal { id: lid, ty: e.ty, is_inout_ptr: false });
+                    lid
+                });
+
+                self.set_term(
+                    self.cur_bb,
+                    Terminator::Branch {
+                        cond: cv,
+                        then_bb,
+                        else_bb,
+                    },
+                );
+
+                self.cur_bb = then_bb;
+                let tv = self.lower_block(then_block);
+                let then_open = !self.is_terminated(self.cur_bb);
+                if then_open {
+                    if let (Some(rl), Some(v)) = (res_local, tv) {
+                        self.emit(InstKind::StoreLocal(rl, v), TypeInterner::UNIT);
+                    }
+                    self.set_term(self.cur_bb, Terminator::Jump(merge_bb));
+                }
+
+                self.cur_bb = else_bb;
+                let else_open = if let Some(eb) = else_block {
+                    let ev = self.lower_block(eb);
+                    let open = !self.is_terminated(self.cur_bb);
+                    if open {
+                        if let (Some(rl), Some(v)) = (res_local, ev) {
+                            self.emit(InstKind::StoreLocal(rl, v), TypeInterner::UNIT);
+                        }
+                        self.set_term(self.cur_bb, Terminator::Jump(merge_bb));
+                    }
+                    open
+                } else {
+                    self.set_term(self.cur_bb, Terminator::Jump(merge_bb));
+                    true
+                };
+
+                self.cur_bb = merge_bb;
+                if !then_open && !else_open {
+                    self.set_term(merge_bb, Terminator::Unreachable);
+                    return self.emit(InstKind::ConstUnit, TypeInterner::UNIT);
+                }
+                if let Some(rl) = res_local {
+                    self.emit(InstKind::LoadLocal(rl), e.ty)
+                } else {
+                    self.emit(InstKind::ConstUnit, TypeInterner::UNIT)
+                }
+            }
+            HirExprKind::While { cond, body } => {
+                let cond_bb = self.new_block();
+                let body_bb = self.new_block();
+                let exit_bb = self.new_block();
+                self.set_term(self.cur_bb, Terminator::Jump(cond_bb));
+
+                self.cur_bb = cond_bb;
+                let cv = self.lower_expr(cond);
+                self.set_term(
+                    self.cur_bb,
+                    Terminator::Branch {
+                        cond: cv,
+                        then_bb: body_bb,
+                        else_bb: exit_bb,
+                    },
+                );
+
+                self.loop_stack.push((cond_bb, exit_bb));
+                self.cur_bb = body_bb;
+                let _ = self.lower_block(body);
+                if !self.is_terminated(self.cur_bb) {
+                    self.set_term(self.cur_bb, Terminator::Jump(cond_bb));
+                }
+                self.loop_stack.pop();
+
+                self.cur_bb = exit_bb;
+                self.emit(InstKind::ConstUnit, TypeInterner::UNIT)
+            }
+            HirExprKind::Loop { body } => {
+                let body_bb = self.new_block();
+                let exit_bb = self.new_block();
+                self.set_term(self.cur_bb, Terminator::Jump(body_bb));
+                self.loop_stack.push((body_bb, exit_bb));
+                self.cur_bb = body_bb;
+                let _ = self.lower_block(body);
+                if !self.is_terminated(self.cur_bb) {
+                    self.set_term(self.cur_bb, Terminator::Jump(body_bb));
+                }
+                self.loop_stack.pop();
+                self.cur_bb = exit_bb;
+                self.emit(InstKind::ConstUnit, TypeInterner::UNIT)
+            }
+            HirExprKind::Unsafe { body } | HirExprKind::Block(body) => {
+                self.lower_block(body)
+                    .unwrap_or_else(|| self.emit(InstKind::ConstUnit, TypeInterner::UNIT))
+            }
+            HirExprKind::Error => self.emit(InstKind::ConstUnit, TypeInterner::UNIT),
+        }
+    }
+}
+
+pub fn int_bits(k: &TypeKind) -> u32 {
+    match k {
+        TypeKind::I8 | TypeKind::U8 => 8,
+        TypeKind::I16 | TypeKind::U16 => 16,
+        TypeKind::I32 | TypeKind::U32 => 32,
+        TypeKind::I64 | TypeKind::U64 | TypeKind::ISize | TypeKind::USize => 64,
+        _ => 0,
+    }
 }

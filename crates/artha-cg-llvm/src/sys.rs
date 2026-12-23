@@ -69,10 +69,30 @@ pub const LLVMCodeGenLevelLess: c_int = 1;
 pub const LLVMCodeGenLevelDefault: c_int = 2;
 pub const LLVMCodeGenLevelAggressive: c_int = 3;
 pub const LLVMRelocDefault: c_int = 0;
-pub const LLVMRelocStatic: c_int = 1;
 pub const LLVMRelocPIC: c_int = 2;
 pub const LLVMCodeModelDefault: c_int = 0;
 pub const LLVMObjectFile: c_int = 1;
+pub const LLVMAttributeFunctionIndex: c_uint = u32::MAX;
+
+// LLVMIntPredicate (verified from /usr/include/llvm-c/Core.h)
+pub const LLVMIntEQ: c_int = 32;
+pub const LLVMIntNE: c_int = 33;
+pub const LLVMIntUGT: c_int = 34;
+pub const LLVMIntUGE: c_int = 35;
+pub const LLVMIntULT: c_int = 36;
+pub const LLVMIntULE: c_int = 37;
+pub const LLVMIntSGT: c_int = 38;
+pub const LLVMIntSGE: c_int = 39;
+pub const LLVMIntSLT: c_int = 40;
+pub const LLVMIntSLE: c_int = 41;
+
+// LLVMRealPredicate (verified from /usr/include/llvm-c/Core.h)
+pub const LLVMRealOEQ: c_int = 1;
+pub const LLVMRealOGT: c_int = 2;
+pub const LLVMRealOGE: c_int = 3;
+pub const LLVMRealOLT: c_int = 4;
+pub const LLVMRealOLE: c_int = 5;
+pub const LLVMRealUNE: c_int = 14;
 
 extern "C" {
     pub fn LLVMContextCreate() -> LLVMContextRef;
@@ -95,8 +115,11 @@ extern "C" {
     pub fn LLVMVoidTypeInContext(c: LLVMContextRef) -> LLVMTypeRef;
     pub fn LLVMInt1TypeInContext(c: LLVMContextRef) -> LLVMTypeRef;
     pub fn LLVMInt8TypeInContext(c: LLVMContextRef) -> LLVMTypeRef;
+    pub fn LLVMInt16TypeInContext(c: LLVMContextRef) -> LLVMTypeRef;
     pub fn LLVMInt32TypeInContext(c: LLVMContextRef) -> LLVMTypeRef;
     pub fn LLVMInt64TypeInContext(c: LLVMContextRef) -> LLVMTypeRef;
+    pub fn LLVMFloatTypeInContext(c: LLVMContextRef) -> LLVMTypeRef;
+    pub fn LLVMDoubleTypeInContext(c: LLVMContextRef) -> LLVMTypeRef;
     pub fn LLVMPointerTypeInContext(c: LLVMContextRef, address_space: c_uint) -> LLVMTypeRef;
     pub fn LLVMFunctionType(
         return_type: LLVMTypeRef,
@@ -110,6 +133,7 @@ extern "C" {
         name: *const c_char,
         function_ty: LLVMTypeRef,
     ) -> LLVMValueRef;
+    pub fn LLVMGetNamedFunction(m: LLVMModuleRef, name: *const c_char) -> LLVMValueRef;
     pub fn LLVMGetParam(fn_val: LLVMValueRef, index: c_uint) -> LLVMValueRef;
     pub fn LLVMAppendBasicBlockInContext(
         c: LLVMContextRef,
@@ -117,18 +141,94 @@ extern "C" {
         name: *const c_char,
     ) -> LLVMBasicBlockRef;
 
+    pub fn LLVMGetEnumAttributeKindForName(name: *const c_char, s_len: usize) -> c_uint;
+    pub fn LLVMCreateEnumAttribute(
+        c: LLVMContextRef,
+        kind_id: c_uint,
+        val: u64,
+    ) -> LLVMAttributeRef;
+    pub fn LLVMAddAttributeAtIndex(f: LLVMValueRef, idx: c_uint, a: LLVMAttributeRef);
+
     pub fn LLVMConstInt(
         int_ty: LLVMTypeRef,
         n: c_ulonglong,
         sign_extend: LLVMBool,
     ) -> LLVMValueRef;
-    pub fn LLVMBuildAdd(
+    pub fn LLVMConstReal(real_ty: LLVMTypeRef, n: f64) -> LLVMValueRef;
+    pub fn LLVMConstStringInContext(
+        c: LLVMContextRef,
+        str_ptr: *const c_char,
+        length: c_uint,
+        dont_null_terminate: LLVMBool,
+    ) -> LLVMValueRef;
+    pub fn LLVMAddGlobal(m: LLVMModuleRef, ty: LLVMTypeRef, name: *const c_char) -> LLVMValueRef;
+    pub fn LLVMSetInitializer(global_var: LLVMValueRef, constant_val: LLVMValueRef);
+    pub fn LLVMSetGlobalConstant(global_var: LLVMValueRef, is_constant: LLVMBool);
+    pub fn LLVMTypeOf(val: LLVMValueRef) -> LLVMTypeRef;
+
+    pub fn LLVMBuildAlloca(b: LLVMBuilderRef, ty: LLVMTypeRef, name: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildLoad2(
         b: LLVMBuilderRef,
-        lhs: LLVMValueRef,
-        rhs: LLVMValueRef,
+        ty: LLVMTypeRef,
+        ptr: LLVMValueRef,
         name: *const c_char,
     ) -> LLVMValueRef;
+    pub fn LLVMBuildStore(b: LLVMBuilderRef, val: LLVMValueRef, ptr: LLVMValueRef) -> LLVMValueRef;
+
+    pub fn LLVMBuildAdd(b: LLVMBuilderRef, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildSub(b: LLVMBuilderRef, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildMul(b: LLVMBuilderRef, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildSDiv(b: LLVMBuilderRef, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildUDiv(b: LLVMBuilderRef, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildSRem(b: LLVMBuilderRef, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildURem(b: LLVMBuilderRef, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildAnd(b: LLVMBuilderRef, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildOr(b: LLVMBuilderRef, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildXor(b: LLVMBuilderRef, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildShl(b: LLVMBuilderRef, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildLShr(b: LLVMBuilderRef, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildAShr(b: LLVMBuilderRef, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildNeg(b: LLVMBuilderRef, v: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildNot(b: LLVMBuilderRef, v: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+
+    pub fn LLVMBuildFAdd(b: LLVMBuilderRef, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildFSub(b: LLVMBuilderRef, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildFMul(b: LLVMBuilderRef, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildFDiv(b: LLVMBuilderRef, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildFNeg(b: LLVMBuilderRef, v: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+
+    pub fn LLVMBuildICmp(b: LLVMBuilderRef, op: c_int, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildFCmp(b: LLVMBuilderRef, op: c_int, l: LLVMValueRef, r: LLVMValueRef, n: *const c_char) -> LLVMValueRef;
+
+    pub fn LLVMBuildTrunc(b: LLVMBuilderRef, v: LLVMValueRef, dest: LLVMTypeRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildZExt(b: LLVMBuilderRef, v: LLVMValueRef, dest: LLVMTypeRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildSExt(b: LLVMBuilderRef, v: LLVMValueRef, dest: LLVMTypeRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildSIToFP(b: LLVMBuilderRef, v: LLVMValueRef, dest: LLVMTypeRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildUIToFP(b: LLVMBuilderRef, v: LLVMValueRef, dest: LLVMTypeRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildFPToSI(b: LLVMBuilderRef, v: LLVMValueRef, dest: LLVMTypeRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildFPToUI(b: LLVMBuilderRef, v: LLVMValueRef, dest: LLVMTypeRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildFPTrunc(b: LLVMBuilderRef, v: LLVMValueRef, dest: LLVMTypeRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildFPExt(b: LLVMBuilderRef, v: LLVMValueRef, dest: LLVMTypeRef, n: *const c_char) -> LLVMValueRef;
+
+    pub fn LLVMBuildCall2(
+        b: LLVMBuilderRef,
+        ty: LLVMTypeRef,
+        f: LLVMValueRef,
+        args: *mut LLVMValueRef,
+        num_args: c_uint,
+        name: *const c_char,
+    ) -> LLVMValueRef;
+
     pub fn LLVMBuildRet(b: LLVMBuilderRef, v: LLVMValueRef) -> LLVMValueRef;
+    pub fn LLVMBuildRetVoid(b: LLVMBuilderRef) -> LLVMValueRef;
+    pub fn LLVMBuildBr(b: LLVMBuilderRef, dest: LLVMBasicBlockRef) -> LLVMValueRef;
+    pub fn LLVMBuildCondBr(
+        b: LLVMBuilderRef,
+        cond: LLVMValueRef,
+        then_bb: LLVMBasicBlockRef,
+        else_bb: LLVMBasicBlockRef,
+    ) -> LLVMValueRef;
+    pub fn LLVMBuildUnreachable(b: LLVMBuilderRef) -> LLVMValueRef;
 
     pub fn LLVMVerifyModule(
         m: LLVMModuleRef,
@@ -187,7 +287,7 @@ static INIT_X86: Once = Once::new();
 
 pub fn init_x86_target() {
     INIT_X86.call_once(|| {
-        // SAFETY: LLVM target registration functions are called once via `Once`.
+        // SAFETY: Called once via `Once` before any target lookup.
         unsafe {
             LLVMInitializeX86TargetInfo();
             LLVMInitializeX86Target();
@@ -197,8 +297,6 @@ pub fn init_x86_target() {
     });
 }
 
-/// SAFETY helper: converts an LLVM-owned NUL-terminated message into a Rust String
-/// and disposes the LLVM allocation.
 unsafe fn take_llvm_message(ptr: *mut c_char) -> String {
     if ptr.is_null() {
         return String::new();
@@ -214,7 +312,7 @@ pub struct LlvmContext {
 
 impl LlvmContext {
     pub fn new() -> Self {
-        // SAFETY: Returns a fresh context owned exclusively by this wrapper.
+        // SAFETY: Exclusively owned context handle.
         let raw = unsafe { LLVMContextCreate() };
         assert!(!raw.is_null(), "LLVMContextCreate returned null");
         LlvmContext { raw }
@@ -229,7 +327,7 @@ impl Default for LlvmContext {
 
 impl Drop for LlvmContext {
     fn drop(&mut self) {
-        // SAFETY: Context is dropped after any child modules/builders created from it.
+        // SAFETY: Dropped after child modules/builders.
         unsafe { LLVMContextDispose(self.raw) };
     }
 }
@@ -241,7 +339,7 @@ pub struct LlvmModule {
 impl LlvmModule {
     pub fn new(ctx: &LlvmContext, name: &str) -> Self {
         let cname = CString::new(name).expect("module name contains NUL");
-        // SAFETY: `ctx.raw` is valid and `cname` is NUL-terminated.
+        // SAFETY: Valid context and NUL-terminated name.
         let raw = unsafe { LLVMModuleCreateWithNameInContext(cname.as_ptr(), ctx.raw) };
         assert!(!raw.is_null(), "LLVMModuleCreateWithNameInContext returned null");
         LlvmModule { raw }
@@ -249,12 +347,11 @@ impl LlvmModule {
 
     pub fn verify(&self) -> Result<(), String> {
         let mut msg: *mut c_char = ptr::null_mut();
-        // SAFETY: `self.raw` is valid; `msg` receives either null or an LLVM-owned string.
+        // SAFETY: Valid module; `msg` owned by LLVM if non-null.
         let failed =
             unsafe { LLVMVerifyModule(self.raw, LLVMVerifierFailureAction_ReturnStatus, &mut msg) };
         if failed != 0 {
-            let err = unsafe { take_llvm_message(msg) };
-            Err(err)
+            Err(unsafe { take_llvm_message(msg) })
         } else {
             if !msg.is_null() {
                 unsafe { LLVMDisposeMessage(msg) };
@@ -264,14 +361,14 @@ impl LlvmModule {
     }
 
     pub fn print_ir(&self) -> String {
-        // SAFETY: `self.raw` is valid and returns an LLVM-owned C string.
+        // SAFETY: Valid module; disposes returned string via LLVMDisposeMessage.
         unsafe { take_llvm_message(LLVMPrintModuleToString(self.raw)) }
     }
 }
 
 impl Drop for LlvmModule {
     fn drop(&mut self) {
-        // SAFETY: Exclusively owned module handle.
+        // SAFETY: Exclusively owned module.
         unsafe { LLVMDisposeModule(self.raw) };
     }
 }
@@ -282,7 +379,7 @@ pub struct LlvmBuilder {
 
 impl LlvmBuilder {
     pub fn new(ctx: &LlvmContext) -> Self {
-        // SAFETY: `ctx.raw` is valid.
+        // SAFETY: Valid context.
         let raw = unsafe { LLVMCreateBuilderInContext(ctx.raw) };
         assert!(!raw.is_null(), "LLVMCreateBuilderInContext returned null");
         LlvmBuilder { raw }
@@ -291,7 +388,7 @@ impl LlvmBuilder {
 
 impl Drop for LlvmBuilder {
     fn drop(&mut self) {
-        // SAFETY: Exclusively owned builder handle.
+        // SAFETY: Exclusively owned builder.
         unsafe { LLVMDisposeBuilder(self.raw) };
     }
 }
@@ -312,18 +409,16 @@ impl LlvmTargetMachine {
         let c_triple = CString::new(triple).map_err(|_| "triple contains NUL")?;
         let c_cpu = CString::new(cpu).map_err(|_| "cpu contains NUL")?;
         let c_feat = CString::new(features).map_err(|_| "features contains NUL")?;
-
         let mut target: LLVMTargetRef = ptr::null_mut();
         let mut err: *mut c_char = ptr::null_mut();
-        // SAFETY: Target registered by `init_x86_target`; pointers valid & NUL-terminated.
+        // SAFETY: Target registered; CStrings valid.
         let failed = unsafe { LLVMGetTargetFromTriple(c_triple.as_ptr(), &mut target, &mut err) };
         if failed != 0 || target.is_null() {
             let msg = unsafe { take_llvm_message(err) };
             return Err(format!("LLVMGetTargetFromTriple('{triple}') failed: {msg}"));
         }
-
         let reloc = if pic { LLVMRelocPIC } else { LLVMRelocDefault };
-        // SAFETY: All pointers valid; `target` came from `LLVMGetTargetFromTriple`.
+        // SAFETY: Valid target and CStrings.
         let raw = unsafe {
             LLVMCreateTargetMachine(
                 target,
@@ -343,7 +438,7 @@ impl LlvmTargetMachine {
 
     pub fn apply_to_module(&self, module: &LlvmModule, triple: &str) -> Result<(), String> {
         let c_triple = CString::new(triple).map_err(|_| "triple contains NUL")?;
-        // SAFETY: Valid handles; layout string disposed via LLVMDisposeMessage.
+        // SAFETY: Valid handles; frees layout string and target data.
         unsafe {
             LLVMSetTarget(module.raw, c_triple.as_ptr());
             let td = LLVMCreateTargetDataLayout(self.raw);
@@ -357,7 +452,7 @@ impl LlvmTargetMachine {
 
     pub fn run_passes(&self, module: &LlvmModule, pipeline: &str) -> Result<(), String> {
         let c_passes = CString::new(pipeline).map_err(|_| "pass pipeline contains NUL")?;
-        // SAFETY: Valid module, target machine, and options; error consumed if non-null.
+        // SAFETY: Valid handles; disposes error message if non-null.
         unsafe {
             let opts = LLVMCreatePassBuilderOptions();
             let err = LLVMRunPasses(module.raw, c_passes.as_ptr(), self.raw, opts);
@@ -375,7 +470,7 @@ impl LlvmTargetMachine {
     pub fn emit_object(&self, module: &LlvmModule) -> Result<Vec<u8>, String> {
         let mut err: *mut c_char = ptr::null_mut();
         let mut buf: LLVMMemoryBufferRef = ptr::null_mut();
-        // SAFETY: Valid handles; copies emitted object bytes before disposing LLVM buffer.
+        // SAFETY: Copies emitted bytes before disposing LLVM memory buffer.
         let failed = unsafe {
             LLVMTargetMachineEmitToMemoryBuffer(
                 self.raw,
@@ -402,7 +497,7 @@ impl LlvmTargetMachine {
 
 impl Drop for LlvmTargetMachine {
     fn drop(&mut self) {
-        // SAFETY: Exclusively owned target machine handle.
+        // SAFETY: Exclusively owned target machine.
         unsafe { LLVMDisposeTargetMachine(self.raw) };
     }
 }

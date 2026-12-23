@@ -15,7 +15,7 @@ Prototype target: **December 29, 2026**. Evaluation target: **January 20, 2027**
 
 ## Status
 
-Core architectural decisions (`ADR-001`–`ADR-012`, `ADR-014`, `ADR-015`) are **`ACCEPTED`** and reflected across all specifications; implementation is underway starting with the workspace, Day-1 `--timings`, and LLVM 23 C API smoke test.
+Core architectural decisions (`ADR-001`–`ADR-012`, `ADR-014`, `ADR-015`) are **`ACCEPTED`**. The **vertical-slice native compiler prototype** is **`IMPLEMENTED`** (all 12 stages, Day-1 `--timings`, bounded parser recursion, LLVM 23.1.5 C API lowering with `LLVMVerifyModule`, `AIR` verifier, `mold 3.0.0` linking, scalar/control-flow/`extern "C"`/`inout` exclusivity, differential parity vs `rustc`). Structs, enums, `match`, generics (`[T]`/`::[T]`), non-escaping views (`Slice`/`MutSlice`/`Str`), and full `std` remain in progress.
 
 ## Documentation Index
 

@@ -1,0 +1,244 @@
+//! Arena-backed AST (ADR-005, ADR-006, ADR-007).
+
+use crate::{Span, Symbol};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ExprId(pub u32);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StmtId(pub u32);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BlockId(pub u32);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TypeAstId(pub u32);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ParamPass {
+    Let,
+    Inout,
+    Sink,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CallArgMode {
+    Let,
+    Inout,
+    Move,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+    Move,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AssignOp {
+    Assign,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+}
+
+#[derive(Clone, Debug)]
+pub struct TypeAst {
+    pub kind: TypeAstKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum TypeAstKind {
+    Named(Symbol),
+    Unit,
+    Never,
+    RawPtr { mutable: bool, inner: TypeAstId },
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParamAst {
+    pub mode: ParamPass,
+    pub name: Symbol,
+    pub ty: TypeAstId,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct FnDecl {
+    pub is_pub: bool,
+    pub is_extern_c: bool,
+    pub no_mangle: bool,
+    pub name: Symbol,
+    pub params: Vec<ParamAst>,
+    pub ret: Option<TypeAstId>,
+    pub body: Option<BlockId>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct BlockAst {
+    pub stmts: Vec<StmtId>,
+    pub tail: Option<ExprId>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct StmtAst {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum StmtKind {
+    Let {
+        mutable: bool,
+        name: Symbol,
+        ty: Option<TypeAstId>,
+        init: ExprId,
+    },
+    Assign {
+        target: Symbol,
+        op: AssignOp,
+        value: ExprId,
+    },
+    Expr(ExprId),
+    Return(Option<ExprId>),
+    Break,
+    Continue,
+}
+
+#[derive(Clone, Debug)]
+pub struct CallArg {
+    pub mode: CallArgMode,
+    pub expr: ExprId,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExprAst {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    IntLit(u128, Option<Symbol>),
+    FloatLit(f64, Option<Symbol>),
+    BoolLit(bool),
+    StrLit(Symbol), // raw decoded or literal text symbol (stored verbatim, decoded in sema/lower)
+    UnitLit,
+    Ident(Symbol),
+    Unary {
+        op: UnaryOp,
+        expr: ExprId,
+    },
+    Binary {
+        op: BinOp,
+        lhs: ExprId,
+        rhs: ExprId,
+    },
+    Cast {
+        expr: ExprId,
+        ty: TypeAstId,
+    },
+    Call {
+        callee: Symbol,
+        args: Vec<CallArg>,
+    },
+    If {
+        cond: ExprId,
+        then_block: BlockId,
+        else_block: Option<BlockId>,
+        // For `elif`, parser desugars into `else_block` holding a nested `If` expr.
+    },
+    While {
+        cond: ExprId,
+        body: BlockId,
+    },
+    Loop {
+        body: BlockId,
+    },
+    ForRange {
+        var: Symbol,
+        start: ExprId,
+        end: ExprId,
+        inclusive: bool,
+        body: BlockId,
+    },
+    Unsafe {
+        body: BlockId,
+    },
+    Block(BlockId),
+    Error,
+}
+
+#[derive(Debug, Default)]
+pub struct Ast {
+    pub fns: Vec<FnDecl>,
+    pub blocks: Vec<BlockAst>,
+    pub stmts: Vec<StmtAst>,
+    pub exprs: Vec<ExprAst>,
+    pub types: Vec<TypeAst>,
+}
+
+impl Ast {
+    pub fn add_expr(&mut self, kind: ExprKind, span: Span) -> ExprId {
+        let id = ExprId(self.exprs.len() as u32);
+        self.exprs.push(ExprAst { kind, span });
+        id
+    }
+
+    pub fn add_stmt(&mut self, kind: StmtKind, span: Span) -> StmtId {
+        let id = StmtId(self.stmts.len() as u32);
+        self.stmts.push(StmtAst { kind, span });
+        id
+    }
+
+    pub fn add_block(&mut self, block: BlockAst) -> BlockId {
+        let id = BlockId(self.blocks.len() as u32);
+        self.blocks.push(block);
+        id
+    }
+
+    pub fn add_type(&mut self, kind: TypeAstKind, span: Span) -> TypeAstId {
+        let id = TypeAstId(self.types.len() as u32);
+        self.types.push(TypeAst { kind, span });
+        id
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.fns.len() + self.blocks.len() + self.stmts.len() + self.exprs.len() + self.types.len()
+    }
+}
