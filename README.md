@@ -28,9 +28,19 @@ Core architectural decisions (`ADR-001`–`ADR-006`, `ADR-008`–`ADR-012`, `ADR
 - Inherent `impl` blocks (`self`/`inout self`/`sink self`, `Self`, associated `Type.new`), deterministic `Drop` (reverse declaration order, nested struct fields, `bool` drop flags for conditional moves & loops, `E0040`/`E0185`/`E0099`), and explicit `move` enforcement on non-`Copy` values (`E0401`).
 - Demand-driven, canonical-deduplicated generics (`[T]`, `::[T]`, `impl[T]`, `MAX_MONO_DEPTH = 128` / `E0275`, `E0107`, `mono_raw`/`mono_dedup` counters), `size_of::[T]()` / `align_of::[T]()`, and call-site `byval`/`sret` + zero-init `MakeEnum` soundness fixes (supports heap-backed `Box[T]`, `Vec[T]`, `Option[T]`).
 - Multi-file `import` (`Ast::merge_from`, canonical-path circular dedup, matching `extern "C"` dedup, `E0030`/`E0428`) and minimal pure-Artha `stdlib/` (`core/option`, `alloc/box`, `alloc/vec`, `std/time`).
-- Dual-track benchmark harness (`benchmarks/run.py`, `benchmarks/gen_multimod.py`, workloads `b1_nbody_primes`, `b6_datastructs`, `b9_voxel_bench`, `b2_10k`) with SHA-256 parity and LLVM 23.1.5 vs 22.1.8 disclosure; entry-block `alloca` hoisting, exact `eb_ty` zero-init, zero-copy `LoadLocalElem`, and `InsertValue` `MakeStruct` (30/30 tests green).
+- Dual-track benchmark harness (`benchmarks/run.py`, `benchmarks/gen_multimod.py`, workloads `b1_nbody_primes`, `b6_datastructs`, `b9_voxel_bench`, `b2_10k`, `b2_50k`) with SHA-256 parity and LLVM 23.1.5 vs 22.1.8 disclosure; entry-block `alloca` hoisting, exact `eb_ty` zero-init, zero-copy `LoadLocalElem`, and `InsertValue` `MakeStruct`.
+- Parallel multi-CGU LLVM 23 codegen (`std::thread::scope`, up to 12 logical CPUs, `--cgu=<n>`, internal linkage `.str.*`, lazy per-CGU callee declarations, `ARTHA_CG_TIMING=1` sub-stage timers; **31/31 tests green, zero warnings**).
 
-*Still unimplemented (`PROPOSED`/`DEFERRED`):* parallel multi-CGU codegen (currently single-threaded LLVM 23 is 96.9% of `b2_10k` compile time), `interface` bounds, `Send`/`Sync` + threads, `HashMap`/FS/net, incremental caching, `AIR` optimizations, and workloads B3/B4/B5/B7/B8.
+### Measured Baseline Snapshot (i7-10850H 6C/12T, `powersave`, `o3` parity; Artha LLVM 23.1.5 vs `rustc 1.98.1` LLVM 22.1.8)
+- `b1_nbody_primes`: compile `216.0 ms` (`1.59×` vs Track B / `2.17×` vs Track A); runtime `115.2 ms` (`0.977×` vs Track B / `1.058×` vs Track A)
+- `b6_datastructs`: compile `294.7 ms` (`1.19×` / `1.68×`); runtime `16.2 ms` (`0.921×` / `0.912×`)
+- `b9_voxel_bench`: compile `173.4 ms` (`1.75×` / `2.42×`); runtime `8.7 ms` (`0.835×` / `0.918×`)
+- `b2_10k` (11.4 KLOC): compile `1,043.2 ms` (`2.23×` / `2.68×`); runtime `2.0 ms` (`0.784×`)
+- `b2_50k` (57.0 KLOC): compile `4,953.9 ms` (`2.22×` / `3.33×` vs Cargo `16.5 s`, frontend `361 ms`, LLVM `4,334 ms`, RSS `292 MiB`); runtime `2.4 ms` (`0.793×`)
+
+*Note:* The 4× clean-release compile target is **not yet met** at `o3` (currently `2.22×` Track B / `3.33×` Track A on `b2_50k`); `--opt=lean` compiles `5.08×`/`5.92×` faster on `b2_50k` but is **not** runtime-equivalent on loops (`3.44×` slower on `b9_voxel_bench`).
+
+*Still unimplemented (`PROPOSED`/`DEFERRED`):* `AIR` optimization passes & custom `O3`-parity LLVM pass tuning, incremental module/CGU `.o` cache, `interface` bounds, `Send`/`Sync` + threads, `HashMap`/FS/net, and workloads B3/B4/B5/B7/B8.
 
 ## Documentation Index
 

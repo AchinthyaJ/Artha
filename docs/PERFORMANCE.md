@@ -1,6 +1,6 @@
 # Compiler Performance Engineering (`PERFORMANCE.md`)
 
-> **Status:** `ACCEPTED` methodology and engineering rules (`ADR-004`, `ADR-012`, `ADR-015`). Per-stage `--timings` infrastructure ships from **Day 1**; numeric stage budgets remain **provisional targets** (`PROPOSED`) until measured.
+> **Status:** `ACCEPTED` methodology and engineering rules (`ADR-004`, `ADR-012`, `ADR-015`). Day-1 `--timings` and parallel multi-CGU codegen (`std::thread::scope`, up to 12 threads, `--cgu=<n>`) are **`IMPLEMENTED`**; measured `b2_50k` (`57,005` LOC, `o3`) baseline (2026-12-23, Artha LLVM 23.1.5 vs `rustc 1.98.1` LLVM 22.1.8): frontend `361.2 ms` (7.3%), parallel LLVM `4,333.9 ms` (87.5%), `mold` link `69.4 ms` (1.4%), total `4,953.9 ms` (`2.22×` Track B / `3.33×` Track A, RSS `292 MiB`). Remaining numeric budgets stay **`PROPOSED`**.
 > Cross-references: [ARCHITECTURE.md](ARCHITECTURE.md), [CODEGEN.md](CODEGEN.md), [BENCHMARKS.md](BENCHMARKS.md), [DECISIONS.md](DECISIONS.md).
 
 ---

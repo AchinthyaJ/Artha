@@ -11,7 +11,7 @@ fn main() {
         println!(
             "arthac 0.2.0-dev (LLVM 23.1.5 C API backend)\n\
              Usage: arthac <file.artha> [-o <out>] [--opt=dev|lean|o2|o3] [--target-cpu=<cpu>]\n\
-                           [--verify-ir] [--emit-air] [--emit-llvm] [--timings] [--timings-json] [--run]\n\
+                           [--cgu=<n>] [--verify-ir] [--emit-air] [--emit-llvm] [--timings] [--timings-json] [--run]\n\
                     arthac --smoke-llvm [--timings|--timings-json]\n\
                     arthac --version"
         );
@@ -69,6 +69,15 @@ fn main() {
             }
             s if s.starts_with("--target-cpu=") => {
                 target_cpu = s["--target-cpu=".len()..].to_owned();
+            }
+            s if s.starts_with("--cgu=") => {
+                match s["--cgu=".len()..].parse::<usize>() {
+                    Ok(n) => std::env::set_var("ARTHA_CGU", n.to_string()),
+                    Err(_) => {
+                        eprintln!("error: invalid --cgu value '{s}'");
+                        std::process::exit(2);
+                    }
+                }
             }
             s if s.starts_with('-') => {
                 eprintln!("error: unknown flag '{s}'");

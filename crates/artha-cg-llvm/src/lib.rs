@@ -238,6 +238,7 @@ fn lower_module(
     structs: &[StructDef],
     enums: &[EnumDef],
     layouts: &mut LayoutCache,
+    defined_range: Option<std::ops::Range<usize>>,
 ) {
     let empty = CString::new("").unwrap();
 
@@ -262,8 +263,29 @@ fn lower_module(
 
         let mut fn_vals: HashMap<FuncId, (sys::LLVMValueRef, sys::LLVMTypeRef, FnAbi)> = HashMap::new();
 
-        // Pass 1: declare all functions using exact SysV AMD64 coerced signatures.
+        // Only declare functions defined in or called by this CGU (avoids O(N * CGUs) dead decls!).
+        let needed_fns: Option<std::collections::HashSet<FuncId>> = defined_range.as_ref().map(|range| {
+            let mut set = std::collections::HashSet::new();
+            for (fn_idx, f) in unit.fns.iter().enumerate() {
+                if !f.is_extern_c && range.contains(&fn_idx) {
+                    set.insert(f.id);
+                    for inst in &f.insts {
+                        if let InstKind::Call(callee, _) = inst.kind {
+                            set.insert(callee);
+                        }
+                    }
+                }
+            }
+            set
+        });
+
+        // Pass 1: declare needed functions using exact SysV AMD64 coerced signatures.
         for f in &unit.fns {
+            if let Some(ref need) = needed_fns {
+                if !need.contains(&f.id) {
+                    continue;
+                }
+            }
             let p_pairs: Vec<(TypeId, bool)> = f
                 .params
                 .iter()
@@ -379,11 +401,17 @@ fn lower_module(
             let glob = sys::LLVMAddGlobal(module.raw, sys::LLVMTypeOf(cstr), gname.as_ptr());
             sys::LLVMSetInitializer(glob, cstr);
             sys::LLVMSetGlobalConstant(glob, 1);
+            sys::LLVMSetLinkage(glob, sys::LLVMInternalLinkage);
             glob
         };
-        for f in &unit.fns {
+        for (fn_idx, f) in unit.fns.iter().enumerate() {
             if f.is_extern_c {
                 continue;
+            }
+            if let Some(ref range) = defined_range {
+                if !range.contains(&fn_idx) {
+                    continue;
+                }
             }
             let (fn_val, _, abi) = fn_vals[&f.id].clone();
             let mut bbs = Vec::with_capacity(f.blocks.len());
@@ -1135,6 +1163,144 @@ fn lower_module(
     }
 }
 
+impl LlvmBackend {
+    pub fn compile_unit_cgus(
+        &self,
+        unit: &AirModule,
+        types: &TypeInterner,
+        structs: &[StructDef],
+        enums: &[EnumDef],
+        target: &TargetSpec,
+        opt: OptLevel,
+        cgu_count: usize,
+        verify_ir: bool,
+        emit_ir_text: bool,
+    ) -> Result<(Vec<Vec<u8>>, Option<String>), CodegenError> {
+        let n_fns = unit.fns.len();
+        let n_def = unit.fns.iter().filter(|f| !f.is_extern_c).count();
+        let k = if cgu_count == 0 {
+            if emit_ir_text || n_def < 32 {
+                1
+            } else {
+                let cpus = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .clamp(1, 12);
+                cpus.min((n_def + 15) / 16).max(1)
+            }
+        } else {
+            cgu_count.max(1).min(n_def.max(1))
+        };
+
+        let compile_slice = |cgu_idx: usize, range: Option<std::ops::Range<usize>>| -> Result<(Vec<u8>, Option<String>), CodegenError> {
+            let t0 = std::time::Instant::now();
+            let ctx = sys::LlvmContext::new();
+            let mod_name = if k == 1 {
+                unit.name.clone()
+            } else {
+                format!("{}_cgu{cgu_idx}", unit.name)
+            };
+            let module = sys::LlvmModule::new(&ctx, &mod_name);
+            let builder = sys::LlvmBuilder::new(&ctx);
+            let cg_level = match opt {
+                OptLevel::Dev => sys::LLVMCodeGenLevelNone,
+                OptLevel::Lean | OptLevel::ReleaseO2 => sys::LLVMCodeGenLevelDefault,
+                OptLevel::ReleaseO3 => sys::LLVMCodeGenLevelAggressive,
+            };
+            let tm = sys::LlvmTargetMachine::new(
+                &target.triple,
+                &target.cpu,
+                &target.features,
+                cg_level,
+                target.pic,
+            )
+            .map_err(CodegenError::new)?;
+            tm.apply_to_module(&module, &target.triple)
+                .map_err(CodegenError::new)?;
+
+            let mut local_layouts = LayoutCache::new();
+            lower_module(&ctx, &module, &builder, unit, types, structs, enums, &mut local_layouts, range);
+            let t_lower = t0.elapsed();
+
+            if verify_ir || cfg!(debug_assertions) {
+                module.verify().map_err(|e| {
+                    CodegenError::new(format!("LLVMVerifyModule failed: {e}\n{}", module.print_ir()))
+                })?;
+            }
+            let t_verify = t0.elapsed();
+
+            let passes = match opt {
+                OptLevel::Dev => "default<O0>",
+                OptLevel::Lean => "function(mem2reg,instcombine,simplifycfg,gvn,dce)",
+                OptLevel::ReleaseO2 => "default<O2>",
+                OptLevel::ReleaseO3 => "default<O3>",
+            };
+            tm.run_passes(&module, passes).map_err(CodegenError::new)?;
+            let t_passes = t0.elapsed();
+
+            let llvm_ir_text = emit_ir_text.then(|| module.print_ir());
+            let bytes = tm.emit_object(&module).map_err(CodegenError::new)?;
+            let t_emit = t0.elapsed();
+
+            if std::env::var_os("ARTHA_CG_TIMING").is_some() {
+                eprintln!(
+                    "[cg cgu={cgu_idx}/{k}] lower={:.1}ms verify={:.1}ms passes={:.1}ms emit={:.1}ms obj={}B",
+                    t_lower.as_secs_f64() * 1000.0,
+                    (t_verify - t_lower).as_secs_f64() * 1000.0,
+                    (t_passes - t_verify).as_secs_f64() * 1000.0,
+                    (t_emit - t_passes).as_secs_f64() * 1000.0,
+                    bytes.len()
+                );
+            }
+            Ok((bytes, llvm_ir_text))
+        };
+
+        if k == 1 {
+            let (bytes, ir) = compile_slice(0, None)?;
+            return Ok((vec![bytes], ir));
+        }
+
+        // Split defined functions into contiguous ranges to preserve intra-module inlining locality.
+        let def_indices: Vec<usize> = unit
+            .fns
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !f.is_extern_c)
+            .map(|(i, _)| i)
+            .collect();
+        let chunk = (def_indices.len() + k - 1) / k;
+        let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(k);
+        for c in def_indices.chunks(chunk) {
+            let start = *c.first().unwrap();
+            let end = (*c.last().unwrap() + 1).min(n_fns);
+            ranges.push(start..end);
+        }
+
+        let results: Vec<Result<(Vec<u8>, Option<String>), CodegenError>> = std::thread::scope(|s| {
+            let handles: Vec<_> = ranges
+                .into_iter()
+                .enumerate()
+                .map(|(ci, r)| s.spawn(move || compile_slice(ci, Some(r))))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err(CodegenError::new("LLVM CGU thread panicked"))))
+                .collect()
+        });
+
+        let mut objs = Vec::with_capacity(results.len());
+        let mut merged_ir = if emit_ir_text { Some(String::new()) } else { None };
+        for res in results {
+            let (b, ir) = res?;
+            objs.push(b);
+            if let (Some(dst), Some(src)) = (&mut merged_ir, ir) {
+                dst.push_str(&src);
+            }
+        }
+        Ok((objs, merged_ir))
+    }
+}
+
 impl CodegenBackend for LlvmBackend {
     fn name(&self) -> &'static str {
         "llvm-23-c-api"
@@ -1152,45 +1318,12 @@ impl CodegenBackend for LlvmBackend {
         verify_ir: bool,
         emit_ir_text: bool,
     ) -> Result<ObjectArtifact, CodegenError> {
-        let ctx = sys::LlvmContext::new();
-        let module = sys::LlvmModule::new(&ctx, &unit.name);
-        let builder = sys::LlvmBuilder::new(&ctx);
-        let cg_level = match opt {
-            OptLevel::Dev => sys::LLVMCodeGenLevelNone,
-            OptLevel::Lean | OptLevel::ReleaseO2 => sys::LLVMCodeGenLevelDefault,
-            OptLevel::ReleaseO3 => sys::LLVMCodeGenLevelAggressive,
-        };
-        let tm = sys::LlvmTargetMachine::new(
-            &target.triple,
-            &target.cpu,
-            &target.features,
-            cg_level,
-            target.pic,
-        )
-        .map_err(CodegenError::new)?;
-        tm.apply_to_module(&module, &target.triple)
-            .map_err(CodegenError::new)?;
-
-        lower_module(&ctx, &module, &builder, unit, types, structs, enums, layouts);
-
-        if verify_ir || cfg!(debug_assertions) {
-            module.verify().map_err(|e| {
-                CodegenError::new(format!("LLVMVerifyModule failed: {e}\n{}", module.print_ir()))
-            })?;
-        }
-
-        let passes = match opt {
-            OptLevel::Dev => "default<O0>",
-            OptLevel::Lean => "function(mem2reg,instcombine,simplifycfg,gvn,dce)",
-            OptLevel::ReleaseO2 => "default<O2>",
-            OptLevel::ReleaseO3 => "default<O3>",
-        };
-        tm.run_passes(&module, passes).map_err(CodegenError::new)?;
-
-        let llvm_ir_text = emit_ir_text.then(|| module.print_ir());
-        let bytes = tm.emit_object(&module).map_err(CodegenError::new)?;
+        let _ = layouts;
+        let (mut objs, llvm_ir_text) = self.compile_unit_cgus(
+            unit, types, structs, enums, target, opt, 1, verify_ir, emit_ir_text,
+        )?;
         Ok(ObjectArtifact {
-            bytes,
+            bytes: objs.pop().unwrap_or_default(),
             backend_name: self.name(),
             llvm_ir_text,
         })

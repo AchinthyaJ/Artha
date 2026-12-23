@@ -7,7 +7,7 @@ pub mod timings;
 
 use artha_cg_llvm::LlvmBackend;
 pub use artha_ir::OptLevel;
-use artha_ir::{CodegenBackend, TargetSpec};
+use artha_ir::TargetSpec;
 use artha_syntax::{DiagSink, Interner, SourceMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -64,7 +64,7 @@ pub fn compile_file(opts: &CompileOptions, timings: &mut Timings) -> Result<Comp
     }
 
     // Stage 5, 6, 7, 8: Resolve + Typecheck + HIR + MVS checks
-    let mut hir = timings.measure("5_8_sema_hir_mvs", || {
+    let hir = timings.measure("5_8_sema_hir_mvs", || {
         artha_sema::analyze(&ast, &mut interner, &mut diags)
     });
     timings.counters.hir_nodes = hir.node_count();
@@ -99,43 +99,57 @@ pub fn compile_file(opts: &CompileOptions, timings: &mut Timings) -> Result<Comp
 
     let air_text = opts.emit_air.then(|| air.format_text(&hir.types));
 
-    // Stage 10 & 11: LLVM 23 passes + ELF64 .o codegen
+    // Stage 10 & 11: LLVM 23 passes + parallel multi-CGU ELF64 .o codegen
     let mut target = TargetSpec::host_x86_64_linux();
     target.cpu = opts.target_cpu.clone();
     let backend = LlvmBackend::new();
-    let artifact = timings
+    let requested_cgu = if opts.emit_obj {
+        1
+    } else {
+        std::env::var("ARTHA_CGU")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0)
+    };
+    let (obj_buffers, llvm_ir_text) = timings
         .measure("10_11_llvm_codegen", || {
-            backend.compile_unit(
+            backend.compile_unit_cgus(
                 &air,
                 &hir.types,
                 &hir.structs,
                 &hir.enums,
-                &mut hir.layouts,
                 &target,
                 opts.opt,
+                requested_cgu,
                 opts.verify_ir,
                 opts.emit_llvm,
             )
         })
         .map_err(|e| e.message)?;
-    timings.counters.object_bytes = artifact.bytes.len();
+    timings.counters.object_bytes = obj_buffers.iter().map(|b| b.len()).sum();
 
     if opts.emit_obj {
-        std::fs::write(&opts.output, &artifact.bytes)
+        std::fs::write(&opts.output, &obj_buffers[0])
             .map_err(|e| format!("failed to write object '{}': {e}", opts.output.display()))?;
         return Ok(CompileResult {
             binary_path: opts.output.clone(),
             air_text,
-            llvm_ir_text: artifact.llvm_ir_text,
+            llvm_ir_text,
         });
     }
 
     // Stage 12: Link ELF64 executable (`mold` -> `ld.lld` -> `ld`)
-    let obj_path = temp_obj_path(&opts.output);
-    std::fs::write(&obj_path, &artifact.bytes)
-        .map_err(|e| format!("failed to write object '{}': {e}", obj_path.display()))?;
-    let link_res = timings.measure("12_link", || link_executable(&obj_path, &opts.output));
-    let _ = std::fs::remove_file(&obj_path);
+    let mut obj_paths = Vec::with_capacity(obj_buffers.len());
+    for (ci, buf) in obj_buffers.iter().enumerate() {
+        let p = temp_obj_path(&opts.output, ci);
+        std::fs::write(&p, buf)
+            .map_err(|e| format!("failed to write object '{}': {e}", p.display()))?;
+        obj_paths.push(p);
+    }
+    let link_res = timings.measure("12_link", || link_executable(&obj_paths, &opts.output));
+    for p in &obj_paths {
+        let _ = std::fs::remove_file(p);
+    }
     link_res?;
 
     if let Ok(meta) = std::fs::metadata(&opts.output) {
@@ -145,7 +159,7 @@ pub fn compile_file(opts: &CompileOptions, timings: &mut Timings) -> Result<Comp
     Ok(CompileResult {
         binary_path: opts.output.clone(),
         air_text,
-        llvm_ir_text: artifact.llvm_ir_text,
+        llvm_ir_text,
     })
 }
 
@@ -264,13 +278,13 @@ fn load_module_graph(
     Ok(merged)
 }
 
-fn temp_obj_path(out: &Path) -> PathBuf {
+fn temp_obj_path(out: &Path, idx: usize) -> PathBuf {
     let mut p = out.as_os_str().to_os_string();
-    p.push(".artha.tmp.o");
+    p.push(format!(".artha.cgu{idx}.tmp.o"));
     PathBuf::from(p)
 }
 
-fn link_executable(obj: &Path, out: &Path) -> Result<(), String> {
+fn link_executable(objs: &[PathBuf], out: &Path) -> Result<(), String> {
     let linkers = ["-fuse-ld=mold", "-fuse-ld=lld", ""];
     let mut last_err = String::new();
     for flag in linkers {
@@ -278,7 +292,10 @@ fn link_executable(obj: &Path, out: &Path) -> Result<(), String> {
         if !flag.is_empty() {
             cmd.arg(flag);
         }
-        cmd.arg(obj).arg("-o").arg(out);
+        for obj in objs {
+            cmd.arg(obj);
+        }
+        cmd.arg("-o").arg(out);
         match cmd.output() {
             Ok(res) if res.status.success() => return Ok(()),
             Ok(res) => {

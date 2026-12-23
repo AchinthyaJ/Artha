@@ -56,7 +56,7 @@
 **Dependencies:** Milestone 2 `--timings` hotspots. **Optimize strictly by measured wall-time share!**
 1. `AIR` optimizations (const-prop/DCE/loop-range BCE/small inlining/SROA) to shrink IR fed to LLVM 23.
 2. LLVM New Pass Manager tuning (`lean` vs `o2` vs `o3`) validating ≤ 1.01× runtime parity at every step.
-3. Phase parallelism (file-parallel lex/parse/decl, fn-parallel sema/AIR, balanced CGU-parallel thread-local `LlvmContext` across 12 cores).
+3. Phase parallelism (file-parallel lex/parse/decl, fn-parallel sema/AIR, balanced CGU-parallel thread-local `LlvmContext` across 12 cores). *Status:* parallel multi-CGU codegen + lazy per-CGU decls **`IMPLEMENTED`** (`b2_10k` `o3`: `6,008 ms → 1,043 ms`; `b2_50k` `o3`: `4,954 ms` = `2.22×` Track B / `3.33×` Track A, RSS `292 MiB`; 31/31 tests). File/fn-parallel frontend still `PROPOSED`.
 4. Memory hygiene (`dhat`/`heaptrack` RSS cuts; drop AST/HIR immediately).
 5. Module interface-hash cache + per-CGU `.o` cache (incremental Track A/B runs).
 6. Complete remaining benchmark workloads: user-defined interfaces for B3 (`generic_heavy`), `std.thread`/`core.atomic`/`Send`/`Sync` for B4 (`mt_workqueue`), `Arena` for B5 (`mem_churn`), `simd[T; N]` for B7 (`simd_dot`), `std.fs` for B8 (`file_scan`).
