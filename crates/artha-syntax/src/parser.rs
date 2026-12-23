@@ -5,7 +5,7 @@
 
 use crate::ast::*;
 use crate::lexer::{decode_int_literal, TokenKind, TokenStream};
-use crate::{DiagSink, Interner, Span, MAX_PARSE_DEPTH};
+use crate::{DiagSink, Interner, Span, Symbol, MAX_PARSE_DEPTH};
 
 pub fn parse(
     tokens: &TokenStream,
@@ -20,6 +20,7 @@ pub fn parse(
         diags,
         pos: 0,
         depth: 0,
+        current_impl_target: None,
         ast: Ast::default(),
     };
     p.parse_program();
@@ -33,6 +34,7 @@ struct Parser<'a> {
     diags: &'a mut DiagSink,
     pos: usize,
     depth: u32,
+    current_impl_target: Option<Symbol>,
     ast: Ast,
 }
 
@@ -262,8 +264,14 @@ impl<'a> Parser<'a> {
                 }
                 self.expect(TokenKind::Dedent, "dedent");
             }
+            TokenKind::KwImpl => {
+                if let Some(decl) = self.parse_impl_decl() {
+                    self.ast.impls.push(decl);
+                } else {
+                    self.sync_item();
+                }
+            }
             TokenKind::KwInterface
-            | TokenKind::KwImpl
             | TokenKind::KwImport
             | TokenKind::KwConst
             | TokenKind::KwType => {
@@ -278,6 +286,47 @@ impl<'a> Parser<'a> {
                 self.sync_item();
             }
         }
+    }
+
+    fn parse_impl_decl(&mut self) -> Option<ImplDecl> {
+        let (_, _, start) = self.bump(); // `impl`
+        let (name_idx, _) = self.expect(TokenKind::Ident, "type name for `impl`")?;
+        let target = self.interner.intern(self.text(name_idx));
+        self.expect(TokenKind::Colon, "':' (ADR-016)")?;
+        self.expect(TokenKind::Newline, "newline")?;
+        self.expect(TokenKind::Indent, "indented impl body")?;
+        let prev_target = self.current_impl_target.replace(target);
+        let mut methods = Vec::new();
+        while !matches!(self.peek(), TokenKind::Dedent | TokenKind::Eof) {
+            self.skip_newlines();
+            if matches!(self.peek(), TokenKind::Dedent | TokenKind::Eof) {
+                break;
+            }
+            let _ = self.parse_attrs();
+            let mpub = self.eat(TokenKind::KwPub);
+            if self.peek() == TokenKind::KwFn {
+                if let Some(decl) = self.parse_fn_decl(mpub, false, false) {
+                    methods.push(decl);
+                } else {
+                    self.sync_line();
+                }
+            } else {
+                self.diags.error(
+                    "E0013",
+                    format!("expected `fn` in `impl` block, found {:?}", self.peek()),
+                    self.span(),
+                );
+                self.sync_line();
+            }
+            self.skip_newlines();
+        }
+        self.expect(TokenKind::Dedent, "dedent");
+        self.current_impl_target = prev_target;
+        Some(ImplDecl {
+            target,
+            methods,
+            span: start,
+        })
     }
 
     fn parse_enum_decl(&mut self, is_pub: bool) -> Option<EnumDecl> {
@@ -404,10 +453,25 @@ impl<'a> Parser<'a> {
                 }
                 _ => ParamPass::Let,
             };
-            let (pname_idx, _) = self.expect(TokenKind::Ident, "parameter name")?;
-            let pname = self.interner.intern(self.text(pname_idx));
-            self.expect(TokenKind::Colon, "':'")?;
-            let ty = self.parse_type()?;
+            let (pname, ty) = if self.peek() == TokenKind::KwSelfLower {
+                let (_, _, ssp) = self.bump();
+                let ssym = self.interner.intern("self");
+                let sty = if self.eat(TokenKind::Colon) {
+                    self.parse_type()?
+                } else if let Some(target) = self.current_impl_target {
+                    self.ast.add_type(TypeAstKind::Named(target), ssp)
+                } else {
+                    self.diags.error("E0013", "`self` parameter only valid inside `impl` block", ssp);
+                    self.ast.add_type(TypeAstKind::Error, ssp)
+                };
+                (ssym, sty)
+            } else {
+                let (pname_idx, _) = self.expect(TokenKind::Ident, "parameter name")?;
+                let pname = self.interner.intern(self.text(pname_idx));
+                self.expect(TokenKind::Colon, "':'")?;
+                let ty = self.parse_type()?;
+                (pname, ty)
+            };
             params.push(ParamAst {
                 mode,
                 name: pname,
@@ -459,6 +523,15 @@ impl<'a> Parser<'a> {
             return Some(self.ast.add_type(TypeAstKind::Error, sp));
         }
         let res = match self.peek() {
+            TokenKind::KwSelfUpper => {
+                let (_, _, sp) = self.bump();
+                if let Some(target) = self.current_impl_target {
+                    self.ast.add_type(TypeAstKind::Named(target), sp)
+                } else {
+                    self.diags.error("E0013", "`Self` only valid inside `impl` block", sp);
+                    self.ast.add_type(TypeAstKind::Error, sp)
+                }
+            }
             TokenKind::Ident => {
                 let (_, idx, sp) = self.bump();
                 let name = self.text(idx);
@@ -533,7 +606,7 @@ impl<'a> Parser<'a> {
     }
 
     fn lookahead_is_place_assign(&self) -> bool {
-        if self.peek() != TokenKind::Ident {
+        if !matches!(self.peek(), TokenKind::Ident | TokenKind::KwSelfLower) {
             return false;
         }
         let mut off = 1;
@@ -631,9 +704,13 @@ impl<'a> Parser<'a> {
                     self.expect_end_of_line();
                     stmts.push(self.ast.add_stmt(StmtKind::Continue, sp));
                 }
-                TokenKind::Ident if self.lookahead_is_place_assign() => {
-                    let (_, name_idx, sp) = self.bump();
-                    let target = self.interner.intern(self.text(name_idx));
+                TokenKind::Ident | TokenKind::KwSelfLower if self.lookahead_is_place_assign() => {
+                    let (tk, name_idx, sp) = self.bump();
+                    let target = if tk == TokenKind::KwSelfLower {
+                        self.interner.intern("self")
+                    } else {
+                        self.interner.intern(self.text(name_idx))
+                    };
                     let mut fields = Vec::new();
                     let mut ty = None;
                     if self.eat(TokenKind::Colon) {
@@ -966,9 +1043,23 @@ impl<'a> Parser<'a> {
                 let expr = self.parse_expr(21);
                 self.ast.add_expr(ExprKind::Unary { op: UnaryOp::Deref, expr }, sp)
             }
-            TokenKind::Ident => {
-                let (_, idx, sp) = self.bump();
-                let sym = self.interner.intern(self.text(idx));
+            TokenKind::KwSelfLower => {
+                let (_, _, sp) = self.bump();
+                let sym = self.interner.intern("self");
+                self.ast.add_expr(ExprKind::Ident(sym), sp)
+            }
+            TokenKind::KwSelfUpper | TokenKind::Ident => {
+                let (tk, idx, sp) = self.bump();
+                let sym = if tk == TokenKind::KwSelfUpper {
+                    if let Some(target) = self.current_impl_target {
+                        target
+                    } else {
+                        self.diags.error("E0013", "`Self` only valid inside `impl` block", sp);
+                        self.interner.intern("Self")
+                    }
+                } else {
+                    self.interner.intern(self.text(idx))
+                };
                 if self.peek() == TokenKind::ColonColon {
                     self.diags.error("E0099", "explicit generic args `::[T]` not yet implemented", self.span());
                 }

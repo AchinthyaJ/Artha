@@ -495,6 +495,16 @@ fn lower_module(
                                 slot
                             }
                         }
+                        InstKind::FieldAddr(base_ptr, sid, log_idx) => {
+                            let phys = l2p[sid.0 as usize][*log_idx];
+                            sys::LLVMBuildStructGEP2(
+                                builder.raw,
+                                struct_tys[sid.0 as usize],
+                                vals[base_ptr.0 as usize],
+                                phys,
+                                empty.as_ptr(),
+                            )
+                        }
                         InstKind::LoadPtr(p, elem_ty) => {
                             let ety = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, *elem_ty);
                             sys::LLVMBuildLoad2(builder.raw, ety, vals[p.0 as usize], empty.as_ptr())

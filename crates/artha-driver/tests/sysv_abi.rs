@@ -72,6 +72,7 @@ fn repr_artha_reorders_fields_and_rejects_recursive_structs() {
                 FieldDef { name: Symbol(12), name_str: "c".into(), ty: TypeInterner::U8, span: Span::default() },
             ],
             ty_id,
+            drop_fn: None,
             span: Span::default(),
         }
     };

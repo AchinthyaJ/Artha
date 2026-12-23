@@ -269,6 +269,7 @@ mod tests {
                 })
                 .collect(),
             ty_id,
+            drop_fn: None,
             span: Span::default(),
         }
     }

@@ -25,8 +25,9 @@ Core architectural decisions (`ADR-001`–`ADR-006`, `ADR-008`–`ADR-012`, `ADR
 - Structs (`#[repr(C)]` & `#[repr(artha)]` reordering), `LayoutCache`, recursive struct cycle detection (`E0072`), `--emit-obj`, and **exact SysV AMD64 aggregate classification** verified bidirectionally against `clang -O2` (including ASan/UBSan).
 - Safe built-in `print(...)` / `println(...)`, checked integer overflow & shift traps in `Dev` (wrapping/masked in release), fixed arrays `[T; N]` / `[v; N]` with bounds traps (including `s.arr[i] = v`), `enum` with payloads + exhaustive `match` (`E0510`), and non-escaping `Slice[T]` / `MutSlice[T]` views (`E0410`/`E0411`/`E0384`, bounds traps).
 - `unsafe`-gated raw pointers (`*p`, `*p = v`, `addr_of`/`addr_of_mut`, `p.add`/`p.offset`, `p.is_null`, ptr/int casts), unified `struct`/`enum`/array recursive cycle detection (`E0072`), `extern "C"` payload-enum/slice rejection (`E0099`), saturating `float as int` (`llvm.fptosi.sat`/`llvm.fptoui.sat`), and `MIN` negated integer literals (masked `LLVMConstInt`).
+- Inherent `impl` blocks (`self`/`inout self`/`sink self`, `Self`, associated `Type.new`), deterministic `Drop` (reverse declaration order, nested struct fields, `bool` drop flags for conditional moves & loops, `E0040`/`E0185`/`E0099`), and explicit `move` enforcement on non-`Copy` values (`E0401`).
 
-*Still unimplemented (`PROPOSED`/`DEFERRED`):* generics (`[T]`/`::[T]`), `interface`/`impl`, `Drop`/heap `alloc`/`std`, multi-module imports, incremental caching, parallelism, and full B1–B9 benchmark suite.
+*Still unimplemented (`PROPOSED`/`DEFERRED`):* generics (`[T]`/`::[T]`), `interface` bounds, heap `alloc`/`std`, multi-module imports, incremental caching, parallelism, and full B1–B9 benchmark suite.
 
 ## Documentation Index
 

@@ -120,6 +120,13 @@ pub struct EnumDecl {
 }
 
 #[derive(Clone, Debug)]
+pub struct ImplDecl {
+    pub target: Symbol,
+    pub methods: Vec<FnDecl>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
 pub enum PatternAst {
     Wildcard,
     Bool(bool),
@@ -307,6 +314,7 @@ pub enum ExprKind {
 pub struct Ast {
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
+    pub impls: Vec<ImplDecl>,
     pub fns: Vec<FnDecl>,
     pub blocks: Vec<BlockAst>,
     pub stmts: Vec<StmtAst>,
@@ -342,6 +350,7 @@ impl Ast {
     pub fn node_count(&self) -> usize {
         self.structs.len()
             + self.enums.len()
+            + self.impls.len()
             + self.fns.len()
             + self.blocks.len()
             + self.stmts.len()

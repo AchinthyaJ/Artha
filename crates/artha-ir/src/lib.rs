@@ -8,7 +8,7 @@ pub mod verify;
 use artha_sema::layout::LayoutCache;
 use artha_sema::{
     EnumDef, EnumId, FuncId, HirBlock, HirExpr, HirExprKind, HirFn, HirPattern, HirProgram,
-    HirStmt, LocalId, ParamMode, StructDef, StructId, TypeId, TypeInterner, TypeKind,
+    HirStmt, LocalId, ParamMode, StructDef, StructId, TypeFlags, TypeId, TypeInterner, TypeKind,
 };
 use artha_syntax::ast::{BinOp, UnaryOp};
 
@@ -110,6 +110,7 @@ pub enum InstKind {
         value: ValueId,
     },
     LocalAddr(LocalId),
+    FieldAddr(ValueId, StructId, usize),
     LoadPtr(ValueId, TypeId),
     StorePtr(ValueId, ValueId),
     PtrAdd(ValueId, TypeId, ValueId),
@@ -350,7 +351,7 @@ pub fn lower_hir(module_name: &str, hir: &HirProgram, opt: OptLevel) -> AirModul
 
     let mut fns = Vec::with_capacity(hir.fns.len());
     for hf in &hir.fns {
-        fns.push(lower_fn(hf, &hir.types, &hir.structs, overflow));
+        fns.push(lower_fn(hf, &hir.types, &hir.structs, &hir.enums, overflow));
     }
     AirModule {
         name: module_name.to_owned(),
@@ -359,7 +360,7 @@ pub fn lower_hir(module_name: &str, hir: &HirProgram, opt: OptLevel) -> AirModul
     }
 }
 
-fn lower_fn(hf: &HirFn, types: &TypeInterner, structs: &[StructDef], overflow: OverflowMode) -> AirFunction {
+fn lower_fn(hf: &HirFn, types: &TypeInterner, structs: &[StructDef], enums: &[EnumDef], overflow: OverflowMode) -> AirFunction {
     let params: Vec<AirParam> = hf
         .params
         .iter()
@@ -397,23 +398,54 @@ fn lower_fn(hf: &HirFn, types: &TypeInterner, structs: &[StructDef], overflow: O
     };
 
     if let Some(body) = &hf.body {
+        let mut drop_flags: Vec<Option<LocalId>> = vec![None; hf.locals.len()];
+        for l in &hf.locals {
+            if !l.is_param_inout && types.flags(l.ty).has(TypeFlags::NEEDS_DROP) {
+                let fid = LocalId(f.locals.len() as u32);
+                f.locals.push(AirLocal {
+                    id: fid,
+                    ty: TypeInterner::BOOL,
+                    is_inout_ptr: false,
+                });
+                drop_flags[l.id.0 as usize] = Some(fid);
+            }
+        }
         let mut lb = FnLower {
             f: &mut f,
             types,
             structs,
+            enums,
             overflow,
             cur_bb: BlockId(0),
             terminated: Vec::new(),
             loop_stack: Vec::new(),
+            loop_scope_depth: Vec::new(),
+            drop_flags,
+            drop_scope_stack: vec![Vec::new()],
         };
         let entry = lb.new_block();
         lb.cur_bb = entry;
+        // Initialize every drop flag to `false` up front so conditional moves never read uninit memory.
+        for fid_opt in lb.drop_flags.clone() {
+            if let Some(fid) = fid_opt {
+                let fv = lb.emit(InstKind::ConstBool(false), TypeInterner::BOOL);
+                lb.emit(InstKind::StoreLocal(fid, fv), TypeInterner::UNIT);
+            }
+        }
         for (i, p) in hf.params.iter().enumerate() {
             let pv = lb.emit(InstKind::Param(i as u32), p.ty);
             lb.emit(InstKind::StoreLocal(p.local, pv), TypeInterner::UNIT);
+            if p.mode == ParamMode::Sink && types.flags(p.ty).has(TypeFlags::NEEDS_DROP) {
+                if let Some(fid) = lb.drop_flags[p.local.0 as usize] {
+                    let tv = lb.emit(InstKind::ConstBool(true), TypeInterner::BOOL);
+                    lb.emit(InstKind::StoreLocal(fid, tv), TypeInterner::UNIT);
+                    lb.drop_scope_stack[0].push((p.local, p.ty, fid));
+                }
+            }
         }
         let val = lb.lower_block(body);
         if !lb.is_terminated(lb.cur_bb) {
+            lb.emit_drops_down_to(0, false);
             if hf.ret == TypeInterner::UNIT {
                 lb.set_term(lb.cur_bb, Terminator::Return(None));
             } else if let Some(v) = val {
@@ -431,10 +463,14 @@ struct FnLower<'a> {
     f: &'a mut AirFunction,
     types: &'a TypeInterner,
     structs: &'a [StructDef],
+    enums: &'a [EnumDef],
     overflow: OverflowMode,
     cur_bb: BlockId,
     terminated: Vec<bool>,
     loop_stack: Vec<(BlockId, BlockId)>,
+    loop_scope_depth: Vec<usize>,
+    drop_flags: Vec<Option<LocalId>>,
+    drop_scope_stack: Vec<Vec<(LocalId, TypeId, LocalId)>>,
 }
 
 impl<'a> FnLower<'a> {
@@ -464,7 +500,68 @@ impl<'a> FnLower<'a> {
         self.terminated[bb.0 as usize]
     }
 
+    fn emit_drop_at_ptr(&mut self, ptr: ValueId, ty: TypeId) {
+        match self.types.kind(ty).clone() {
+            TypeKind::Struct(sid) => {
+                if let Some(df) = self.structs[sid.0 as usize].drop_fn {
+                    self.emit(InstKind::Call(df, vec![ptr]), TypeInterner::UNIT);
+                }
+                let fields: Vec<(usize, TypeId)> = self.structs[sid.0 as usize]
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, fd)| self.types.flags(fd.ty).has(TypeFlags::NEEDS_DROP))
+                    .map(|(i, fd)| (i, fd.ty))
+                    .collect();
+                for (fi, fty) in fields {
+                    let fp = self.emit(InstKind::FieldAddr(ptr, sid, fi), fty);
+                    self.emit_drop_at_ptr(fp, fty);
+                }
+            }
+            TypeKind::Enum(eid) => {
+                if let Some(df) = self.enums[eid.0 as usize].drop_fn {
+                    self.emit(InstKind::Call(df, vec![ptr]), TypeInterner::UNIT);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_drop_local_if_live(&mut self, lid: LocalId, ty: TypeId, flag_lid: LocalId, clear_flag: bool) {
+        let is_live = self.emit(InstKind::LoadLocal(flag_lid), TypeInterner::BOOL);
+        let drop_bb = self.new_block();
+        let after_bb = self.new_block();
+        self.set_term(self.cur_bb, Terminator::Branch { cond: is_live, then_bb: drop_bb, else_bb: after_bb });
+        self.cur_bb = drop_bb;
+        if clear_flag {
+            let fv = self.emit(InstKind::ConstBool(false), TypeInterner::BOOL);
+            self.emit(InstKind::StoreLocal(flag_lid, fv), TypeInterner::UNIT);
+        }
+        let addr = self.emit(InstKind::LocalAddr(lid), ty);
+        self.emit_drop_at_ptr(addr, ty);
+        if !self.is_terminated(self.cur_bb) {
+            self.set_term(self.cur_bb, Terminator::Jump(after_bb));
+        }
+        self.cur_bb = after_bb;
+    }
+
+    fn emit_drops_down_to(&mut self, target_depth: usize, clear_flags: bool) {
+        let mut to_drop = Vec::new();
+        for scope in self.drop_scope_stack[target_depth..].iter().rev() {
+            for &item in scope.iter().rev() {
+                to_drop.push(item);
+            }
+        }
+        for (lid, ty, flag_lid) in to_drop {
+            if !self.is_terminated(self.cur_bb) {
+                self.emit_drop_local_if_live(lid, ty, flag_lid, clear_flags);
+            }
+        }
+    }
+
     fn lower_block(&mut self, b: &HirBlock) -> Option<ValueId> {
+        let scope_depth = self.drop_scope_stack.len();
+        self.drop_scope_stack.push(Vec::new());
         for s in &b.stmts {
             if self.is_terminated(self.cur_bb) {
                 break;
@@ -474,6 +571,12 @@ impl<'a> FnLower<'a> {
                     let v = self.lower_expr(init);
                     if !self.is_terminated(self.cur_bb) {
                         self.emit(InstKind::StoreLocal(*local, v), TypeInterner::UNIT);
+                        if let Some(fid) = self.drop_flags.get(local.0 as usize).copied().flatten() {
+                            let tv = self.emit(InstKind::ConstBool(true), TypeInterner::BOOL);
+                            self.emit(InstKind::StoreLocal(fid, tv), TypeInterner::UNIT);
+                            let ty = self.f.locals[local.0 as usize].ty;
+                            self.drop_scope_stack.last_mut().unwrap().push((*local, ty, fid));
+                        }
                     }
                 }
                 HirStmt::Assign {
@@ -529,7 +632,15 @@ impl<'a> FnLower<'a> {
                                 TypeInterner::UNIT,
                             );
                         } else if field_path.is_empty() {
+                            if let Some(fid) = self.drop_flags.get(local.0 as usize).copied().flatten() {
+                                let ty = self.f.locals[local.0 as usize].ty;
+                                self.emit_drop_local_if_live(*local, ty, fid, true);
+                            }
                             self.emit(InstKind::StoreLocal(*local, v), TypeInterner::UNIT);
+                            if let Some(fid) = self.drop_flags.get(local.0 as usize).copied().flatten() {
+                                let tv = self.emit(InstKind::ConstBool(true), TypeInterner::BOOL);
+                                self.emit(InstKind::StoreLocal(fid, tv), TypeInterner::UNIT);
+                            }
                         } else {
                             self.emit(
                                 InstKind::StoreField(*local, field_path.clone(), v),
@@ -544,27 +655,40 @@ impl<'a> FnLower<'a> {
                 HirStmt::Return(val_opt, _) => {
                     let v = val_opt.as_ref().map(|e| self.lower_expr(e));
                     if !self.is_terminated(self.cur_bb) {
+                        self.emit_drops_down_to(0, true);
                         self.set_term(self.cur_bb, Terminator::Return(v));
                     }
                 }
                 HirStmt::Break(_) => {
                     if let Some(&(_, brk_bb)) = self.loop_stack.last() {
+                        let depth = *self.loop_scope_depth.last().unwrap();
+                        self.emit_drops_down_to(depth, true);
                         self.set_term(self.cur_bb, Terminator::Jump(brk_bb));
                     }
                 }
                 HirStmt::Continue(_) => {
                     if let Some(&(cont_bb, _)) = self.loop_stack.last() {
+                        let depth = *self.loop_scope_depth.last().unwrap();
+                        self.emit_drops_down_to(depth, true);
                         self.set_term(self.cur_bb, Terminator::Jump(cont_bb));
                     }
                 }
             }
         }
-        if let Some(tail) = &b.tail {
+        let tail_val = if let Some(tail) = &b.tail {
             if !self.is_terminated(self.cur_bb) {
-                return Some(self.lower_expr(tail));
+                Some(self.lower_expr(tail))
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if !self.is_terminated(self.cur_bb) {
+            self.emit_drops_down_to(scope_depth, true);
         }
-        None
+        self.drop_scope_stack.pop();
+        tail_val
     }
 
     fn lower_expr(&mut self, e: &HirExpr) -> ValueId {
@@ -788,7 +912,15 @@ impl<'a> FnLower<'a> {
                         }
                     }
                     UnaryOp::Not => self.emit(InstKind::Not(v), e.ty),
-                    UnaryOp::Move => v,
+                    UnaryOp::Move => {
+                        if let HirExprKind::Local(lid) = expr.kind {
+                            if let Some(fid) = self.drop_flags.get(lid.0 as usize).copied().flatten() {
+                                let fv = self.emit(InstKind::ConstBool(false), TypeInterner::BOOL);
+                                self.emit(InstKind::StoreLocal(fid, fv), TypeInterner::UNIT);
+                            }
+                        }
+                        v
+                    }
                     UnaryOp::Deref => unreachable!("UnaryOp::Deref lowers to HirExprKind::PtrDeref"),
                 }
             }
@@ -1014,11 +1146,13 @@ impl<'a> FnLower<'a> {
                 let cv = self.lower_expr(cond);
                 self.set_term(self.cur_bb, Terminator::Branch { cond: cv, then_bb: body_bb, else_bb: exit_bb });
                 self.loop_stack.push((cond_bb, exit_bb));
+                self.loop_scope_depth.push(self.drop_scope_stack.len());
                 self.cur_bb = body_bb;
                 let _ = self.lower_block(body);
                 if !self.is_terminated(self.cur_bb) {
                     self.set_term(self.cur_bb, Terminator::Jump(cond_bb));
                 }
+                self.loop_scope_depth.pop();
                 self.loop_stack.pop();
                 self.cur_bb = exit_bb;
                 self.emit(InstKind::ConstUnit, TypeInterner::UNIT)
@@ -1028,11 +1162,13 @@ impl<'a> FnLower<'a> {
                 let exit_bb = self.new_block();
                 self.set_term(self.cur_bb, Terminator::Jump(body_bb));
                 self.loop_stack.push((body_bb, exit_bb));
+                self.loop_scope_depth.push(self.drop_scope_stack.len());
                 self.cur_bb = body_bb;
                 let _ = self.lower_block(body);
                 if !self.is_terminated(self.cur_bb) {
                     self.set_term(self.cur_bb, Terminator::Jump(body_bb));
                 }
+                self.loop_scope_depth.pop();
                 self.loop_stack.pop();
                 self.cur_bb = exit_bb;
                 self.emit(InstKind::ConstUnit, TypeInterner::UNIT)

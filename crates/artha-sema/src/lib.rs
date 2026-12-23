@@ -96,6 +96,7 @@ pub struct EnumDef {
     pub name: Symbol,
     pub name_str: String,
     pub variants: Vec<VariantDef>,
+    pub drop_fn: Option<FuncId>,
     pub ty_id: TypeId,
     pub span: Span,
 }
@@ -107,6 +108,7 @@ pub struct StructDef {
     pub name_str: String,
     pub repr: ReprKind,
     pub fields: Vec<FieldDef>,
+    pub drop_fn: Option<FuncId>,
     pub ty_id: TypeId,
     pub span: Span,
 }
@@ -547,6 +549,7 @@ pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgr
             name: ed.name,
             name_str: interner.get(ed.name).to_owned(),
             variants: Vec::new(),
+            drop_fn: None,
             ty_id,
             span: ed.span,
         });
@@ -566,6 +569,7 @@ pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgr
             name_str: interner.get(sd.name).to_owned(),
             repr: sd.repr,
             fields: Vec::new(),
+            drop_fn: None,
             ty_id,
             span: sd.span,
         });
@@ -622,7 +626,7 @@ pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgr
         enums[eid.0 as usize].variants = variants;
     }
 
-    // Pass 1c: unified recursive struct/enum/array cycle detection (E0072) + fixed-point TypeFlags.
+    // Pass 1c: unified recursive struct/enum/array cycle detection (E0072).
     let n_structs = structs.len();
     let mut color = vec![0u8; n_structs + enums.len()];
     for i in 0..n_structs {
@@ -637,11 +641,116 @@ pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgr
         }
     }
     let mut layouts = LayoutCache::new();
-    // Initialize non-cyclic aggregate flags conservatively before fixed-point propagation.
+
+    // Pass 1d: collect free functions, extern "C" signatures, and `impl` methods (including `Drop`).
+    let mut fn_map: HashMap<Symbol, FnSig> = HashMap::new();
+    let mut struct_methods: HashMap<(StructId, Symbol), FnSig> = HashMap::new();
+    let mut enum_methods: HashMap<(EnumId, Symbol), FnSig> = HashMap::new();
+    let mut entry_fn = None;
+    let mut all_decls: Vec<(String, &FnDecl, Option<TypeId>)> = Vec::with_capacity(ast.fns.len());
+
+    for decl in &ast.fns {
+        let id = FuncId(all_decls.len() as u32);
+        if fn_map.contains_key(&decl.name) {
+            diags.error("E0428", format!("duplicate function definition '{}'", interner.get(decl.name)), decl.span);
+            continue;
+        }
+        let mut params = Vec::with_capacity(decl.params.len());
+        for p in &decl.params {
+            let mode = match p.mode {
+                ParamPass::Let => ParamMode::Let,
+                ParamPass::Inout => ParamMode::Inout,
+                ParamPass::Sink => ParamMode::Sink,
+            };
+            let ty = resolve_type_ast(ast, p.ty, interner, &mut types, &struct_map, &enum_map, diags);
+            params.push((mode, ty));
+        }
+        let ret = match decl.ret {
+            Some(r) => resolve_type_ast(ast, r, interner, &mut types, &struct_map, &enum_map, diags),
+            None => TypeInterner::UNIT,
+        };
+        if decl.is_extern_c || decl.no_mangle {
+            for (_, pty) in &params {
+                reject_non_c_abi_type(*pty, &types, &enums, decl.span, diags);
+            }
+            reject_non_c_abi_type(ret, &types, &enums, decl.span, diags);
+        }
+        let fname = interner.get(decl.name).to_owned();
+        if fname == "main" {
+            entry_fn = Some(id);
+        }
+        fn_map.insert(decl.name, FnSig { id, is_extern_c: decl.is_extern_c, params, ret });
+        all_decls.push((fname, decl, None));
+    }
+
+    for imp in &ast.impls {
+        let tname = interner.get(imp.target);
+        let (sid_opt, eid_opt, target_ty) = if let Some(&sid) = struct_map.get(&imp.target) {
+            (Some(sid), None, structs[sid.0 as usize].ty_id)
+        } else if let Some(&eid) = enum_map.get(&imp.target) {
+            (None, Some(eid), enums[eid.0 as usize].ty_id)
+        } else {
+            diags.error("E0412", format!("cannot `impl` unknown type '{tname}'"), imp.span);
+            continue;
+        };
+        for mdecl in &imp.methods {
+            let mname = interner.get(mdecl.name);
+            let id = FuncId(all_decls.len() as u32);
+            let mangled = format!("{tname}__{mname}");
+            let mut params = Vec::with_capacity(mdecl.params.len());
+            for p in &mdecl.params {
+                let mode = match p.mode {
+                    ParamPass::Let => ParamMode::Let,
+                    ParamPass::Inout => ParamMode::Inout,
+                    ParamPass::Sink => ParamMode::Sink,
+                };
+                let ty = resolve_type_ast(ast, p.ty, interner, &mut types, &struct_map, &enum_map, diags);
+                params.push((mode, ty));
+            }
+            let ret = match mdecl.ret {
+                Some(r) => resolve_type_ast(ast, r, interner, &mut types, &struct_map, &enum_map, diags),
+                None => TypeInterner::UNIT,
+            };
+            if mname == "drop" {
+                let ok_sig = params.len() == 1
+                    && params[0].0 == ParamMode::Inout
+                    && params[0].1 == target_ty
+                    && ret == TypeInterner::UNIT;
+                if !ok_sig {
+                    diags.error(
+                        "E0185",
+                        format!("`drop` on '{tname}' must have signature `fn drop(inout self)`"),
+                        mdecl.span,
+                    );
+                } else if let Some(sid) = sid_opt {
+                    structs[sid.0 as usize].drop_fn = Some(id);
+                } else if let Some(eid) = eid_opt {
+                    enums[eid.0 as usize].drop_fn = Some(id);
+                }
+            }
+            let sig = FnSig { id, is_extern_c: false, params, ret };
+            if let Some(sid) = sid_opt {
+                if struct_methods.insert((sid, mdecl.name), sig).is_some() {
+                    diags.error("E0428", format!("duplicate method '{mname}' on '{tname}'"), mdecl.span);
+                }
+            } else if let Some(eid) = eid_opt {
+                if enum_methods.insert((eid, mdecl.name), sig).is_some() {
+                    diags.error("E0428", format!("duplicate method '{mname}' on '{tname}'"), mdecl.span);
+                }
+            }
+            all_decls.push((mangled, mdecl, Some(target_ty)));
+        }
+    }
+
+    // Pass 1e: initialize non-cyclic aggregate flags (incorporating `drop_fn`) & fixed-point propagate.
     for i in 0..n_structs {
         if color[i] == 2 {
             let lay = layouts.layout_of_all(structs[i].ty_id, &types, &structs, &enums);
-            let mut fl = TypeFlags::IS_COPY;
+            let mut fl = if structs[i].drop_fn.is_some() {
+                TypeFlags::NEEDS_DROP
+            } else {
+                TypeFlags::IS_COPY
+            };
             if lay.size == 0 {
                 fl |= TypeFlags::IS_ZST;
             }
@@ -651,7 +760,11 @@ pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgr
     for i in 0..enums.len() {
         if color[n_structs + i] == 2 {
             let lay = layouts.layout_of_all(enums[i].ty_id, &types, &structs, &enums);
-            let mut fl = TypeFlags::IS_COPY;
+            let mut fl = if enums[i].drop_fn.is_some() {
+                TypeFlags::NEEDS_DROP
+            } else {
+                TypeFlags::IS_COPY
+            };
             if lay.size == 0 {
                 fl |= TypeFlags::IS_ZST;
             }
@@ -702,47 +815,37 @@ pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgr
             }
         }
     }
-
-    // Pass 1d: collect function & extern "C" signatures.
-    let mut fn_map: HashMap<Symbol, FnSig> = HashMap::new();
-    let mut entry_fn = None;
-    for (idx, decl) in ast.fns.iter().enumerate() {
-        let id = FuncId(idx as u32);
-        if fn_map.contains_key(&decl.name) {
-            diags.error("E0428", format!("duplicate function definition '{}'", interner.get(decl.name)), decl.span);
-            continue;
-        }
-        let mut params = Vec::with_capacity(decl.params.len());
-        for p in &decl.params {
-            let mode = match p.mode {
-                ParamPass::Let => ParamMode::Let,
-                ParamPass::Inout => ParamMode::Inout,
-                ParamPass::Sink => ParamMode::Sink,
-            };
-            let ty = resolve_type_ast(ast, p.ty, interner, &mut types, &struct_map, &enum_map, diags);
-            params.push((mode, ty));
-        }
-        let ret = match decl.ret {
-            Some(r) => resolve_type_ast(ast, r, interner, &mut types, &struct_map, &enum_map, diags),
-            None => TypeInterner::UNIT,
-        };
-        if decl.is_extern_c || decl.no_mangle {
-            for (_, pty) in &params {
-                reject_non_c_abi_type(*pty, &types, &enums, decl.span, diags);
+    // Reject non-trivial drops inside containers not yet lowered by drop glue (fail loudly, never leak!).
+    for e in &enums {
+        if e.drop_fn.is_none() {
+            for v in &e.variants {
+                for &fty in &v.fields {
+                    if types.flags(fty).has(TypeFlags::NEEDS_DROP) {
+                        diags.error(
+                            "E0099",
+                            format!("enum '{}' contains Drop field {} without custom `fn drop(inout self)`", e.name_str, types.display(fty)),
+                            v.span,
+                        );
+                    }
+                }
             }
-            reject_non_c_abi_type(ret, &types, &enums, decl.span, diags);
         }
-        if interner.get(decl.name) == "main" {
-            entry_fn = Some(id);
-        }
-        fn_map.insert(decl.name, FnSig { id, is_extern_c: decl.is_extern_c, params, ret });
     }
 
-    // Pass 2: typecheck, HIR lower, and MVS checks per function.
-    let mut hir_fns = Vec::with_capacity(ast.fns.len());
-    for (idx, decl) in ast.fns.iter().enumerate() {
+    // Pass 2: typecheck, HIR lower, and MVS checks per function & method.
+    let mut hir_fns = Vec::with_capacity(all_decls.len());
+    for (idx, (mangled_name, decl, impl_self_ty)) in all_decls.into_iter().enumerate() {
         let id = FuncId(idx as u32);
-        let Some(sig) = fn_map.get(&decl.name).cloned() else { continue; };
+        let sig = if let Some(sty) = impl_self_ty {
+            match types.kind(sty) {
+                TypeKind::Struct(sid) => struct_methods.get(&(*sid, decl.name)).cloned(),
+                TypeKind::Enum(eid) => enum_methods.get(&(*eid, decl.name)).cloned(),
+                _ => None,
+            }
+        } else {
+            fn_map.get(&decl.name).cloned()
+        };
+        let Some(sig) = sig else { continue; };
         let mut checker = FnChecker {
             ast,
             interner,
@@ -752,6 +855,8 @@ pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgr
             struct_map: &struct_map,
             enum_map: &enum_map,
             fns: &fn_map,
+            struct_methods: &struct_methods,
+            enum_methods: &enum_methods,
             diags,
             ret_ty: sig.ret,
             locals: Vec::new(),
@@ -792,8 +897,7 @@ pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgr
                 checker.diags.error(
                     "E0308",
                     format!(
-                        "mismatched return type in '{}': expected {}, found {}",
-                        checker.interner.get(decl.name),
+                        "mismatched return type in '{mangled_name}': expected {}, found {}",
                         checker.types.display(sig.ret),
                         checker.types.display(bty)
                     ),
@@ -806,7 +910,7 @@ pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgr
         hir_fns.push(HirFn {
             id,
             name: decl.name,
-            name_str: interner.get(decl.name).to_owned(),
+            name_str: mangled_name,
             is_pub: decl.is_pub,
             is_extern_c: decl.is_extern_c,
             no_mangle: decl.no_mangle,
@@ -989,6 +1093,8 @@ struct FnChecker<'a> {
     struct_map: &'a HashMap<Symbol, StructId>,
     enum_map: &'a HashMap<Symbol, EnumId>,
     fns: &'a HashMap<Symbol, FnSig>,
+    struct_methods: &'a HashMap<(StructId, Symbol), FnSig>,
+    enum_methods: &'a HashMap<(EnumId, Symbol), FnSig>,
     diags: &'a mut DiagSink,
     ret_ty: TypeId,
     locals: Vec<HirLocal>,
@@ -1050,6 +1156,7 @@ impl<'a> FnChecker<'a> {
                     let init_hir = self.check_expr(*init, ann_ty);
                     let final_ty = ann_ty.unwrap_or(init_hir.ty);
                     self.expect_ty(final_ty, init_hir.ty, init_hir.span);
+                    self.check_move_transfer(&init_hir, "binding");
                     let derived = expr_derived_from_local(&init_hir, &self.locals);
                     let lid = self.add_local(*name, final_ty, false, false, st.span);
                     self.locals[lid.0 as usize].derived_from_local = derived;
@@ -1081,6 +1188,7 @@ impl<'a> FnChecker<'a> {
                         let init_hir = self.check_expr(*value, ann_ty);
                         let final_ty = ann_ty.unwrap_or(init_hir.ty);
                         self.expect_ty(final_ty, init_hir.ty, init_hir.span);
+                        self.check_move_transfer(&init_hir, "assignment");
                         let derived = expr_derived_from_local(&init_hir, &self.locals);
                         let lid = self.add_local(*target, final_ty, true, false, st.span);
                         self.locals[lid.0 as usize].derived_from_local = derived;
@@ -1373,6 +1481,7 @@ impl<'a> FnChecker<'a> {
                     let val_hir = val_opt.map(|eid| {
                         let e = self.check_expr(eid, Some(self.ret_ty));
                         self.expect_ty(self.ret_ty, e.ty, e.span);
+                        self.check_move_transfer(&e, "return");
                         if self.types.flags(e.ty).has(TypeFlags::IS_NON_ESCAPING)
                             && expr_derived_from_local(&e, &self.locals)
                         {
@@ -1576,6 +1685,7 @@ impl<'a> FnChecker<'a> {
                         }
                         let val = self.check_expr(fi.expr, Some(fdef.ty));
                         self.expect_ty(fdef.ty, val.ty, fi.span);
+                        self.check_move_transfer(&val, "struct field");
                         ordered[idx] = Some(val);
                     } else {
                         self.diags.error(
@@ -1966,10 +2076,10 @@ impl<'a> FnChecker<'a> {
                 }
             }
             ExprKind::MethodCall { receiver, method, args } => {
-                // Payload enum variant syntax: `Enum.Variant(a, b)`
-                if let ExprKind::Ident(ename) = self.ast.exprs[receiver.0 as usize].kind {
-                    if self.lookup_local(ename).is_none() {
-                        if let Some(&eid) = self.enum_map.get(&ename) {
+                // Static associated function or payload enum variant: `Type.method(...)` / `Enum.Variant(...)`
+                if let ExprKind::Ident(tname) = self.ast.exprs[receiver.0 as usize].kind {
+                    if self.lookup_local(tname).is_none() {
+                        if let Some(&eid) = self.enum_map.get(&tname) {
                             let edef = &self.enums[eid.0 as usize];
                             let mname = self.interner.get(*method);
                             if let Some((vidx, vd)) = edef.variants.iter().enumerate().find(|(_, v)| v.name_str == mname) {
@@ -1985,6 +2095,7 @@ impl<'a> FnChecker<'a> {
                                     let fty = vd.fields.get(i).copied().unwrap_or(TypeInterner::ERROR);
                                     let he = self.check_expr(a.expr, Some(fty));
                                     self.expect_ty(fty, he.ty, a.span);
+                                    self.check_move_transfer(&he, "enum payload");
                                     hfields.push(he);
                                 }
                                 return HirExpr {
@@ -1997,12 +2108,38 @@ impl<'a> FnChecker<'a> {
                                     span: sp,
                                 };
                             }
+                            if let Some(sig) = self.enum_methods.get(&(eid, *method)).cloned() {
+                                return self.check_call_with_sig(&sig, args, None, sp, &format!("{}.{}", edef.name_str, mname));
+                            }
+                        } else if let Some(&sid) = self.struct_map.get(&tname) {
+                            if let Some(sig) = self.struct_methods.get(&(sid, *method)).cloned() {
+                                let label = format!("{}.{}", self.structs[sid.0 as usize].name_str, self.interner.get(*method));
+                                return self.check_call_with_sig(&sig, args, None, sp, &label);
+                            }
                         }
                     }
                 }
 
                 let recv = self.check_expr(*receiver, None);
                 let mname = self.interner.get(*method);
+                // Inherent instance methods on structs and enums (ADR-016).
+                let inherent_sig = match self.types.kind(recv.ty) {
+                    TypeKind::Struct(sid) => self.struct_methods.get(&(*sid, *method)).cloned(),
+                    TypeKind::Enum(eid) => self.enum_methods.get(&(*eid, *method)).cloned(),
+                    _ => None,
+                };
+                if let Some(sig) = inherent_sig {
+                    if mname == "drop" {
+                        self.diags.error(
+                            "E0040",
+                            "explicit call to `drop` is not allowed; values are dropped automatically at scope exit",
+                            sp,
+                        );
+                        return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                    }
+                    let label = format!("{}.{mname}", self.types.display(recv.ty));
+                    return self.check_call_with_sig(&sig, args, Some(recv), sp, &label);
+                }
                 if mname == "len" && args.is_empty() {
                     if let TypeKind::Array { len, .. } = self.types.kind(recv.ty).clone() {
                         let ret_ty = expected.filter(|t| self.types.is_int(*t)).unwrap_or(TypeInterner::I32);
@@ -2144,99 +2281,8 @@ impl<'a> FnChecker<'a> {
                         sp,
                     );
                 }
-                if args.len() != sig.params.len() {
-                    self.diags.error(
-                        "E0061",
-                        format!(
-                            "function '{}' expects {} argument(s), found {}",
-                            self.interner.get(*callee),
-                            sig.params.len(),
-                            args.len()
-                        ),
-                        sp,
-                    );
-                }
-
-                let mut inout_locals: HashSet<LocalId> = HashSet::new();
-                let mut let_locals: HashSet<LocalId> = HashSet::new();
-                let mut hir_args = Vec::with_capacity(args.len());
-
-                for (i, arg) in args.iter().enumerate() {
-                    let (expected_mode, expected_ty) = sig
-                        .params
-                        .get(i)
-                        .copied()
-                        .unwrap_or((ParamMode::Let, TypeInterner::ERROR));
-                    // ADR-016: call-site `inout` removed; `inout` enforced from callee signature!
-                    let actual_move = arg.is_move;
-
-                    let e = self.check_expr(arg.expr, Some(expected_ty));
-                    self.expect_ty(expected_ty, e.ty, arg.span);
-
-                    if expected_mode == ParamMode::Sink
-                        && !self.types.flags(e.ty).has(TypeFlags::IS_COPY)
-                        && matches!(e.kind, HirExprKind::Local(_))
-                        && !actual_move
-                    {
-                        self.diags.error(
-                            "E0401",
-                            "passing non-Copy variable to `sink` parameter requires explicit `move` (ADR-006)",
-                            arg.span,
-                        );
-                    }
-
-                    if let HirExprKind::Local(lid) = e.kind {
-                        if expected_mode == ParamMode::Inout {
-                            if !self.locals[lid.0 as usize].mutable {
-                                self.diags.error(
-                                    "E0384",
-                                    "cannot pass immutable `const` variable to `inout` parameter",
-                                    arg.span,
-                                );
-                            }
-                            if !inout_locals.insert(lid) || let_locals.contains(&lid) {
-                                self.diags.error(
-                                    "E0412",
-                                    "aliasing violation: overlapping `inout` projection in call (ADR-006)",
-                                    arg.span,
-                                );
-                            }
-                        } else {
-                            if inout_locals.contains(&lid) {
-                                self.diags.error(
-                                    "E0412",
-                                    "aliasing violation: variable already passed to `inout` in this call (ADR-006)",
-                                    arg.span,
-                                );
-                            }
-                            let_locals.insert(lid);
-                        }
-                        if actual_move && !self.types.flags(e.ty).has(TypeFlags::IS_COPY) {
-                            self.moved.insert(lid);
-                        }
-                    } else if expected_mode == ParamMode::Inout {
-                        self.diags.error(
-                            "E0412",
-                            "`inout` argument must be a mutable variable place",
-                            arg.span,
-                        );
-                    }
-
-                    hir_args.push(HirCallArg {
-                        mode: expected_mode,
-                        expr: e,
-                        span: arg.span,
-                    });
-                }
-
-                HirExpr {
-                    kind: HirExprKind::Call {
-                        callee: sig.id,
-                        args: hir_args,
-                    },
-                    ty: sig.ret,
-                    span: sp,
-                }
+                let label = self.interner.get(*callee).to_owned();
+                self.check_call_with_sig(&sig, args, None, sp, &label)
             }
             ExprKind::Match { scrutinee, arms } => {
                 let scrut = self.check_expr(*scrutinee, None);
@@ -2579,6 +2625,174 @@ impl<'a> FnChecker<'a> {
                 rhs: Box::new(rhs),
             },
             ty,
+            span: sp,
+        }
+    }
+
+    fn check_move_transfer(&mut self, expr: &HirExpr, ctx: &str) {
+        if self.types.flags(expr.ty).has(TypeFlags::IS_COPY) || expr.ty == TypeInterner::ERROR {
+            return;
+        }
+        match &expr.kind {
+            HirExprKind::Local(_) => {
+                self.diags.error(
+                    "E0401",
+                    format!(
+                        "cannot implicitly copy non-Copy value of type {} in {ctx}; use explicit `move` (ADR-006)",
+                        self.types.display(expr.ty)
+                    ),
+                    expr.span,
+                );
+            }
+            HirExprKind::Field { .. } | HirExprKind::Index { .. } | HirExprKind::SliceIndex { .. } => {
+                self.diags.error(
+                    "E0401",
+                    format!(
+                        "cannot move non-Copy value of type {} out of field/index in {ctx}",
+                        self.types.display(expr.ty)
+                    ),
+                    expr.span,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn check_call_with_sig(
+        &mut self,
+        sig: &FnSig,
+        args: &[CallArg],
+        recv: Option<HirExpr>,
+        sp: Span,
+        label: &str,
+    ) -> HirExpr {
+        let total_args = args.len() + usize::from(recv.is_some());
+        if total_args != sig.params.len() {
+            self.diags.error(
+                "E0061",
+                format!(
+                    "function '{label}' expects {} argument(s), found {total_args}",
+                    sig.params.len()
+                ),
+                sp,
+            );
+        }
+
+        let mut inout_locals: HashSet<LocalId> = HashSet::new();
+        let mut let_locals: HashSet<LocalId> = HashSet::new();
+        let mut hir_args = Vec::with_capacity(total_args);
+        let mut arg_offset = 0usize;
+
+        if let Some(r_expr) = recv {
+            let (expected_mode, expected_ty) = sig
+                .params
+                .first()
+                .copied()
+                .unwrap_or((ParamMode::Let, TypeInterner::ERROR));
+            self.expect_ty(expected_ty, r_expr.ty, r_expr.span);
+            if expected_mode == ParamMode::Sink {
+                self.check_move_transfer(&r_expr, "method receiver");
+            }
+            if let HirExprKind::Local(lid) = r_expr.kind {
+                if expected_mode == ParamMode::Inout {
+                    if !self.locals[lid.0 as usize].mutable {
+                        self.diags.error("E0384", "cannot call `inout self` method on immutable `const` variable", r_expr.span);
+                    }
+                    inout_locals.insert(lid);
+                } else {
+                    let_locals.insert(lid);
+                }
+            } else if expected_mode == ParamMode::Inout {
+                self.diags.error("E0412", "`inout self` receiver must be a mutable variable place", r_expr.span);
+            }
+            let r_sp = r_expr.span;
+            hir_args.push(HirCallArg {
+                mode: expected_mode,
+                expr: r_expr,
+                span: r_sp,
+            });
+            arg_offset = 1;
+        }
+
+        for (i, arg) in args.iter().enumerate() {
+            let (expected_mode, expected_ty) = sig
+                .params
+                .get(i + arg_offset)
+                .copied()
+                .unwrap_or((ParamMode::Let, TypeInterner::ERROR));
+            let actual_move = arg.is_move;
+
+            let e = self.check_expr(arg.expr, Some(expected_ty));
+            self.expect_ty(expected_ty, e.ty, arg.span);
+
+            if expected_mode == ParamMode::Sink && !actual_move {
+                self.check_move_transfer(&e, "`sink` parameter");
+            }
+
+            if let HirExprKind::Local(lid) = e.kind {
+                if expected_mode == ParamMode::Inout {
+                    if !self.locals[lid.0 as usize].mutable {
+                        self.diags.error(
+                            "E0384",
+                            "cannot pass immutable `const` variable to `inout` parameter",
+                            arg.span,
+                        );
+                    }
+                    if !inout_locals.insert(lid) || let_locals.contains(&lid) {
+                        self.diags.error(
+                            "E0412",
+                            "aliasing violation: overlapping `inout` projection in call (ADR-006)",
+                            arg.span,
+                        );
+                    }
+                } else {
+                    if inout_locals.contains(&lid) {
+                        self.diags.error(
+                            "E0412",
+                            "aliasing violation: variable already passed to `inout` in this call (ADR-006)",
+                            arg.span,
+                        );
+                    }
+                    let_locals.insert(lid);
+                }
+                if actual_move && !self.types.flags(e.ty).has(TypeFlags::IS_COPY) {
+                    self.moved.insert(lid);
+                }
+            } else if expected_mode == ParamMode::Inout {
+                self.diags.error(
+                    "E0412",
+                    "`inout` argument must be a mutable variable place",
+                    arg.span,
+                );
+            }
+
+            let final_expr = if actual_move {
+                let ety = e.ty;
+                HirExpr {
+                    kind: HirExprKind::Unary {
+                        op: UnaryOp::Move,
+                        expr: Box::new(e),
+                    },
+                    ty: ety,
+                    span: arg.span,
+                }
+            } else {
+                e
+            };
+
+            hir_args.push(HirCallArg {
+                mode: expected_mode,
+                expr: final_expr,
+                span: arg.span,
+            });
+        }
+
+        HirExpr {
+            kind: HirExprKind::Call {
+                callee: sig.id,
+                args: hir_args,
+            },
+            ty: sig.ret,
             span: sp,
         }
     }
