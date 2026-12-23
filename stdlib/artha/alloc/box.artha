@@ -4,22 +4,22 @@ extern "C":
     fn *mut u8 malloc(usize size)
     fn free(*mut u8 ptr)
 
-struct Box[T]:
+pub struct Box[T]:
     *mut T ptr
 
 impl[T] Box[T]:
-    fn Self new(T val):
+    pub fn Self new(T val):
         sz = size_of::[T]()
         unsafe:
             p = malloc(sz) as *mut T
             *p = val
             return Self(ptr: p)
 
-    fn T get(self):
+    pub fn T get(self):
         unsafe:
             return *(self.ptr)
 
-    fn set(inout self, T val):
+    pub fn set(inout self, T val):
         unsafe:
             *(self.ptr) = val
 

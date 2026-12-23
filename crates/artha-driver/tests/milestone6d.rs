@@ -40,7 +40,7 @@ fn multi_file_import_stdlib_and_extern_dedup() {
     let math_p = dir.join("math_util.artha");
     let bin_p = dir.join("main.bin");
 
-    fs::write(&math_p, "fn int sq(int x):\n    return x * x\n").unwrap();
+    fs::write(&math_p, "pub fn int sq(int x):\n    return x * x\n").unwrap();
     fs::write(
         &main_p,
         r#"import math_util
@@ -83,7 +83,7 @@ fn circular_import_dedups_and_missing_module_errors() {
     let b = dir.join("b.artha");
     let bin = dir.join("a.bin");
     fs::write(&a, "import b\nfn int main():\n    return from_b() - 7\n").unwrap();
-    fs::write(&b, "import a\nfn int from_b():\n    return 7\n").unwrap();
+    fs::write(&b, "import a\npub fn int from_b():\n    return 7\n").unwrap();
     let out = compile_and_run_path(&a, &bin, OptLevel::Dev).expect("circular import failed");
     assert!(out.status.success());
 

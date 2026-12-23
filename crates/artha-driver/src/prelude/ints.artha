@@ -8,7 +8,7 @@ struct __Ints:
     usize __len
     usize __cap
 
-    fn add(inout self, int value):
+    pub fn add(inout self, int value):
         // SAFETY: the array uniquely owns its allocation. Limit length to
         // i32::MAX so loop indices and byte sizes fit on x86-64.
         unsafe:
@@ -26,10 +26,10 @@ struct __Ints:
             *(self.__data.add(self.__len)) = value
         self.__len += 1usize
 
-    fn clear(inout self):
+    pub fn clear(inout self):
         self.__len = 0usize
 
-    fn bool contains(self, int value):
+    pub fn bool contains(self, int value):
         for i in (self.__len as int):
             if(__get(self, i) == value):
                 return true

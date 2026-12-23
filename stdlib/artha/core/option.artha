@@ -1,9 +1,9 @@
 // Zero-runtime core option & result types (ADR-012, ADR-016).
 
-enum Option[T]:
+pub enum Option[T]:
     None
     Some(T)
 
-enum Result[T, E]:
+pub enum Result[T, E]:
     Ok(T)
     Err(E)

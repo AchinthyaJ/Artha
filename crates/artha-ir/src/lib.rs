@@ -566,6 +566,134 @@ impl<'a> FnLower<'a> {
         }
     }
 
+    fn lower_stmt(&mut self, s: &HirStmt) {
+        match s {
+            HirStmt::Let { local, init, .. } => {
+                let v = self.lower_expr(init);
+                if !self.is_terminated(self.cur_bb) {
+                    self.emit(InstKind::StoreLocal(*local, v), TypeInterner::UNIT);
+                    if let Some(fid) = self.drop_flags.get(local.0 as usize).copied().flatten() {
+                        let tv = self.emit(InstKind::ConstBool(true), TypeInterner::BOOL);
+                        self.emit(InstKind::StoreLocal(fid, tv), TypeInterner::UNIT);
+                        let ty = self.f.locals[local.0 as usize].ty;
+                        self.drop_scope_stack.last_mut().unwrap().push((*local, ty, fid));
+                    }
+                }
+            }
+            HirStmt::Assign {
+                local,
+                field_path,
+                index,
+                value,
+                ..
+            } => {
+                let v = self.lower_expr(value);
+                if !self.is_terminated(self.cur_bb) {
+                    if let Some(idx_expr) = index {
+                        let iv = self.lower_expr(idx_expr);
+                        // Compute array type after optional field path
+                        let mut cur_ty = self.f.locals[local.0 as usize].ty;
+                        for &(sid, fidx) in field_path {
+                            cur_ty = self.structs[sid.0 as usize].fields[fidx].ty;
+                        }
+                        let (elem_ty, len) = match self.types.kind(cur_ty) {
+                            TypeKind::Array { elem, len } => (*elem, *len),
+                            _ => (value.ty, 0),
+                        };
+                        // Safe runtime bounds check (SPEC §13: never OOB UB!)
+                        let idx_u64 = if idx_expr.ty == TypeInterner::U64 || idx_expr.ty == TypeInterner::USIZE {
+                            iv
+                        } else {
+                            self.emit(
+                                if self.types.is_signed_int(idx_expr.ty) {
+                                    InstKind::SExt(iv)
+                                } else {
+                                    InstKind::ZExt(iv)
+                                },
+                                TypeInterner::U64,
+                            )
+                        };
+                        let len_v = self.emit(InstKind::ConstInt(len), TypeInterner::U64);
+                        let oob = self.emit(InstKind::ICmp(IntCmp::UGe, idx_u64, len_v), TypeInterner::BOOL);
+                        let trap_bb = self.new_block();
+                        let ok_bb = self.new_block();
+                        self.set_term(self.cur_bb, Terminator::Branch { cond: oob, then_bb: trap_bb, else_bb: ok_bb });
+                        self.cur_bb = trap_bb;
+                        self.set_term(self.cur_bb, Terminator::Trap);
+                        self.cur_bb = ok_bb;
+                        self.emit(
+                            InstKind::StoreElem {
+                                local: *local,
+                                field_path: field_path.clone(),
+                                index: idx_u64,
+                                elem_ty,
+                                len,
+                                value: v,
+                            },
+                            TypeInterner::UNIT,
+                        );
+                    } else if field_path.is_empty() {
+                        // An inout parameter borrows live storage. Its caller
+                        // owns the drop flag, but replacement drops the old value here.
+                        if self.f.locals[local.0 as usize].is_inout_ptr
+                            && self.types.flags(value.ty).has(TypeFlags::NEEDS_DROP)
+                        {
+                            let addr = self.emit(InstKind::LocalAddr(*local), value.ty);
+                            self.emit_drop_at_ptr(addr, value.ty);
+                        }
+                        if let Some(fid) = self.drop_flags.get(local.0 as usize).copied().flatten() {
+                            let ty = self.f.locals[local.0 as usize].ty;
+                            self.emit_drop_local_if_live(*local, ty, fid, true);
+                        }
+                        self.emit(InstKind::StoreLocal(*local, v), TypeInterner::UNIT);
+                        if let Some(fid) = self.drop_flags.get(local.0 as usize).copied().flatten() {
+                            let tv = self.emit(InstKind::ConstBool(true), TypeInterner::BOOL);
+                            self.emit(InstKind::StoreLocal(fid, tv), TypeInterner::UNIT);
+                        }
+                    } else {
+                        if self.types.flags(value.ty).has(TypeFlags::NEEDS_DROP) {
+                            let root_ty = self.f.locals[local.0 as usize].ty;
+                            let mut addr = self.emit(InstKind::LocalAddr(*local), root_ty);
+                            for &(sid, idx) in field_path {
+                                let ty = self.structs[sid.0 as usize].fields[idx].ty;
+                                addr = self.emit(InstKind::FieldAddr(addr, sid, idx), ty);
+                            }
+                            self.emit_drop_at_ptr(addr, value.ty);
+                        }
+                        self.emit(
+                            InstKind::StoreField(*local, field_path.clone(), v),
+                            TypeInterner::UNIT,
+                        );
+                    }
+                }
+            }
+            HirStmt::Expr(e) => {
+                let _ = self.lower_expr(e);
+            }
+            HirStmt::Return(val_opt, _) => {
+                let v = val_opt.as_ref().map(|e| self.lower_expr(e));
+                if !self.is_terminated(self.cur_bb) {
+                    self.emit_drops_down_to(0, true);
+                    self.set_term(self.cur_bb, Terminator::Return(v));
+                }
+            }
+            HirStmt::Break(_) => {
+                if let Some(&(_, brk_bb)) = self.loop_stack.last() {
+                    let depth = *self.loop_scope_depth.last().unwrap();
+                    self.emit_drops_down_to(depth, true);
+                    self.set_term(self.cur_bb, Terminator::Jump(brk_bb));
+                }
+            }
+            HirStmt::Continue(_) => {
+                if let Some(&(cont_bb, _)) = self.loop_stack.last() {
+                    let depth = *self.loop_scope_depth.last().unwrap();
+                    self.emit_drops_down_to(depth, true);
+                    self.set_term(self.cur_bb, Terminator::Jump(cont_bb));
+                }
+            }
+        }
+    }
+
     fn lower_block(&mut self, b: &HirBlock) -> Option<ValueId> {
         let scope_depth = self.drop_scope_stack.len();
         self.drop_scope_stack.push(Vec::new());
@@ -573,131 +701,7 @@ impl<'a> FnLower<'a> {
             if self.is_terminated(self.cur_bb) {
                 break;
             }
-            match s {
-                HirStmt::Let { local, init, .. } => {
-                    let v = self.lower_expr(init);
-                    if !self.is_terminated(self.cur_bb) {
-                        self.emit(InstKind::StoreLocal(*local, v), TypeInterner::UNIT);
-                        if let Some(fid) = self.drop_flags.get(local.0 as usize).copied().flatten() {
-                            let tv = self.emit(InstKind::ConstBool(true), TypeInterner::BOOL);
-                            self.emit(InstKind::StoreLocal(fid, tv), TypeInterner::UNIT);
-                            let ty = self.f.locals[local.0 as usize].ty;
-                            self.drop_scope_stack.last_mut().unwrap().push((*local, ty, fid));
-                        }
-                    }
-                }
-                HirStmt::Assign {
-                    local,
-                    field_path,
-                    index,
-                    value,
-                    ..
-                } => {
-                    let v = self.lower_expr(value);
-                    if !self.is_terminated(self.cur_bb) {
-                        if let Some(idx_expr) = index {
-                            let iv = self.lower_expr(idx_expr);
-                            // Compute array type after optional field path
-                            let mut cur_ty = self.f.locals[local.0 as usize].ty;
-                            for &(sid, fidx) in field_path {
-                                cur_ty = self.structs[sid.0 as usize].fields[fidx].ty;
-                            }
-                            let (elem_ty, len) = match self.types.kind(cur_ty) {
-                                TypeKind::Array { elem, len } => (*elem, *len),
-                                _ => (value.ty, 0),
-                            };
-                            // Safe runtime bounds check (SPEC §13: never OOB UB!)
-                            let idx_u64 = if idx_expr.ty == TypeInterner::U64 || idx_expr.ty == TypeInterner::USIZE {
-                                iv
-                            } else {
-                                self.emit(
-                                    if self.types.is_signed_int(idx_expr.ty) {
-                                        InstKind::SExt(iv)
-                                    } else {
-                                        InstKind::ZExt(iv)
-                                    },
-                                    TypeInterner::U64,
-                                )
-                            };
-                            let len_v = self.emit(InstKind::ConstInt(len), TypeInterner::U64);
-                            let oob = self.emit(InstKind::ICmp(IntCmp::UGe, idx_u64, len_v), TypeInterner::BOOL);
-                            let trap_bb = self.new_block();
-                            let ok_bb = self.new_block();
-                            self.set_term(self.cur_bb, Terminator::Branch { cond: oob, then_bb: trap_bb, else_bb: ok_bb });
-                            self.cur_bb = trap_bb;
-                            self.set_term(self.cur_bb, Terminator::Trap);
-                            self.cur_bb = ok_bb;
-                            self.emit(
-                                InstKind::StoreElem {
-                                    local: *local,
-                                    field_path: field_path.clone(),
-                                    index: idx_u64,
-                                    elem_ty,
-                                    len,
-                                    value: v,
-                                },
-                                TypeInterner::UNIT,
-                            );
-                        } else if field_path.is_empty() {
-                            // An inout parameter borrows live storage. Its caller
-                            // owns the drop flag, but replacement drops the old value here.
-                            if self.f.locals[local.0 as usize].is_inout_ptr
-                                && self.types.flags(value.ty).has(TypeFlags::NEEDS_DROP)
-                            {
-                                let addr = self.emit(InstKind::LocalAddr(*local), value.ty);
-                                self.emit_drop_at_ptr(addr, value.ty);
-                            }
-                            if let Some(fid) = self.drop_flags.get(local.0 as usize).copied().flatten() {
-                                let ty = self.f.locals[local.0 as usize].ty;
-                                self.emit_drop_local_if_live(*local, ty, fid, true);
-                            }
-                            self.emit(InstKind::StoreLocal(*local, v), TypeInterner::UNIT);
-                            if let Some(fid) = self.drop_flags.get(local.0 as usize).copied().flatten() {
-                                let tv = self.emit(InstKind::ConstBool(true), TypeInterner::BOOL);
-                                self.emit(InstKind::StoreLocal(fid, tv), TypeInterner::UNIT);
-                            }
-                        } else {
-                            if self.types.flags(value.ty).has(TypeFlags::NEEDS_DROP) {
-                                let root_ty = self.f.locals[local.0 as usize].ty;
-                                let mut addr = self.emit(InstKind::LocalAddr(*local), root_ty);
-                                for &(sid, idx) in field_path {
-                                    let ty = self.structs[sid.0 as usize].fields[idx].ty;
-                                    addr = self.emit(InstKind::FieldAddr(addr, sid, idx), ty);
-                                }
-                                self.emit_drop_at_ptr(addr, value.ty);
-                            }
-                            self.emit(
-                                InstKind::StoreField(*local, field_path.clone(), v),
-                                TypeInterner::UNIT,
-                            );
-                        }
-                    }
-                }
-                HirStmt::Expr(e) => {
-                    let _ = self.lower_expr(e);
-                }
-                HirStmt::Return(val_opt, _) => {
-                    let v = val_opt.as_ref().map(|e| self.lower_expr(e));
-                    if !self.is_terminated(self.cur_bb) {
-                        self.emit_drops_down_to(0, true);
-                        self.set_term(self.cur_bb, Terminator::Return(v));
-                    }
-                }
-                HirStmt::Break(_) => {
-                    if let Some(&(_, brk_bb)) = self.loop_stack.last() {
-                        let depth = *self.loop_scope_depth.last().unwrap();
-                        self.emit_drops_down_to(depth, true);
-                        self.set_term(self.cur_bb, Terminator::Jump(brk_bb));
-                    }
-                }
-                HirStmt::Continue(_) => {
-                    if let Some(&(cont_bb, _)) = self.loop_stack.last() {
-                        let depth = *self.loop_scope_depth.last().unwrap();
-                        self.emit_drops_down_to(depth, true);
-                        self.set_term(self.cur_bb, Terminator::Jump(cont_bb));
-                    }
-                }
-            }
+            self.lower_stmt(s);
         }
         let tail_val = if let Some(tail) = &b.tail {
             if !self.is_terminated(self.cur_bb) {
@@ -1071,6 +1075,20 @@ impl<'a> FnLower<'a> {
                     BinOp::And | BinOp::Or => unreachable!(),
                 }
             }
+            HirExprKind::WrappingBinary { op, lhs, rhs } => {
+                let lv = self.lower_expr(lhs);
+                let rv = self.lower_expr(rhs);
+                let is_signed = self.types.is_signed_int(lhs.ty);
+                match op {
+                    BinOp::Add => self.emit(InstKind::Add(lv, rv, OverflowMode::Wrap), e.ty),
+                    BinOp::Sub => self.emit(InstKind::Sub(lv, rv, OverflowMode::Wrap), e.ty),
+                    BinOp::Mul => self.emit(InstKind::Mul(lv, rv, OverflowMode::Wrap), e.ty),
+                    BinOp::Shl => self.emit(InstKind::Shl(lv, rv, OverflowMode::Wrap), e.ty),
+                    BinOp::Shr if is_signed => self.emit(InstKind::AShr(lv, rv, OverflowMode::Wrap), e.ty),
+                    BinOp::Shr => self.emit(InstKind::LShr(lv, rv, OverflowMode::Wrap), e.ty),
+                    _ => unreachable!("WrappingBinary only constructed for add/sub/mul/shl/shr"),
+                }
+            }
             HirExprKind::Cast { expr, to } => {
                 let v = self.lower_expr(expr);
                 let from = expr.ty;
@@ -1216,6 +1234,32 @@ impl<'a> FnLower<'a> {
                 }
                 self.loop_scope_depth.pop();
                 self.loop_stack.pop();
+                self.cur_bb = exit_bb;
+                self.emit(InstKind::ConstUnit, TypeInterner::UNIT)
+            }
+            HirExprKind::ForLoop { cond, step, body } => {
+                let cond_bb = self.new_block();
+                let body_bb = self.new_block();
+                let step_bb = self.new_block();
+                let exit_bb = self.new_block();
+                self.set_term(self.cur_bb, Terminator::Jump(cond_bb));
+                self.cur_bb = cond_bb;
+                let cv = self.lower_expr(cond);
+                self.set_term(self.cur_bb, Terminator::Branch { cond: cv, then_bb: body_bb, else_bb: exit_bb });
+                self.loop_stack.push((step_bb, exit_bb));
+                self.loop_scope_depth.push(self.drop_scope_stack.len());
+                self.cur_bb = body_bb;
+                let _ = self.lower_block(body);
+                if !self.is_terminated(self.cur_bb) {
+                    self.set_term(self.cur_bb, Terminator::Jump(step_bb));
+                }
+                self.loop_scope_depth.pop();
+                self.loop_stack.pop();
+                self.cur_bb = step_bb;
+                self.lower_stmt(step);
+                if !self.is_terminated(self.cur_bb) {
+                    self.set_term(self.cur_bb, Terminator::Jump(cond_bb));
+                }
                 self.cur_bb = exit_bb;
                 self.emit(InstKind::ConstUnit, TypeInterner::UNIT)
             }

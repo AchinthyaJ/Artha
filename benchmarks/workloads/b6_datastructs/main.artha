@@ -1,100 +1,109 @@
 // B6: datastructs (flat open-addressing hash map + LSD radix sort, identical algorithms).
 
-import alloc.vec
+import artha.alloc.vec
 
-fn hash_u64(x: u64) -> u64:
-    z = (x ^ (x >> 30u64)) * 0xbf58476d1ce4e5b9u64
-    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+fn u64 hash_u64(u64 x):
+    z = (x ^ (x >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
     return z ^ (z >> 31u64)
 
-fn run_hashmap(n: usize) -> u64:
+fn u64 run_hashmap(usize n):
     const CAP = 131072usize
     const MASK = 131071u64
-    keys: Vec[u64] = Vec::[u64].with_capacity(131072usize)
-    vals: Vec[u64] = Vec::[u64].with_capacity(131072usize)
-    used: Vec[u8] = Vec::[u8].with_capacity(131072usize)
-    for _ in 0..131072:
+    Vec[u64] keys = Vec::[u64].with_capacity(131072usize)
+    Vec[u64] vals = Vec::[u64].with_capacity(131072usize)
+    Vec[u8] used = Vec::[u8].with_capacity(131072usize)
+    for _ in (131072):
         keys.push(0u64)
         vals.push(0u64)
         used.push(0u8)
 
-    for i in 0..(n as i32):
+    for i in (n as i32):
         k = hash_u64((i as u64) + 1u64)
-        v = (i as u64) * 7u64 + 3u64
+        v = (i as u64).wrapping_mul(7u64).wrapping_add(3u64)
         slot = (k & 131071u64) as usize
         loop:
             u = 0u8
+            // SAFETY: masking keeps slot within all three initialized tables.
             unsafe:
                 u = *(used.ptr.add(slot))
-            if u == 0u8:
+            if(u == 0u8):
+                // SAFETY: slot is still masked to the table size.
                 unsafe:
                     *(used.ptr.add(slot)) = 1u8
                     *(keys.ptr.add(slot)) = k
                     *(vals.ptr.add(slot)) = v
                 break
             ek = 0u64
+            // SAFETY: slot has not changed since the masked lookup.
             unsafe:
                 ek = *(keys.ptr.add(slot))
-            if ek == k:
+            if(ek == k):
+                // SAFETY: slot is the same valid index as the key lookup.
                 unsafe:
                     *(vals.ptr.add(slot)) = v
                 break
             slot = (slot + 1usize) & 131071usize
 
     sum = 0u64
-    for i in 0..(n as i32):
+    for i in (n as i32):
         k = hash_u64((i as u64) + 1u64)
         slot = (k & 131071u64) as usize
         loop:
             u = 0u8
             ek = 0u64
+            // SAFETY: masking keeps slot within all three initialized tables.
             unsafe:
                 u = *(used.ptr.add(slot))
                 ek = *(keys.ptr.add(slot))
-            if u == 0u8:
+            if(u == 0u8):
                 break
-            if ek == k:
+            if(ek == k):
+                // SAFETY: vals and keys have the same initialized length.
                 unsafe:
-                    sum += *(vals.ptr.add(slot))
+                    sum = sum.wrapping_add(*(vals.ptr.add(slot)))
                 break
             slot = (slot + 1usize) & 131071usize
     return sum
 
-fn run_radix(n: usize) -> u64:
-    a: Vec[u32] = Vec::[u32].with_capacity(n)
-    b: Vec[u32] = Vec::[u32].with_capacity(n)
+fn u64 run_radix(usize n):
+    Vec[u32] a = Vec::[u32].with_capacity(n)
+    Vec[u32] b = Vec::[u32].with_capacity(n)
     state = 0x12345678u32
-    for _ in 0..(n as i32):
-        state = state * 1664525u32 + 1013904223u32
+    for _ in (n as i32):
+        state = state.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
         a.push(state)
         b.push(0u32)
 
     counts = [0usize; 256]
     pass = 0u32
-    while pass < 4u32:
+    while(pass < 4u32):
         shift = pass * 8u32
-        for c in 0..256:
+        for c in (256):
             counts[c] = 0usize
-        for i in 0..(n as i32):
+        for i in (n as i32):
             iu = i as usize
             v = 0u32
+            // SAFETY: iu is below n, the initialized length of both buffers.
             unsafe:
                 v = *(a.ptr.add(iu))
             bucket = ((v >> shift) & 255u32) as i32
             counts[bucket] += 1usize
         total = 0usize
-        for c in 0..256:
+        for c in (256):
             old = counts[c]
             counts[c] = total
             total += old
-        for i in 0..(n as i32):
+        for i in (n as i32):
             iu = i as usize
             v = 0u32
+            // SAFETY: iu is below n, the initialized length of both buffers.
             unsafe:
                 v = *(a.ptr.add(iu))
             bucket = ((v >> shift) & 255u32) as i32
             pos = counts[bucket]
             counts[bucket] = pos + 1usize
+            // SAFETY: prefix sums partition exactly n output slots.
             unsafe:
                 *(b.ptr.add(pos)) = v
         // swap buffers (via raw ptrs)
@@ -104,17 +113,18 @@ fn run_radix(n: usize) -> u64:
         pass += 1u32
 
     acc = 0u64
-    for i in 0..(n as i32):
+    for i in (n as i32):
         iu = i as usize
         v = 0u32
+        // SAFETY: iu is below n, the initialized length of both buffers.
         unsafe:
             v = *(a.ptr.add(iu))
-        if (i & 255) == 0:
-            acc = acc * 131u64 + (v as u64)
+        if((i & 255) == 0):
+            acc = acc.wrapping_mul(131u64).wrapping_add(v as u64)
     return acc
 
-fn main() -> i32:
+fn i32 main():
     h = run_hashmap(80000usize)
     r = run_radix(200000usize)
-    println(h, r)
+    output(h, r)
     return 0

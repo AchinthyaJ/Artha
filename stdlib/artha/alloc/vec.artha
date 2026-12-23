@@ -6,16 +6,16 @@ extern "C":
     fn *mut u8 realloc(*mut u8 ptr, usize size)
     fn free(*mut u8 ptr)
 
-struct Vec[T]:
-    *mut T ptr
-    usize len
+pub struct Vec[T]:
+    pub *mut T ptr
+    pub usize len
     usize cap
 
 impl[T] Vec[T]:
-    fn Self new():
+    pub fn Self new():
         return Self(ptr: 0 as *mut T, len: 0usize, cap: 0usize)
 
-    fn Self with_capacity(usize cap):
+    pub fn Self with_capacity(usize cap):
         if(cap == 0usize):
             return Self.new()
         bytes = cap * size_of::[T]()
@@ -23,7 +23,7 @@ impl[T] Vec[T]:
             p = realloc(0 as *mut u8, bytes) as *mut T
             return Self(ptr: p, len: 0usize, cap: cap)
 
-    fn push(inout self, T val):
+    pub fn push(inout self, T val):
         if(self.len == self.cap):
             new_cap = 4usize
             if(self.cap > 0usize):
@@ -36,13 +36,13 @@ impl[T] Vec[T]:
             *(self.ptr.add(self.len)) = val
         self.len += 1usize
 
-    fn Option[T] get(self, usize idx):
+    pub fn Option[T] get(self, usize idx):
         if(idx >= self.len):
             return Option::[T].None
         unsafe:
             return Option::[T].Some(*(self.ptr.add(idx)))
 
-    fn set(inout self, usize idx, T val):
+    pub fn set(inout self, usize idx, T val):
         if(idx >= self.len):
             return
         unsafe:

@@ -64,13 +64,15 @@ fn repr_artha_reorders_fields_and_rejects_recursive_structs() {
         let ty_id = ti.intern(TypeKind::Struct(sid));
         StructDef {
             id: sid,
+            is_pub: true,
+            file: artha_syntax::FileId(0),
             name: Symbol(id),
             name_str: "S".into(),
             repr,
             fields: vec![
-                FieldDef { name: Symbol(10), name_str: "a".into(), ty: TypeInterner::U8, default: None, span: Span::default() },
-                FieldDef { name: Symbol(11), name_str: "b".into(), ty: TypeInterner::I64, default: None, span: Span::default() },
-                FieldDef { name: Symbol(12), name_str: "c".into(), ty: TypeInterner::U8, default: None, span: Span::default() },
+                FieldDef { is_pub: true, name: Symbol(10), name_str: "a".into(), ty: TypeInterner::U8, default: None, span: Span::default() },
+                FieldDef { is_pub: true, name: Symbol(11), name_str: "b".into(), ty: TypeInterner::I64, default: None, span: Span::default() },
+                FieldDef { is_pub: true, name: Symbol(12), name_str: "c".into(), ty: TypeInterner::U8, default: None, span: Span::default() },
             ],
             ty_id,
             drop_fn: None,

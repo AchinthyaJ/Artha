@@ -8,7 +8,7 @@ struct Timespec:
 extern "C":
     fn i32 clock_gettime(i32 clk_id, *mut Timespec tp)
 
-fn u64 monotonic_ns():
+pub fn u64 monotonic_ns():
     ts = Timespec(sec: 0i64, nsec: 0i64)
     unsafe:
         clock_gettime(1, addr_of_mut(ts))

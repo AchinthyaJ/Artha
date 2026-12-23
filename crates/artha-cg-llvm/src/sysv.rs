@@ -255,6 +255,8 @@ mod tests {
         let ty_id = types.intern(TypeKind::Struct(sid));
         StructDef {
             id: sid,
+            is_pub: true,
+            file: artha_syntax::FileId(0),
             name: Symbol(id),
             name_str: format!("S{id}"),
             repr,
@@ -262,6 +264,7 @@ mod tests {
                 .into_iter()
                 .enumerate()
                 .map(|(i, (n, t))| FieldDef {
+                    is_pub: true,
                     name: Symbol(100 + i as u32),
                     name_str: n.to_owned(),
                     ty: t,
