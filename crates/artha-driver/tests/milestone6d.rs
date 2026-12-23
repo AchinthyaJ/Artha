@@ -25,6 +25,7 @@ fn compile_and_run_path(input: &PathBuf, out_bin: &PathBuf, opt: OptLevel) -> Re
             emit_obj: false,
             timings: false,
             timings_json: false,
+            verbose_errors: true,
         },
         &mut t,
     )?;
@@ -39,7 +40,7 @@ fn multi_file_import_stdlib_and_extern_dedup() {
     let math_p = dir.join("math_util.artha");
     let bin_p = dir.join("main.bin");
 
-    fs::write(&math_p, "fn sq(x: i32) -> i32:\n    return x * x\n").unwrap();
+    fs::write(&math_p, "fn int sq(int x):\n    return x * x\n").unwrap();
     fs::write(
         &main_p,
         r#"import math_util
@@ -48,21 +49,21 @@ import alloc.box
 import alloc.vec
 import std.time
 
-fn main() -> i32:
+fn int main():
     t0 = monotonic_ns()
     b = Box::[i32].new(sq(5))
-    v: Vec[i32] = Vec::[i32].new()
+    Vec[i32] v = Vec::[i32].new()
     v.push(b.get())
     v.push(17)
     t1 = monotonic_ns()
     ans = 0
-    match v.get(0usize):
-        Option.Some(val):
+    match(v.get(0usize)):
+        case Option.Some(val):
             ans = val
-        Option.None:
+        case Option.None:
             return 1
     println("m6d", ans, v.len, t1 >= t0)
-    if ans == 25 and v.len == 2usize and t1 >= t0:
+    if(ans == 25 and v.len == 2usize and t1 >= t0):
         return 0
     return 1
 "#,
@@ -81,21 +82,21 @@ fn circular_import_dedups_and_missing_module_errors() {
     let a = dir.join("a.artha");
     let b = dir.join("b.artha");
     let bin = dir.join("a.bin");
-    fs::write(&a, "import b\nfn main() -> i32:\n    return from_b() - 7\n").unwrap();
-    fs::write(&b, "import a\nfn from_b() -> i32:\n    return 7\n").unwrap();
+    fs::write(&a, "import b\nfn int main():\n    return from_b() - 7\n").unwrap();
+    fs::write(&b, "import a\nfn int from_b():\n    return 7\n").unwrap();
     let out = compile_and_run_path(&a, &bin, OptLevel::Dev).expect("circular import failed");
     assert!(out.status.success());
 
     let missing = dir.join("miss.artha");
-    fs::write(&missing, "import does_not_exist\nfn main() -> i32:\n    return 0\n").unwrap();
+    fs::write(&missing, "import does_not_exist\nfn int main():\n    return 0\n").unwrap();
     let err = compile_and_run_path(&missing, &bin, OptLevel::Dev).unwrap_err();
     assert!(err.contains("E0030"), "expected E0030, got: {err}");
 
     // Conflicting extern "C" signatures must fail with E0428.
     let c1 = dir.join("c1.artha");
     let c2 = dir.join("c2.artha");
-    fs::write(&c1, "import c2\nextern \"C\":\n    fn foo(x: i32) -> i32\nfn main() -> i32:\n    return 0\n").unwrap();
-    fs::write(&c2, "extern \"C\":\n    fn foo(x: i64) -> i32\n").unwrap();
+    fs::write(&c1, "import c2\nextern \"C\":\n    fn i32 foo(i32 x)\nfn int main():\n    return 0\n").unwrap();
+    fs::write(&c2, "extern \"C\":\n    fn i32 foo(i64 x)\n").unwrap();
     let err_conf = compile_and_run_path(&c1, &bin, OptLevel::Dev).unwrap_err();
     let _ = fs::remove_dir_all(&dir);
     assert!(err_conf.contains("E0428"), "expected E0428, got: {err_conf}");

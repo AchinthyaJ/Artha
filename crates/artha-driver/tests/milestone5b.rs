@@ -25,6 +25,7 @@ fn compile_and_run(name: &str, src: &str, opt: OptLevel) -> Result<std::process:
             emit_obj: false,
             timings: false,
             timings_json: false,
+            verbose_errors: true,
         },
         &mut t,
     );
@@ -42,25 +43,25 @@ fn enum_payloads_and_exhaustive_match() {
     Solid(u16)
     Fluid(u8, i64)
 
-fn opacity(v: Voxel) -> i64:
-    match v:
-        Voxel.Air:
+fn i64 opacity(Voxel v):
+    match(v):
+        case Voxel.Air:
             return 0i64
-        Voxel.Solid(id):
+        case Voxel.Solid(id):
             return id as i64
-        Voxel.Fluid(lvl, extra):
+        case Voxel.Fluid(lvl, extra):
             return (lvl as i64) + extra
 
-fn make_fluid(lvl: u8, extra: i64) -> Voxel:
+fn Voxel make_fluid(u8 lvl, i64 extra):
     return Voxel.Fluid(lvl, extra)
 
-fn main() -> i32:
+fn int main():
     a = opacity(Voxel.Air)
     b = opacity(Voxel.Solid(255u16))
     f = make_fluid(12u8, 1000i64)
     c = opacity(f)
     println("voxel", a, b, c)
-    if a == 0i64 and b == 255i64 and c == 1012i64:
+    if(a == 0i64 and b == 255i64 and c == 1012i64):
         return 0
     return 1
 "#;
@@ -73,9 +74,9 @@ fn main() -> i32:
     A
     B
 
-fn f(k: Kind) -> i32:
-    match k:
-        Kind.A:
+fn int f(Kind k):
+    match(k):
+        case Kind.A:
             return 1
     return 0
 "#;
@@ -85,23 +86,23 @@ fn f(k: Kind) -> i32:
 
 #[test]
 fn non_escaping_slices_and_adr006_rejections() {
-    let ok = r#"fn sum_slice(xs: Slice[i32]) -> i32:
+    let ok = r#"fn int sum_slice(Slice[i32] xs):
     total = 0
-    for i in 0..(xs.len() as i32):
+    for i in (xs.len() as i32):
         total += xs[i]
     return total
 
-fn double_all(xs: MutSlice[i32]):
-    for i in 0..(xs.len() as i32):
+fn double_all(MutSlice[i32] xs):
+    for i in (xs.len() as i32):
         xs[i] = xs[i] * 2
 
-fn main() -> i32:
+fn int main():
     arr = [1, 2, 3, 4, 5]
     s = sum_slice(arr.as_slice())
     double_all(arr.as_mut_slice())
     s2 = sum_slice(arr.as_slice())
     println("slices", s, s2)
-    if s == 15 and s2 == 30:
+    if(s == 15 and s2 == 30):
         return 0
     return 1
 "#;
@@ -112,7 +113,7 @@ fn main() -> i32:
     // E0410: storing non-escaping Slice in struct forbidden
     let e_struct = compile_and_run(
         "esc_struct",
-        "struct Bad:\n    xs: Slice[i32]\nfn main() -> i32:\n    return 0\n",
+        "struct Bad:\n    Slice[i32] xs\nfn int main():\n    return 0\n",
         OptLevel::Dev,
     )
     .unwrap_err();
@@ -121,7 +122,7 @@ fn main() -> i32:
     // E0410: storing non-escaping Slice in enum forbidden
     let e_enum = compile_and_run(
         "esc_enum",
-        "enum Bad:\n    View(Slice[i32])\nfn main() -> i32:\n    return 0\n",
+        "enum Bad:\n    View(Slice[i32])\nfn int main():\n    return 0\n",
         OptLevel::Dev,
     )
     .unwrap_err();
@@ -130,7 +131,7 @@ fn main() -> i32:
     // E0411: returning Slice derived from local array forbidden
     let e_ret = compile_and_run(
         "esc_ret",
-        "fn dangle() -> Slice[i32]:\n    a = [1, 2, 3]\n    v = a.as_slice()\n    return v\nfn main() -> i32:\n    return 0\n",
+        "fn Slice[i32] dangle():\n    a = [1, 2, 3]\n    v = a.as_slice()\n    return v\nfn int main():\n    return 0\n",
         OptLevel::Dev,
     )
     .unwrap_err();
@@ -139,7 +140,7 @@ fn main() -> i32:
     // E0384: writing through immutable Slice forbidden
     let e_imm = compile_and_run(
         "imm_slice",
-        "fn bad(xs: Slice[i32]):\n    xs[0] = 5\nfn main() -> i32:\n    return 0\n",
+        "fn bad(Slice[i32] xs):\n    xs[0] = 5\nfn int main():\n    return 0\n",
         OptLevel::Dev,
     )
     .unwrap_err();
@@ -148,7 +149,7 @@ fn main() -> i32:
     // E0384: taking MutSlice of immutable const array forbidden
     let e_cmut = compile_and_run(
         "const_mut_slice",
-        "fn take(xs: MutSlice[i32]):\n    xs[0] = 1\nfn main() -> i32:\n    const a = [1, 2, 3]\n    take(a.as_mut_slice())\n    return 0\n",
+        "fn take(MutSlice[i32] xs):\n    xs[0] = 1\nfn int main():\n    const a = [1, 2, 3]\n    take(a.as_mut_slice())\n    return 0\n",
         OptLevel::Dev,
     )
     .unwrap_err();
@@ -157,7 +158,7 @@ fn main() -> i32:
     // E0411: reassignment escape forbidden
     let e_reassign = compile_and_run(
         "esc_reassign",
-        "fn dangle(p: Slice[i32]) -> Slice[i32]:\n    a = [1, 2, 3]\n    v = p\n    v = a.as_slice()\n    return v\nfn main() -> i32:\n    return 0\n",
+        "fn Slice[i32] dangle(Slice[i32] p):\n    a = [1, 2, 3]\n    v = p\n    v = a.as_slice()\n    return v\nfn int main():\n    return 0\n",
         OptLevel::Dev,
     )
     .unwrap_err();
@@ -166,7 +167,7 @@ fn main() -> i32:
     // E0411: call-mediated escape forbidden
     let e_call = compile_and_run(
         "esc_call",
-        "fn id(x: Slice[i32]) -> Slice[i32]:\n    return x\nfn dangle() -> Slice[i32]:\n    a = [1, 2, 3]\n    return id(a.as_slice())\nfn main() -> i32:\n    return 0\n",
+        "fn Slice[i32] id(Slice[i32] x):\n    return x\nfn Slice[i32] dangle():\n    a = [1, 2, 3]\n    return id(a.as_slice())\nfn int main():\n    return 0\n",
         OptLevel::Dev,
     )
     .unwrap_err();
@@ -175,7 +176,7 @@ fn main() -> i32:
     // E0384: rebinding a MutSlice parameter handle forbidden
     let e_rebind = compile_and_run(
         "rebind_slice",
-        "fn bad(xs: MutSlice[i32], ys: MutSlice[i32]):\n    xs = ys\nfn main() -> i32:\n    return 0\n",
+        "fn bad(MutSlice[i32] xs, MutSlice[i32] ys):\n    xs = ys\nfn int main():\n    return 0\n",
         OptLevel::Dev,
     )
     .unwrap_err();
@@ -184,7 +185,7 @@ fn main() -> i32:
     // Slice bounds traps at index == len and negative index in both Dev and ReleaseO2
     let oob_hi = compile_and_run(
         "slice_oob_hi",
-        "fn get_at(xs: Slice[i32], i: i32) -> i32:\n    return xs[i]\nfn main() -> i32:\n    a = [10, 20, 30]\n    return get_at(a.as_slice(), 3)\n",
+        "fn int get_at(Slice[i32] xs, int i):\n    return xs[i]\nfn int main():\n    a = [10, 20, 30]\n    return get_at(a.as_slice(), 3)\n",
         OptLevel::ReleaseO2,
     )
     .expect("slice oob hi compile failed");
@@ -192,7 +193,7 @@ fn main() -> i32:
 
     let oob_neg = compile_and_run(
         "slice_oob_neg",
-        "fn get_at(xs: Slice[i32], i: i32) -> i32:\n    return xs[i]\nfn main() -> i32:\n    a = [10, 20, 30]\n    return get_at(a.as_slice(), -1)\n",
+        "fn int get_at(Slice[i32] xs, int i):\n    return xs[i]\nfn int main():\n    a = [10, 20, 30]\n    return get_at(a.as_slice(), -1)\n",
         OptLevel::ReleaseO2,
     )
     .expect("slice oob neg compile failed");

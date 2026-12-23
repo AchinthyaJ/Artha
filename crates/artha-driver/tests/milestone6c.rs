@@ -29,6 +29,7 @@ fn compile_and_run_timed(
             emit_obj: false,
             timings: false,
             timings_json: false,
+            verbose_errors: true,
         },
         &mut t,
     );
@@ -42,20 +43,20 @@ fn compile_and_run_timed(
 #[test]
 fn generic_box_vec_option_and_dedup() {
     let src = r#"extern "C":
-    fn malloc(size: usize) -> *mut u8
-    fn realloc(ptr: *mut u8, size: usize) -> *mut u8
-    fn free(ptr: *mut u8)
+    fn *mut u8 malloc(usize size)
+    fn *mut u8 realloc(*mut u8 ptr, usize size)
+    fn free(*mut u8 ptr)
 
 struct Point:
-    x: i32
-    y: i32
+    int x
+    int y
 
 struct Pair[A, B]:
-    first: A
-    second: B
+    A first
+    B second
 
 impl[A, B] Pair[A, B]:
-    fn make(a: A, b: B) -> Self:
+    fn Self make(A a, B b):
         return Self(first: a, second: b)
 
 enum Option[T]:
@@ -63,17 +64,17 @@ enum Option[T]:
     Some(T)
 
 struct Box[T]:
-    ptr: *mut T
+    *mut T ptr
 
 impl[T] Box[T]:
-    fn new(val: T) -> Self:
+    fn Self new(T val):
         sz = size_of::[T]()
         unsafe:
             p = malloc(sz) as *mut T
             *p = val
             return Self(ptr: p)
 
-    fn get(self) -> T:
+    fn T get(self):
         unsafe:
             return *(self.ptr)
 
@@ -82,18 +83,18 @@ impl[T] Box[T]:
             free(self.ptr as *mut u8)
 
 struct Vec[T]:
-    ptr: *mut T
-    len: usize
-    cap: usize
+    *mut T ptr
+    usize len
+    usize cap
 
 impl[T] Vec[T]:
-    fn new() -> Self:
+    fn Self new():
         return Self(ptr: 0 as *mut T, len: 0usize, cap: 0usize)
 
-    fn push(inout self, val: T):
-        if self.len == self.cap:
+    fn push(inout self, T val):
+        if(self.len == self.cap):
             new_cap = 4usize
-            if self.cap > 0usize:
+            if(self.cap > 0usize):
                 new_cap = self.cap * 2usize
             bytes = new_cap * size_of::[T]()
             unsafe:
@@ -104,34 +105,34 @@ impl[T] Vec[T]:
             *dst = val
         self.len += 1usize
 
-    fn get(self, idx: usize) -> Option[T]:
-        if idx >= self.len:
+    fn Option[T] get(self, usize idx):
+        if(idx >= self.len):
             return Option::[T].None
         unsafe:
             return Option::[T].Some(*(self.ptr.add(idx)))
 
     fn drop(inout self):
-        if !self.ptr.is_null():
+        if(!self.ptr.is_null()):
             unsafe:
                 free(self.ptr as *mut u8)
 
-fn identity[T](x: T) -> T:
+fn T identity[T](T x):
     return x
 
-fn unwrap_or_i32(opt: Option[i32], fallback: i32) -> i32:
-    match opt:
-        Option.Some(v):
+fn int unwrap_or_i32(Option[i32] opt, int fallback):
+    match(opt):
+        case Option.Some(v):
             return v
-        Option.None:
+        case Option.None:
             return fallback
     return fallback
 
-fn main() -> i32:
+fn int main():
     b1 = Box::[i32].new(42)
     b2 = Box::[i32].new(100)
     b3 = Box::[Point].new(Point(x: 3, y: 4))
     p = Pair::[i32, f64].make(identity::[i32](7), 2.5)
-    v: Vec[i32] = Vec::[i32].new()
+    Vec[i32] v = Vec::[i32].new()
     v.push(10)
     v.push(20)
     v.push(30)
@@ -143,7 +144,7 @@ fn main() -> i32:
     pt = b3.get()
     sz_b = size_of::[Box[i32]]()
     println("gen", b1.get(), b2.get(), pt.x + pt.y, p.first, x0, x4, x9, sz_b, v.len)
-    if b1.get() == 42 and b2.get() == 100 and pt.x + pt.y == 7 and p.first == 7 and x0 == 10 and x4 == 50 and x9 == -1 and sz_b == 8usize and v.len == 5usize:
+    if(b1.get() == 42 and b2.get() == 100 and pt.x + pt.y == 7 and p.first == 7 and x0 == 10 and x4 == 50 and x9 == -1 and sz_b == 8usize and v.len == 5usize):
         return 0
     return 1
 "#;
@@ -168,13 +169,13 @@ fn main() -> i32:
 fn generic_negative_diagnostics_and_recursion_limit() {
     // E0275: infinite polymorphic recursion stops at MAX_MONO_DEPTH = 128
     let inf = r#"struct Wrap[T]:
-    x: i32
+    int x
 
 struct Inf[T]:
-    next: Inf[Wrap[T]]
+    Inf[Wrap[T]] next
 
-fn main() -> i32:
-    a: Inf[i32] = Inf::[i32](next: Inf::[i32](next: Inf::[i32](next: Inf::[i32])))
+fn int main():
+    Inf[i32] a = Inf::[i32](next: Inf::[i32](next: Inf::[i32](next: Inf::[i32])))
     return 0
 "#;
     let err_inf = compile_and_run_timed("gen_inf", inf, OptLevel::Dev).unwrap_err();
@@ -182,11 +183,11 @@ fn main() -> i32:
 
     // E0107: wrong generic arity
     let arity = r#"struct Pair[A, B]:
-    a: A
-    b: B
+    A a
+    B b
 
-fn main() -> i32:
-    p: Pair[i32] = Pair::[i32](a: 1, b: 2)
+fn int main():
+    Pair[i32] p = Pair::[i32](a: 1, b: 2)
     return 0
 "#;
     let err_arity = compile_and_run_timed("gen_arity", arity, OptLevel::Dev).unwrap_err();
@@ -194,9 +195,9 @@ fn main() -> i32:
 
     // E0410: instantiating generic struct with non-escaping Slice[i32] rejected!
     let esc = r#"struct Holder[T]:
-    val: T
+    T val
 
-fn main() -> i32:
+fn int main():
     a = [1, 2, 3]
     h = Holder::[Slice[i32]](val: a.as_slice())
     return 0

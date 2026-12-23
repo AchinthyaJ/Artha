@@ -29,6 +29,7 @@ enum CanonTy {
     Unit,
     Never,
     Array(Box<CanonTy>, u64),
+    GrowArray(Box<CanonTy>),
     Slice(Box<CanonTy>, bool),
     RawPtr(Box<CanonTy>, bool),
     Error,
@@ -49,6 +50,7 @@ impl CanonTy {
             CanonTy::Unit => "unit".to_owned(),
             CanonTy::Never => "never".to_owned(),
             CanonTy::Array(el, len) => format!("arr_{}_{len}", el.mangle(interner)),
+            CanonTy::GrowArray(el) => format!("garr_{}", el.mangle(interner)),
             CanonTy::Slice(el, false) => format!("slice_{}", el.mangle(interner)),
             CanonTy::Slice(el, true) => format!("mslice_{}", el.mangle(interner)),
             CanonTy::RawPtr(el, false) => format!("cptr_{}", el.mangle(interner)),
@@ -102,6 +104,8 @@ pub fn monomorphize(src: &Ast, interner: &mut Interner, diags: &mut DiagSink) ->
     if !any_gen_use {
         let mut out = Ast {
             imports: Vec::new(),
+            type_aliases: src.type_aliases.clone(),
+            consts: src.consts.clone(),
             structs: src.structs.clone(),
             enums: src.enums.clone(),
             impls: src.impls.clone(),
@@ -148,15 +152,24 @@ pub fn monomorphize(src: &Ast, interner: &mut Interner, diags: &mut DiagSink) ->
                     is_pub: f.is_pub,
                     name: f.name,
                     ty: m.rewrite_type(f.ty, &empty_env, 0),
+                    width_override: f.width_override,
+                    default: f.default.map(|e| m.rewrite_expr(e, &empty_env, 0)),
                     span: f.span,
                 })
+                .collect();
+            let methods = sd
+                .methods
+                .iter()
+                .map(|fd| m.rewrite_fn(fd, fd.name, &empty_env, 0))
                 .collect();
             m.out.structs.push(StructDecl {
                 is_pub: sd.is_pub,
                 repr: sd.repr,
                 name: sd.name,
                 type_params: Vec::new(),
+                interfaces: sd.interfaces.clone(),
                 fields,
+                methods,
                 span: sd.span,
             });
         }
@@ -240,6 +253,7 @@ impl<'a> Mono<'a> {
             TypeAstKind::Unit => CanonTy::Unit,
             TypeAstKind::Never => CanonTy::Never,
             TypeAstKind::Array { elem, len } => CanonTy::Array(Box::new(self.to_canon(elem, env)), len),
+            TypeAstKind::GrowArray { elem } => CanonTy::GrowArray(Box::new(self.to_canon(elem, env))),
             TypeAstKind::Slice { elem, mutable } => CanonTy::Slice(Box::new(self.to_canon(elem, env)), mutable),
             TypeAstKind::RawPtr { mutable, inner } => CanonTy::RawPtr(Box::new(self.to_canon(inner, env)), mutable),
             TypeAstKind::Error => CanonTy::Error,
@@ -258,6 +272,10 @@ impl<'a> Mono<'a> {
             CanonTy::Array(el, len) => {
                 let inner = self.emit_canon_type(el, span, depth);
                 self.out.add_type(TypeAstKind::Array { elem: inner, len: *len }, span)
+            }
+            CanonTy::GrowArray(el) => {
+                let inner = self.emit_canon_type(el, span, depth);
+                self.out.add_type(TypeAstKind::GrowArray { elem: inner }, span)
             }
             CanonTy::Slice(el, mutable) => {
                 let inner = self.emit_canon_type(el, span, depth);
@@ -321,15 +339,24 @@ impl<'a> Mono<'a> {
                     is_pub: f.is_pub,
                     name: f.name,
                     ty: self.rewrite_type(f.ty, &sub_env, depth + 1),
+                    width_override: f.width_override,
+                    default: f.default.map(|e| self.rewrite_expr(e, &sub_env, depth + 1)),
                     span: f.span,
                 })
+                .collect();
+            let methods = sd
+                .methods
+                .iter()
+                .map(|fd| self.rewrite_fn(fd, fd.name, &sub_env, depth + 1))
                 .collect();
             self.out.structs.push(StructDecl {
                 is_pub: sd.is_pub,
                 repr: sd.repr,
                 name: mangled,
                 type_params: Vec::new(),
+                interfaces: sd.interfaces.clone(),
                 fields,
+                methods,
                 span: sd.span,
             });
             self.instantiate_impls(name, mangled, args, depth + 1);
@@ -504,6 +531,19 @@ impl<'a> Mono<'a> {
     fn rewrite_stmt(&mut self, sid: StmtId, env: &HashMap<Symbol, CanonTy>, depth: u32) -> StmtId {
         let s = self.src.stmts[sid.0 as usize].clone();
         let kind = match s.kind {
+            StmtKind::VarDecl { is_const, ty, name, width_override, init } => StmtKind::VarDecl {
+                is_const,
+                ty: ty.map(|t| self.rewrite_type(t, env, depth)),
+                name,
+                width_override,
+                init: init.map(|e| self.rewrite_expr(e, env, depth)),
+            },
+            StmtKind::IncDec { target, fields, index, is_inc } => StmtKind::IncDec {
+                target,
+                fields,
+                index: index.map(|e| self.rewrite_expr(e, env, depth)),
+                is_inc,
+            },
             StmtKind::Const { name, ty, init } => StmtKind::Const {
                 name,
                 ty: ty.map(|t| self.rewrite_type(t, env, depth)),
@@ -537,7 +577,23 @@ impl<'a> Mono<'a> {
             ExprKind::IntLit(v, s) => ExprKind::IntLit(v, s),
             ExprKind::FloatLit(v, s) => ExprKind::FloatLit(v, s),
             ExprKind::BoolLit(b) => ExprKind::BoolLit(b),
+            ExprKind::CharLit(c) => ExprKind::CharLit(c),
             ExprKind::StrLit(s) => ExprKind::StrLit(s),
+            ExprKind::InterpStr(parts) => ExprKind::InterpStr(
+                parts
+                    .into_iter()
+                    .map(|p| match p {
+                        InterpPart::Lit(bytes) => InterpPart::Lit(bytes),
+                        InterpPart::Expr(e) => InterpPart::Expr(self.rewrite_expr(e, env, depth)),
+                    })
+                    .collect(),
+            ),
+            ExprKind::MapLit(pairs) => ExprKind::MapLit(
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| (self.rewrite_expr(k, env, depth), self.rewrite_expr(v, env, depth)))
+                    .collect(),
+            ),
             ExprKind::UnitLit => ExprKind::UnitLit,
             ExprKind::Ident(s) => ExprKind::Ident(s),
             ExprKind::GenericRef { name, type_args } => {
@@ -668,6 +724,39 @@ impl<'a> Mono<'a> {
                 inclusive,
                 body: self.rewrite_block(body, env, depth),
             },
+            ExprKind::For { var, spec, body } => {
+                let spec = match spec {
+                    ForSpecAst::Single(e) => ForSpecAst::Single(self.rewrite_expr(e, env, depth)),
+                    ForSpecAst::CountStep { end, step } => ForSpecAst::CountStep {
+                        end: self.rewrite_expr(end, env, depth),
+                        step: ForStepAst {
+                            var: step.var,
+                            kind: match step.kind {
+                                ForStepKind::Inc => ForStepKind::Inc,
+                                ForStepKind::Dec => ForStepKind::Dec,
+                                ForStepKind::Add(e) => ForStepKind::Add(self.rewrite_expr(e, env, depth)),
+                                ForStepKind::Sub(e) => ForStepKind::Sub(self.rewrite_expr(e, env, depth)),
+                            },
+                            span: step.span,
+                        },
+                    },
+                    ForSpecAst::RangeStep { start, end, step } => ForSpecAst::RangeStep {
+                        start: self.rewrite_expr(start, env, depth),
+                        end: self.rewrite_expr(end, env, depth),
+                        step: ForStepAst {
+                            var: step.var,
+                            kind: match step.kind {
+                                ForStepKind::Inc => ForStepKind::Inc,
+                                ForStepKind::Dec => ForStepKind::Dec,
+                                ForStepKind::Add(e) => ForStepKind::Add(self.rewrite_expr(e, env, depth)),
+                                ForStepKind::Sub(e) => ForStepKind::Sub(self.rewrite_expr(e, env, depth)),
+                            },
+                            span: step.span,
+                        },
+                    },
+                };
+                ExprKind::For { var, spec, body: self.rewrite_block(body, env, depth) }
+            }
             ExprKind::Unsafe { body } => ExprKind::Unsafe {
                 body: self.rewrite_block(body, env, depth),
             },

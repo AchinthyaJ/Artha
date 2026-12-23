@@ -701,6 +701,7 @@ impl<'a> FnLower<'a> {
     fn lower_expr(&mut self, e: &HirExpr) -> ValueId {
         match &e.kind {
             HirExprKind::IntLit(v) => self.emit(InstKind::ConstInt(*v as u64), e.ty),
+            HirExprKind::CharLit(c) => self.emit(InstKind::ConstInt(*c as u64), e.ty),
             HirExprKind::FloatLit(v) => self.emit(InstKind::ConstFloat(v.to_bits()), e.ty),
             HirExprKind::BoolLit(b) => self.emit(InstKind::ConstBool(*b), TypeInterner::BOOL),
             HirExprKind::StrLit(bytes) => self.emit(InstKind::ConstBytes(bytes.clone()), e.ty),

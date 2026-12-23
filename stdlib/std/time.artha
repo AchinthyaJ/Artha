@@ -2,13 +2,13 @@
 
 #[repr(C)]
 struct Timespec:
-    sec: i64
-    nsec: i64
+    i64 sec
+    i64 nsec
 
 extern "C":
-    fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32
+    fn i32 clock_gettime(i32 clk_id, *mut Timespec tp)
 
-fn monotonic_ns() -> u64:
+fn u64 monotonic_ns():
     ts = Timespec(sec: 0i64, nsec: 0i64)
     unsafe:
         clock_gettime(1, addr_of_mut(ts))

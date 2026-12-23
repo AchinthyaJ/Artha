@@ -92,6 +92,7 @@ pub enum TypeAstKind {
     Unit,
     Never,
     Array { elem: TypeAstId, len: u64 },
+    GrowArray { elem: TypeAstId },
     Slice { elem: TypeAstId, mutable: bool },
     RawPtr { mutable: bool, inner: TypeAstId },
     Error,
@@ -102,6 +103,8 @@ pub struct FieldDecl {
     pub is_pub: bool,
     pub name: Symbol,
     pub ty: TypeAstId,
+    pub width_override: Option<Symbol>,
+    pub default: Option<ExprId>,
     pub span: Span,
 }
 
@@ -156,7 +159,27 @@ pub struct StructDecl {
     pub repr: ReprKind,
     pub name: Symbol,
     pub type_params: Vec<Symbol>,
+    pub interfaces: Vec<Symbol>,
     pub fields: Vec<FieldDecl>,
+    pub methods: Vec<FnDecl>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct TypeAliasDecl {
+    pub is_pub: bool,
+    pub name: Symbol,
+    pub ty: TypeAstId,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConstDecl {
+    pub is_pub: bool,
+    pub ty: Option<TypeAstId>,
+    pub name: Symbol,
+    pub width_override: Option<Symbol>,
+    pub init: ExprId,
     pub span: Span,
 }
 
@@ -195,7 +218,49 @@ pub struct StmtAst {
 }
 
 #[derive(Clone, Debug)]
+pub enum ForStepKind {
+    Inc,
+    Dec,
+    Add(ExprId),
+    Sub(ExprId),
+}
+
+#[derive(Clone, Debug)]
+pub struct ForStepAst {
+    pub var: Symbol,
+    pub kind: ForStepKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum ForSpecAst {
+    Single(ExprId),
+    CountStep {
+        end: ExprId,
+        step: ForStepAst,
+    },
+    RangeStep {
+        start: ExprId,
+        end: ExprId,
+        step: ForStepAst,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum InterpPart {
+    Lit(Vec<u8>),
+    Expr(ExprId),
+}
+
+#[derive(Clone, Debug)]
 pub enum StmtKind {
+    VarDecl {
+        is_const: bool,
+        ty: Option<TypeAstId>,
+        name: Symbol,
+        width_override: Option<Symbol>,
+        init: Option<ExprId>,
+    },
     Const {
         name: Symbol,
         ty: Option<TypeAstId>,
@@ -208,6 +273,12 @@ pub enum StmtKind {
         index: Option<ExprId>,
         op: AssignOp,
         value: ExprId,
+    },
+    IncDec {
+        target: Symbol,
+        fields: Vec<Symbol>,
+        index: Option<ExprId>,
+        is_inc: bool,
     },
     DerefAssign {
         ptr: ExprId,
@@ -245,7 +316,10 @@ pub enum ExprKind {
     IntLit(u128, Option<Symbol>),
     FloatLit(f64, Option<Symbol>),
     BoolLit(bool),
+    CharLit(char),
     StrLit(Symbol),
+    InterpStr(Vec<InterpPart>),
+    MapLit(Vec<(ExprId, ExprId)>),
     UnitLit,
     Ident(Symbol),
     GenericRef {
@@ -316,6 +390,11 @@ pub enum ExprKind {
         inclusive: bool,
         body: BlockId,
     },
+    For {
+        var: Symbol,
+        spec: ForSpecAst,
+        body: BlockId,
+    },
     Unsafe {
         body: BlockId,
     },
@@ -326,12 +405,15 @@ pub enum ExprKind {
 #[derive(Clone, Debug)]
 pub struct ImportDecl {
     pub path: Vec<Symbol>,
+    pub alias: Option<Symbol>,
     pub span: Span,
 }
 
 #[derive(Debug, Default)]
 pub struct Ast {
     pub imports: Vec<ImportDecl>,
+    pub type_aliases: Vec<TypeAliasDecl>,
+    pub consts: Vec<ConstDecl>,
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
     pub impls: Vec<ImplDecl>,
@@ -369,6 +451,8 @@ impl Ast {
 
     pub fn node_count(&self) -> usize {
         self.imports.len()
+            + self.type_aliases.len()
+            + self.consts.len()
             + self.structs.len()
             + self.enums.len()
             + self.impls.len()
@@ -393,8 +477,33 @@ impl Ast {
         for mut sd in other.structs {
             for f in &mut sd.fields {
                 f.ty = mt(f.ty);
+                if let Some(d) = &mut f.default {
+                    *d = me(*d);
+                }
+            }
+            for m in &mut sd.methods {
+                for p in &mut m.params {
+                    p.ty = mt(p.ty);
+                }
+                if let Some(r) = &mut m.ret {
+                    *r = mt(*r);
+                }
+                if let Some(b) = &mut m.body {
+                    *b = mb(*b);
+                }
             }
             self.structs.push(sd);
+        }
+        for mut ta in other.type_aliases {
+            ta.ty = mt(ta.ty);
+            self.type_aliases.push(ta);
+        }
+        for mut c in other.consts {
+            if let Some(t) = &mut c.ty {
+                *t = mt(*t);
+            }
+            c.init = me(c.init);
+            self.consts.push(c);
         }
         for mut ed in other.enums {
             for v in &mut ed.variants {
@@ -439,6 +548,10 @@ impl Ast {
         }
         for mut s in other.stmts {
             match &mut s.kind {
+                StmtKind::VarDecl { ty, init, .. } => {
+                    if let Some(t) = ty { *t = mt(*t); }
+                    if let Some(e) = init { *e = me(*e); }
+                }
                 StmtKind::Const { ty, init, .. } => {
                     if let Some(t) = ty { *t = mt(*t); }
                     *init = me(*init);
@@ -447,6 +560,9 @@ impl Ast {
                     if let Some(t) = ty { *t = mt(*t); }
                     if let Some(i) = index { *i = me(*i); }
                     *value = me(*value);
+                }
+                StmtKind::IncDec { index, .. } => {
+                    if let Some(i) = index { *i = me(*i); }
                 }
                 StmtKind::DerefAssign { ptr, value, .. } => {
                     *ptr = me(*ptr);
@@ -521,9 +637,42 @@ impl Ast {
                     *end = me(*end);
                     *body = mb(*body);
                 }
+                ExprKind::For { spec, body, .. } => {
+                    match spec {
+                        ForSpecAst::Single(e) => *e = me(*e),
+                        ForSpecAst::CountStep { end, step } => {
+                            *end = me(*end);
+                            if let ForStepKind::Add(e) | ForStepKind::Sub(e) = &mut step.kind {
+                                *e = me(*e);
+                            }
+                        }
+                        ForSpecAst::RangeStep { start, end, step } => {
+                            *start = me(*start);
+                            *end = me(*end);
+                            if let ForStepKind::Add(e) | ForStepKind::Sub(e) = &mut step.kind {
+                                *e = me(*e);
+                            }
+                        }
+                    }
+                    *body = mb(*body);
+                }
+                ExprKind::InterpStr(parts) => {
+                    for p in parts {
+                        if let InterpPart::Expr(ex) = p {
+                            *ex = me(*ex);
+                        }
+                    }
+                }
+                ExprKind::MapLit(pairs) => {
+                    for (k, v) in pairs {
+                        *k = me(*k);
+                        *v = me(*v);
+                    }
+                }
                 ExprKind::IntLit(..)
                 | ExprKind::FloatLit(..)
                 | ExprKind::BoolLit(_)
+                | ExprKind::CharLit(_)
                 | ExprKind::StrLit(_)
                 | ExprKind::UnitLit
                 | ExprKind::Ident(_)
@@ -537,6 +686,7 @@ impl Ast {
                     for a in args { *a = mt(*a); }
                 }
                 TypeAstKind::Array { elem, .. }
+                | TypeAstKind::GrowArray { elem }
                 | TypeAstKind::Slice { elem, .. }
                 | TypeAstKind::RawPtr { inner: elem, .. } => *elem = mt(*elem),
                 TypeAstKind::Named(_) | TypeAstKind::Unit | TypeAstKind::Never | TypeAstKind::Error => {}

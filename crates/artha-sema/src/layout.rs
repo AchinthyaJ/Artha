@@ -81,6 +81,18 @@ impl LayoutCache {
                 enum_payload_offset: 0,
                 enum_payload_size: 0,
             },
+            // { ptr: *mut T, len: usize, cap: usize } — not yet backed by an
+            // allocator (ADR-017 Phase C), but the layout is fixed now so struct
+            // fields of this type can be sized.
+            TypeKind::GrowArray { .. } => TypeLayout {
+                size: 24,
+                align: 8,
+                field_offsets: vec![0, 8, 16],
+                physical_order: vec![0, 1, 2],
+                enum_tag_size: 0,
+                enum_payload_offset: 0,
+                enum_payload_size: 0,
+            },
             TypeKind::Error => scalar(4),
             TypeKind::Array { elem, len } => {
                 let el = self.layout_of_all(elem, types, structs, enums);

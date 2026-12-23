@@ -171,7 +171,9 @@ pub enum Severity {
 pub struct Diagnostic {
     pub severity: Severity,
     pub code: &'static str,
+    pub title: Option<String>,
     pub message: String,
+    pub hint: Option<String>,
     pub span: Span,
 }
 
@@ -196,7 +198,33 @@ impl DiagSink {
         self.diagnostics.push(Diagnostic {
             severity: Severity::Error,
             code,
+            title: None,
             message: message.into(),
+            hint: None,
+            span,
+        });
+    }
+
+    /// Emits a human-readable diagnostic (ADR-017 §23): title, plain-English why, and fix hint.
+    pub fn rich(
+        &mut self,
+        code: &'static str,
+        title: impl Into<String>,
+        why: impl Into<String>,
+        hint: Option<String>,
+        span: Span,
+    ) {
+        if self.error_count >= MAX_ERRORS_PER_FILE {
+            self.truncated = true;
+            return;
+        }
+        self.error_count += 1;
+        self.diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            code,
+            title: Some(title.into()),
+            message: why.into(),
+            hint,
             span,
         });
     }
@@ -210,26 +238,115 @@ impl DiagSink {
     }
 
     pub fn render(&self, sources: &SourceMap) -> String {
+        self.render_with_opts(sources, false, false)
+    }
+
+    pub fn render_with_opts(&self, sources: &SourceMap, verbose: bool, json: bool) -> String {
         let mut out = String::new();
+        if json {
+            for d in &self.diagnostics {
+                let file = sources.file(d.span.file);
+                let (line, col) = file.line_col(d.span.start);
+                let (_, end_col) = file.line_col(d.span.end.max(d.span.start));
+                let sev = match d.severity {
+                    Severity::Error => "error",
+                    Severity::Warning => "warning",
+                };
+                let title = d.title.as_deref().unwrap_or(&d.message);
+                let hint_json = match &d.hint {
+                    Some(h) => format!("\"{}\"", json_escape(h)),
+                    None => "null".to_owned(),
+                };
+                out.push_str(&format!(
+                    "{{\"severity\":\"{sev}\",\"code\":\"{}\",\"title\":\"{}\",\"message\":\"{}\",\"hint\":{hint_json},\"file\":\"{}\",\"line\":{line},\"col\":{col},\"end_col\":{end_col}}}\n",
+                    d.code,
+                    json_escape(title),
+                    json_escape(&d.message),
+                    json_escape(&file.path.display().to_string()),
+                ));
+            }
+            return out;
+        }
+
         for d in &self.diagnostics {
             let sev = match d.severity {
-                Severity::Error => "error",
-                Severity::Warning => "warning",
+                Severity::Error => "Error",
+                Severity::Warning => "Warning",
             };
             let file = sources.file(d.span.file);
             let (line, col) = file.line_col(d.span.start);
-            out.push_str(&format!(
-                "{sev}[{}]: {}\n  --> {}:{line}:{col}\n",
-                d.code,
-                d.message,
-                file.path.display()
-            ));
+            let line_str = file
+                .source
+                .lines()
+                .nth(line.saturating_sub(1) as usize)
+                .unwrap_or("");
+            let caret_len = d
+                .span
+                .end
+                .saturating_sub(d.span.start)
+                .max(1)
+                .min(line_str.len().saturating_sub(col.saturating_sub(1) as usize).max(1) as u32)
+                as usize;
+            let pad = " ".repeat(col.saturating_sub(1) as usize);
+            let carets = "^".repeat(caret_len);
+
+            if let Some(title) = &d.title {
+                if verbose {
+                    out.push_str(&format!("{sev} [{}]: {title}\n", d.code));
+                    out.push_str(&format!("  --> {}:{line}:{col}\n", file.path.display()));
+                } else {
+                    out.push_str(&format!("{sev}: {title}\n"));
+                }
+                if !line_str.is_empty() {
+                    out.push_str(&format!("\n  {line_str}\n  {pad}{carets}\n"));
+                }
+                out.push_str(&format!("\n{}\n", d.message));
+                if let Some(hint) = &d.hint {
+                    out.push_str(&format!("\nTry: {hint}\n"));
+                }
+                out.push('\n');
+            } else {
+                if verbose {
+                    out.push_str(&format!(
+                        "{sev} [{}]: {}\n  --> {}:{line}:{col}\n",
+                        d.code,
+                        d.message,
+                        file.path.display()
+                    ));
+                } else {
+                    out.push_str(&format!("{sev}: {}\n", d.message));
+                }
+                if !line_str.is_empty() {
+                    out.push_str(&format!("\n  {line_str}\n  {pad}{carets}\n"));
+                }
+                if let Some(hint) = &d.hint {
+                    out.push_str(&format!("\nTry: {hint}\n"));
+                }
+                if !verbose {
+                    out.push_str(&format!("  --> {}:{line}:{col}\n", file.path.display()));
+                }
+            }
         }
         if self.truncated {
-            out.push_str("note: further errors suppressed (MAX_ERRORS_PER_FILE reached)\n");
+            out.push_str("Note: further errors suppressed (MAX_ERRORS_PER_FILE reached)\n");
         }
         out
     }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -260,7 +377,7 @@ mod tests {
     #[test]
     fn parser_bounds_deep_nesting_without_stack_overflow() {
         let depth = (MAX_PARSE_DEPTH as usize) + 50;
-        let mut src = String::from("fn main() -> i32:\n    return ");
+        let mut src = String::from("fn int main():\n    return ");
         src.extend(std::iter::repeat('(').take(depth));
         src.push('1');
         src.extend(std::iter::repeat(')').take(depth));
@@ -274,24 +391,82 @@ mod tests {
     }
 
     #[test]
-    fn parser_uses_indentation_and_rejects_tabs_and_braces() {
+    fn parser_v02_syntax_and_rejections() {
         let mut diags = DiagSink::new();
         let mut it = Interner::new();
-        let ok = "fn main() -> i32:\n    if true and not false:\n        return 1\n    elif (false):\n        return 2\n    else:\n        return 3\n";
+        let ok = r#"import artha.core
+import engine.graphics as gfx
+
+type BlockID = u16
+const int MAX_SIZE = 1024
+
+struct Player:
+    str name
+    int health = 100
+    float x:f32 = 0.0
+
+    fn heal(inout self, int amount):
+        self.health += amount
+
+fn int main():
+    int a = 10
+    int b:i8 = 20
+    int[5] arr = [1, 2, 3, 4, 5]
+    int[] vec = [1, 2, 3]
+    int[16][16][16] chunk
+    if(a > 0 and not false):
+        a++
+    for i in (10, i += 2):
+        output("i={i}")
+    for j in (5, 0, j--):
+        output(j)
+    match(a):
+        case 11:
+            output("ok")
+        default:
+            output("no")
+    return 0
+"#;
         let toks = lexer::lex(FileId(0), ok, &mut diags);
-        let _ast = parser::parse(&toks, ok, &mut it, &mut diags);
+        let ast = parser::parse(&toks, ok, &mut it, &mut diags);
         assert!(!diags.has_errors(), "unexpected errors: {:?}", diags.diagnostics);
+        assert_eq!(ast.imports.len(), 2);
+        assert_eq!(ast.type_aliases.len(), 1);
+        assert_eq!(ast.consts.len(), 1);
+        assert_eq!(ast.structs.len(), 1);
+        assert_eq!(ast.structs[0].fields.len(), 3);
+        assert_eq!(ast.structs[0].methods.len(), 1);
 
         let mut tab_diags = DiagSink::new();
-        let tab = "fn main() -> i32:\n\treturn 0\n";
+        let tab = "fn int main():\n\treturn 0\n";
         let _ = lexer::lex(FileId(0), tab, &mut tab_diags);
         assert!(tab_diags.diagnostics.iter().any(|d| d.code == "E0003"));
 
-        let mut brace_diags = DiagSink::new();
-        let bad = "fn main() -> i32 { return 0; }\n";
-        let btoks = lexer::lex(FileId(0), bad, &mut brace_diags);
-        let _ast = parser::parse(&btoks, bad, &mut it, &mut brace_diags);
-        assert!(brace_diags.has_errors());
+        let mut old_diags = DiagSink::new();
+        let bad = "fn main() -> i32:\n    let x = 1\n    for i in 0..5:\n        return 0\n";
+        let btoks = lexer::lex(FileId(0), bad, &mut old_diags);
+        let _ast = parser::parse(&btoks, bad, &mut it, &mut old_diags);
+        assert!(old_diags.has_errors());
+        assert!(old_diags.diagnostics.iter().any(|d| d.code == "E0014"));
+
+        // Verify human-readable rendering format (ADR-017 §23)
+        let mut sm = SourceMap::new();
+        let fid = sm.add_source(PathBuf::from("demo.artha"), "int x:f32 = 10\n".into()).unwrap();
+        let mut ds = DiagSink::new();
+        ds.rich(
+            "E0308",
+            "Incompatible data types",
+            "int requires an integer type, but f32 is a floating-point type.",
+            Some("int x:i32 = 10".into()),
+            Span::new(fid, 6, 9),
+        );
+        let plain = ds.render(&sm);
+        assert!(plain.contains("Error: Incompatible data types"));
+        assert!(plain.contains("^^^"));
+        assert!(plain.contains("Try: int x:i32 = 10"));
+        assert!(!plain.contains("E0308"), "plain output should hide internal code");
+        assert!(ds.render_with_opts(&sm, true, false).contains("E0308"));
+        assert!(ds.render_with_opts(&sm, false, true).contains("\"code\":\"E0308\""));
     }
 
     #[test]

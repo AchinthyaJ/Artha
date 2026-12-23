@@ -27,6 +27,7 @@ fn bidirectional_sysv_amd64_abi_with_clang() {
         emit_obj: true,
         timings: false,
         timings_json: false,
+        verbose_errors: true,
     };
     let mut t = Timings::start();
     compile_file(&opts, &mut t).expect("failed to compile abi_artha.artha");
@@ -85,7 +86,7 @@ fn repr_artha_reorders_fields_and_rejects_recursive_structs() {
     // Recursive struct rejected with E0072
     let bad = std::env::temp_dir().join(format!("artha_cycle_{}.artha", std::process::id()));
     let out = std::env::temp_dir().join(format!("artha_cycle_{}.o", std::process::id()));
-    fs::write(&bad, "struct Node:\n    next: Node\nfn main() -> i32:\n    return 0\n").unwrap();
+    fs::write(&bad, "struct Node:\n    Node next\nfn int main():\n    return 0\n").unwrap();
     let mut t = Timings::start();
     let err = compile_file(
         &CompileOptions {
@@ -99,6 +100,7 @@ fn repr_artha_reorders_fields_and_rejects_recursive_structs() {
             emit_obj: true,
             timings: false,
             timings_json: false,
+            verbose_errors: true,
         },
         &mut t,
     )

@@ -1,26 +1,26 @@
 extern "C":
-    fn puts(s: *const u8) -> i32
+    fn i32 puts(*const u8 s)
 
-fn fib(n: i32) -> i32:
-    if n <= 1:
+fn int fib(int n):
+    if(n <= 1):
         return n
     return fib(n - 1) + fib(n - 2)
 
-fn add_scaled(inout acc: i32, delta: i32):
+fn add_scaled(inout int acc, int delta):
     acc += delta * 2
 
-fn classify(x: i32) -> i32:
-    if x < 0:
+fn int classify(int x):
+    if(x < 0):
         return 10
     elif (x == 0):
         return 20
     else:
         return 30
 
-fn main() -> i32:
+fn int main():
     f = fib(10)
     sum = 0
-    for i in 1..=10:
+    for i in (1, 11, i++):
         sum += i
     add_scaled(sum, 5) // 55 + 10 = 65
 
@@ -29,7 +29,7 @@ fn main() -> i32:
     c3 = classify(7)
 
     div_ok = (65 / 5) == 13 and (65 % 6) == 5
-    if f == 55 and sum == 65 and c1 == 10 and c2 == 20 and c3 == 30 and div_ok:
+    if(f == 55 and sum == 65 and c1 == 10 and c2 == 20 and c3 == 30 and div_ok):
         unsafe:
             puts("artha vertical slice ok")
         return 0

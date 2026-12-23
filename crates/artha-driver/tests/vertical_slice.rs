@@ -25,6 +25,7 @@ fn compile_src(name: &str, src: &str, opt: OptLevel, emit_llvm: bool) -> Result<
         emit_obj: false,
         timings: false,
         timings_json: false,
+        verbose_errors: true,
     };
     let mut t = Timings::start();
     let res = compile_file(&opts, &mut t);
@@ -65,7 +66,7 @@ fn negative_mvs_type_unsafe_and_syntax_diagnostics() {
     // extern "C" outside unsafe
     let e = compile_src(
         "neg_unsafe",
-        "extern \"C\":\n    fn puts(s: *const u8) -> i32\nfn main() -> i32:\n    puts(\"x\")\n    return 0\n",
+        "extern \"C\":\n    fn i32 puts(*const u8 s)\nfn int main():\n    puts(\"x\")\n    return 0\n",
         OptLevel::Dev,
         false,
     )
@@ -75,7 +76,7 @@ fn negative_mvs_type_unsafe_and_syntax_diagnostics() {
     // overlapping inout + let (still rejected without call-site inout keyword!)
     let e = compile_src(
         "neg_alias",
-        "fn f(inout a: i32, b: i32):\n    a += b\nfn main() -> i32:\n    x = 1\n    f(x, x)\n    return x\n",
+        "fn f(inout int a, int b):\n    a += b\nfn int main():\n    x = 1\n    f(x, x)\n    return x\n",
         OptLevel::Dev,
         false,
     )
@@ -85,7 +86,7 @@ fn negative_mvs_type_unsafe_and_syntax_diagnostics() {
     // const immutable reassignment
     let e = compile_src(
         "neg_const",
-        "fn main() -> i32:\n    const x = 1\n    x = 2\n    return x\n",
+        "fn int main():\n    const x = 1\n    x = 2\n    return x\n",
         OptLevel::Dev,
         false,
     )
@@ -95,7 +96,7 @@ fn negative_mvs_type_unsafe_and_syntax_diagnostics() {
     // passing const to inout param
     let e = compile_src(
         "neg_const_inout",
-        "fn bump(inout a: i32):\n    a += 1\nfn main() -> i32:\n    const x = 1\n    bump(x)\n    return x\n",
+        "fn bump(inout int a):\n    a += 1\nfn int main():\n    const x = 1\n    bump(x)\n    return x\n",
         OptLevel::Dev,
         false,
     )
@@ -105,7 +106,7 @@ fn negative_mvs_type_unsafe_and_syntax_diagnostics() {
     // i32 default literal vs i64 parameter
     let e = compile_src(
         "neg_i32_default",
-        "fn take64(x: i64) -> i64:\n    return x\nfn main() -> i32:\n    x = 5\n    y = take64(x)\n    return y as i32\n",
+        "fn i64 take64(i64 x):\n    return x\nfn int main():\n    x = 5\n    y = take64(x)\n    return y as i32\n",
         OptLevel::Dev,
         false,
     )
@@ -116,16 +117,16 @@ fn negative_mvs_type_unsafe_and_syntax_diagnostics() {
     let e = compile_src("neg_fn_dot", "fn.main() -> i32:\n    return 0\n", OptLevel::Dev, false).unwrap_err();
     assert!(e.contains("E0014"), "expected E0014, got: {e}");
 
-    // braces rejected under ADR-016
-    let e = compile_src("neg_braces", "fn main() -> i32 { return 0; }\n", OptLevel::Dev, false).unwrap_err();
-    assert!(e.contains("E0015") || e.contains("E0010"), "expected E0015/E0010, got: {e}");
+    // braces rejected (no `{}` for code blocks in Artha v0.2)
+    let e = compile_src("neg_braces", "fn int main() { return 0; }\n", OptLevel::Dev, false).unwrap_err();
+    assert!(e.contains("E0015") || e.contains("E0010") || e.contains("E0018"), "expected a parse error, got: {e}");
 }
 
 #[test]
 fn two_let_params_same_var_succeeds_and_div_by_zero_traps() {
     let (bin, _) = compile_src(
         "ok_alias_let",
-        "fn add(a: i32, b: i32) -> i32:\n    return a + b\nfn main() -> i32:\n    x = 21\n    return add(x, x) - 42\n",
+        "fn int add(int a, int b):\n    return a + b\nfn int main():\n    x = 21\n    return add(x, x) - 42\n",
         OptLevel::ReleaseO2,
         false,
     )
@@ -136,7 +137,7 @@ fn two_let_params_same_var_succeeds_and_div_by_zero_traps() {
 
     let (tbin, _) = compile_src(
         "trap_div0",
-        "fn div(a: i32, b: i32) -> i32:\n    return a / b\nfn main() -> i32:\n    return div(10, 0)\n",
+        "fn int div(int a, int b):\n    return a / b\nfn int main():\n    return div(10, 0)\n",
         OptLevel::ReleaseO2,
         false,
     )
@@ -149,22 +150,22 @@ fn two_let_params_same_var_succeeds_and_div_by_zero_traps() {
 #[test]
 fn differential_vs_rustc() {
     let artha_src = r#"extern "C":
-    fn printf(fmt: *const u8, v: i64) -> i32
+    fn i32 printf(*const u8 fmt, i64 v)
 
-fn collatz(n0: i64) -> i64:
+fn i64 collatz(i64 n0):
     n = n0
-    steps: i64 = 0
-    while n != 1:
-        if n % 2 == 0:
+    int steps:i64 = 0
+    while(n != 1):
+        if(n % 2 == 0):
             n = n / 2
         else:
             n = n * 3 + 1
         steps += 1
     return steps
 
-fn main() -> i32:
-    total: i64 = 0
-    for i in 1..=200:
+fn int main():
+    int total:i64 = 0
+    for i in (1, 201, i++):
         total += collatz(i as i64)
     unsafe:
         printf("%lld\n", total)

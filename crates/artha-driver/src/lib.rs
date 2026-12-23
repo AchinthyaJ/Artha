@@ -25,6 +25,11 @@ pub struct CompileOptions {
     pub emit_obj: bool,
     pub timings: bool,
     pub timings_json: bool,
+    /// ADR-017 §23: show internal `[E0xxx]` diagnostic codes and exact `file:line:col`
+    /// locations alongside the human-readable message (`--verbose-errors`). Off by
+    /// default so ordinary diagnostics stay plain-English; tests and tooling that
+    /// assert on error codes should set this to `true`.
+    pub verbose_errors: bool,
 }
 
 #[derive(Debug)]
@@ -57,10 +62,11 @@ pub fn compile_file(opts: &CompileOptions, timings: &mut Timings) -> Result<Comp
         &mut interner,
         &mut diags,
         timings,
+        opts.verbose_errors,
     )?;
     timings.counters.ast_nodes = ast.node_count();
     if diags.has_errors() {
-        return Err(diags.render(&sources));
+        return Err(diags.render_with_opts(&sources, opts.verbose_errors, false));
     }
 
     // Stage 5, 6, 7, 8: Resolve + Typecheck + HIR + MVS checks
@@ -72,7 +78,7 @@ pub fn compile_file(opts: &CompileOptions, timings: &mut Timings) -> Result<Comp
     timings.counters.mono_instantiations_dedup = hir.mono_dedup;
     drop(ast); // free AST memory promptly
     if diags.has_errors() {
-        return Err(diags.render(&sources));
+        return Err(diags.render_with_opts(&sources, opts.verbose_errors, false));
     }
 
     // Stage 9: Lower HIR -> AIR + verify
@@ -225,6 +231,7 @@ fn load_module_graph(
     interner: &mut Interner,
     diags: &mut DiagSink,
     timings: &mut Timings,
+    verbose: bool,
 ) -> Result<artha_syntax::ast::Ast, String> {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if !visited.insert(canon) {
@@ -244,7 +251,7 @@ fn load_module_graph(
         artha_syntax::parser::parse(&tokens, &source, interner, diags)
     });
     if diags.has_errors() {
-        return Err(diags.render(sources));
+        return Err(diags.render_with_opts(sources, verbose, false));
     }
 
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -262,6 +269,7 @@ fn load_module_graph(
                     interner,
                     diags,
                     timings,
+                    verbose,
                 )?;
                 merged.merge_from(sub);
             }

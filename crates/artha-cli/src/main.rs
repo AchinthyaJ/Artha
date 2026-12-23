@@ -11,7 +11,7 @@ fn main() {
         println!(
             "arthac 0.2.0-dev (LLVM 23.1.5 C API backend)\n\
              Usage: arthac <file.artha> [-o <out>] [--opt=dev|lean|o2|o3] [--target-cpu=<cpu>]\n\
-                           [--cgu=<n>] [--verify-ir] [--emit-air] [--emit-llvm] [--timings] [--timings-json] [--run]\n\
+                           [--cgu=<n>] [--verify-ir] [--emit-air] [--emit-llvm] [--timings] [--timings-json] [--run] [--verbose-errors]\n\
                     arthac --smoke-llvm [--timings|--timings-json]\n\
                     arthac --version"
         );
@@ -30,6 +30,7 @@ fn main() {
     let mut want_json = false;
     let mut run_after = false;
     let mut smoke_llvm = false;
+    let mut verbose_errors = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -47,6 +48,7 @@ fn main() {
             "--timings" => want_timings = true,
             "--timings-json" => want_json = true,
             "--run" => run_after = true,
+            "--verbose-errors" => verbose_errors = true,
             "-o" => {
                 i += 1;
                 if i >= args.len() {
@@ -125,6 +127,7 @@ fn main() {
         emit_obj,
         timings: want_timings,
         timings_json: want_json,
+        verbose_errors,
     };
 
     match artha_driver::compile_file(&opts, &mut timings) {

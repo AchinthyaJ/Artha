@@ -38,6 +38,10 @@ pub enum TokenKind {
     KwElif,
     KwElse,
     KwMatch,
+    KwCase,
+    KwDefault,
+    KwImplements,
+    KwTry,
     KwWhile,
     KwFor,
     KwIn,
@@ -78,7 +82,9 @@ pub enum TokenKind {
     Arrow,
     FatArrow,
     Plus,
+    PlusPlus,
     Minus,
+    MinusMinus,
     Star,
     Slash,
     Percent,
@@ -175,6 +181,10 @@ fn keyword_kind(word: &str) -> TokenKind {
         "elif" => TokenKind::KwElif,
         "else" => TokenKind::KwElse,
         "match" => TokenKind::KwMatch,
+        "case" => TokenKind::KwCase,
+        "default" => TokenKind::KwDefault,
+        "implements" => TokenKind::KwImplements,
+        "try" => TokenKind::KwTry,
         "while" => TokenKind::KwWhile,
         "for" => TokenKind::KwFor,
         "in" => TokenKind::KwIn,
@@ -247,7 +257,7 @@ pub fn lex(file: FileId, source: &str, diags: &mut DiagSink) -> TokenStream {
                     b'\t' => {
                         diags.error(
                             "E0003",
-                            "tab indentation is disallowed; use spaces (ADR-016)",
+                            "tab indentation is disallowed; use 4 spaces (ADR-017)",
                             Span::new(file, i as u32, (i + 1) as u32),
                         );
                         col += 4;
@@ -506,8 +516,14 @@ pub fn lex(file: FileId, source: &str, diags: &mut DiagSink) -> TokenStream {
                 bracket_depth = bracket_depth.saturating_sub(1);
                 (TokenKind::RBracket, 1)
             }
-            b'{' => (TokenKind::LBrace, 1),
-            b'}' => (TokenKind::RBrace, 1),
+            b'{' => {
+                bracket_depth += 1;
+                (TokenKind::LBrace, 1)
+            }
+            b'}' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                (TokenKind::RBrace, 1)
+            }
             b',' => (TokenKind::Comma, 1),
             b';' => (TokenKind::Semicolon, 1),
             b'?' => (TokenKind::Question, 1),
@@ -523,10 +539,20 @@ pub fn lex(file: FileId, source: &str, diags: &mut DiagSink) -> TokenStream {
                     (TokenKind::Dot, 1)
                 }
             }
-            b'+' => if next == b'=' { (TokenKind::PlusEq, 2) } else { (TokenKind::Plus, 1) },
+            b'+' => {
+                if next == b'+' {
+                    (TokenKind::PlusPlus, 2)
+                } else if next == b'=' {
+                    (TokenKind::PlusEq, 2)
+                } else {
+                    (TokenKind::Plus, 1)
+                }
+            }
             b'-' => {
                 if next == b'>' {
                     (TokenKind::Arrow, 2)
+                } else if next == b'-' {
+                    (TokenKind::MinusMinus, 2)
                 } else if next == b'=' {
                     (TokenKind::MinusEq, 2)
                 } else {
@@ -687,6 +713,8 @@ pub fn decode_str_literal(raw: &str) -> Result<Vec<u8>, String> {
                 b'r' => out.push(b'\r'),
                 b't' => out.push(b'\t'),
                 b'0' => out.push(0),
+                b'{' => out.push(b'{'),
+                b'}' => out.push(b'}'),
                 b'x' => {
                     if i + 2 >= bytes.len() {
                         return Err("incomplete \\x escape".to_owned());
@@ -701,10 +729,124 @@ pub fn decode_str_literal(raw: &str) -> Result<Vec<u8>, String> {
                 other => return Err(format!("unknown escape '\\{}'", other as char)),
             }
             i += 1;
+        } else if (bytes[i] == b'{' || bytes[i] == b'}') && i + 1 < bytes.len() && bytes[i + 1] == bytes[i] {
+            out.push(bytes[i]);
+            i += 2;
         } else {
             out.push(bytes[i]);
             i += 1;
         }
     }
     Ok(out)
+}
+
+pub fn decode_char_literal(raw: &str) -> Result<char, String> {
+    let inner = raw
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .ok_or_else(|| "malformed character literal".to_owned())?;
+    let mut chars = inner.chars();
+    let ch = match chars.next() {
+        Some('\\') => match chars.next() {
+            Some('n') => '\n',
+            Some('r') => '\r',
+            Some('t') => '\t',
+            Some('0') => '\0',
+            Some('\\') => '\\',
+            Some('\'') => '\'',
+            Some('"') => '"',
+            Some(o) => return Err(format!("unknown escape '\\{o}' in character literal")),
+            None => return Err("incomplete escape in character literal".to_owned()),
+        },
+        Some(c) => c,
+        None => return Err("empty character literal".to_owned()),
+    };
+    if chars.next().is_some() {
+        return Err("character literal must contain exactly one character".to_owned());
+    }
+    Ok(ch)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawInterpPart {
+    Lit(Vec<u8>),
+    Expr(String),
+}
+
+/// Splits a raw quoted string literal into literal segments and `{expr}` chunks.
+/// Returns `Ok(None)` when the string has no interpolation expressions.
+pub fn split_interp_str(raw: &str) -> Result<Option<Vec<RawInterpPart>>, String> {
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or_else(|| "malformed string literal".to_owned())?;
+    if !inner.contains('{') {
+        return Ok(None);
+    }
+    let bytes = inner.as_bytes();
+    let mut parts = Vec::new();
+    let mut lit = Vec::new();
+    let mut i = 0usize;
+    let mut has_expr = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 1;
+            match bytes[i] {
+                b'"' => lit.push(b'"'),
+                b'\'' => lit.push(b'\''),
+                b'\\' => lit.push(b'\\'),
+                b'n' => lit.push(b'\n'),
+                b'r' => lit.push(b'\r'),
+                b't' => lit.push(b'\t'),
+                b'0' => lit.push(0),
+                b'{' => lit.push(b'{'),
+                b'}' => lit.push(b'}'),
+                other => return Err(format!("unknown escape '\\{}'", other as char)),
+            }
+            i += 1;
+        } else if bytes[i] == b'{' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            lit.push(b'{');
+            i += 2;
+        } else if bytes[i] == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+            lit.push(b'}');
+            i += 2;
+        } else if bytes[i] == b'{' {
+            has_expr = true;
+            if !lit.is_empty() {
+                parts.push(RawInterpPart::Lit(std::mem::take(&mut lit)));
+            }
+            i += 1;
+            let start = i;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                match bytes[i] {
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+                if depth > 0 {
+                    i += 1;
+                }
+            }
+            if depth != 0 {
+                return Err("unclosed `{` in string interpolation (use `{{` for a literal brace)".to_owned());
+            }
+            let expr_src = inner[start..i].trim().to_owned();
+            if expr_src.is_empty() {
+                return Err("empty `{}` in string interpolation".to_owned());
+            }
+            parts.push(RawInterpPart::Expr(expr_src));
+            i += 1;
+        } else {
+            lit.push(bytes[i]);
+            i += 1;
+        }
+    }
+    if !has_expr {
+        return Ok(None);
+    }
+    if !lit.is_empty() {
+        parts.push(RawInterpPart::Lit(lit));
+    }
+    Ok(Some(parts))
 }

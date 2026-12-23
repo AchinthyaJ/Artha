@@ -125,6 +125,15 @@ unsafe fn llvm_type(
             ];
             sys::LLVMStructTypeInContext(ctx, els.as_mut_ptr(), 2, 0)
         }
+        // { ptr, len, cap } (ADR-017 Phase C layout; no allocator/codegen yet).
+        TypeKind::GrowArray { .. } => {
+            let mut els = [
+                sys::LLVMPointerTypeInContext(ctx, 0),
+                sys::LLVMInt64TypeInContext(ctx),
+                sys::LLVMInt64TypeInContext(ctx),
+            ];
+            sys::LLVMStructTypeInContext(ctx, els.as_mut_ptr(), 3, 0)
+        }
         TypeKind::Struct(sid) => struct_tys[sid.0 as usize],
         TypeKind::Enum(eid) => enum_tys[eid.0 as usize],
         TypeKind::Error => sys::LLVMInt32TypeInContext(ctx),

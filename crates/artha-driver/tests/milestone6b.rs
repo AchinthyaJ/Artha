@@ -25,6 +25,7 @@ fn compile_and_run(name: &str, src: &str, opt: OptLevel) -> Result<std::process:
             emit_obj: false,
             timings: false,
             timings_json: false,
+            verbose_errors: true,
         },
         &mut t,
     );
@@ -38,16 +39,16 @@ fn compile_and_run(name: &str, src: &str, opt: OptLevel) -> Result<std::process:
 #[test]
 fn impl_methods_associated_calls_and_enum_methods() {
     let src = r#"struct Counter:
-    val: i32
+    int val
 
 impl Counter:
-    fn new(v: i32) -> Self:
+    fn Self new(int v):
         return Self(val: v)
 
-    fn get(self) -> i32:
+    fn int get(self):
         return self.val
 
-    fn add(inout self, delta: i32):
+    fn add(inout self, int delta):
         self.val += delta
 
 enum Mode:
@@ -55,20 +56,20 @@ enum Mode:
     Safe
 
 impl Mode:
-    fn code(self) -> i32:
-        match self:
-            Mode.Fast:
+    fn int code(self):
+        match(self):
+            case Mode.Fast:
                 return 10
-            Mode.Safe:
+            case Mode.Safe:
                 return 20
         return 0
 
-fn main() -> i32:
+fn int main():
     c = Counter.new(5)
     c.add(7)
     m = Mode.Safe
     println("impl", c.get(), m.code())
-    if c.get() == 12 and m.code() == 20:
+    if(c.get() == 12 and m.code() == 20):
         return 0
     return 1
 "#;
@@ -80,10 +81,10 @@ fn main() -> i32:
 #[test]
 fn deterministic_drop_order_nested_moves_and_branches() {
     let src = r#"struct Track:
-    id: i32
+    int id
 
 impl Track:
-    fn new(id: i32) -> Self:
+    fn Self new(int id):
         println("new", id)
         return Self(id: id)
 
@@ -91,38 +92,38 @@ impl Track:
         println("drop", self.id)
 
 struct Outer:
-    tag: i32
-    inner: Track
+    int tag
+    Track inner
 
 impl Outer:
     fn drop(inout self):
         println("outer", self.tag)
 
-fn take(sink t: Track):
+fn take(sink Track t):
     println("take", t.id)
 
-fn make_and_return(id: i32) -> Track:
+fn Track make_and_return(int id):
     t = Track.new(id)
     return move t
 
-fn cond_move(flag: bool):
+fn cond_move(bool flag):
     t = Track.new(40)
-    if flag:
+    if(flag):
         take(move t)
     println("after", flag)
 
 fn loop_drops():
     i = 0
-    while i < 3:
+    while(i < 3):
         t = Track.new(100 + i)
         i += 1
-        if i == 2:
+        if(i == 2):
             continue
-        if i == 3:
+        if(i == 3):
             break
         println("body", t.id)
 
-fn main() -> i32:
+fn int main():
     a = Track.new(1)
     b = Track.new(2)
     c = move a
@@ -170,12 +171,12 @@ drop 2
 
 #[test]
 fn move_and_drop_negative_diagnostics() {
-    let base = "struct Res:\n    id: i32\nimpl Res:\n    fn drop(inout self):\n        println(self.id)\n";
+    let base = "struct Res:\n    int id\nimpl Res:\n    fn drop(inout self):\n        println(self.id)\n";
 
     // E0401: implicit copy in binding
     let e_bind = compile_and_run(
         "m_bind",
-        &format!("{base}fn main() -> i32:\n    a = Res(id: 1)\n    b = a\n    return 0\n"),
+        &format!("{base}fn int main():\n    a = Res(id: 1)\n    b = a\n    return 0\n"),
         OptLevel::Dev,
     )
     .unwrap_err();
@@ -184,7 +185,7 @@ fn move_and_drop_negative_diagnostics() {
     // E0401: implicit copy in sink call
     let e_sink = compile_and_run(
         "m_sink",
-        &format!("{base}fn eat(sink r: Res):\n    println(r.id)\nfn main() -> i32:\n    a = Res(id: 1)\n    eat(a)\n    return 0\n"),
+        &format!("{base}fn eat(sink Res r):\n    println(r.id)\nfn int main():\n    a = Res(id: 1)\n    eat(a)\n    return 0\n"),
         OptLevel::Dev,
     )
     .unwrap_err();
@@ -193,7 +194,7 @@ fn move_and_drop_negative_diagnostics() {
     // E0401: use after move
     let e_uam = compile_and_run(
         "m_uam",
-        &format!("{base}fn main() -> i32:\n    a = Res(id: 1)\n    b = move a\n    println(a.id)\n    return 0\n"),
+        &format!("{base}fn int main():\n    a = Res(id: 1)\n    b = move a\n    println(a.id)\n    return 0\n"),
         OptLevel::Dev,
     )
     .unwrap_err();
@@ -202,7 +203,7 @@ fn move_and_drop_negative_diagnostics() {
     // E0040: explicit drop() forbidden
     let e_drop = compile_and_run(
         "m_drop_call",
-        &format!("{base}fn main() -> i32:\n    a = Res(id: 1)\n    a.drop()\n    return 0\n"),
+        &format!("{base}fn int main():\n    a = Res(id: 1)\n    a.drop()\n    return 0\n"),
         OptLevel::Dev,
     )
     .unwrap_err();
@@ -211,7 +212,7 @@ fn move_and_drop_negative_diagnostics() {
     // E0185: wrong drop signature
     let e_sig = compile_and_run(
         "m_drop_sig",
-        "struct Bad:\n    x: i32\nimpl Bad:\n    fn drop(self):\n        println(self.x)\nfn main() -> i32:\n    return 0\n",
+        "struct Bad:\n    int x\nimpl Bad:\n    fn drop(self):\n        println(self.x)\nfn int main():\n    return 0\n",
         OptLevel::Dev,
     )
     .unwrap_err();
@@ -220,7 +221,7 @@ fn move_and_drop_negative_diagnostics() {
     // E0384: inout self on const local
     let e_const = compile_and_run(
         "m_const_self",
-        "struct C:\n    v: i32\nimpl C:\n    fn inc(inout self):\n        self.v += 1\nfn main() -> i32:\n    const c = C(v: 0)\n    c.inc()\n    return 0\n",
+        "struct C:\n    int v\nimpl C:\n    fn inc(inout self):\n        self.v += 1\nfn int main():\n    const c = C(v: 0)\n    c.inc()\n    return 0\n",
         OptLevel::Dev,
     )
     .unwrap_err();
@@ -229,7 +230,7 @@ fn move_and_drop_negative_diagnostics() {
     // E0412: overlapping inout self and inout arg
     let e_alias = compile_and_run(
         "m_alias_self",
-        "struct C:\n    v: i32\nimpl C:\n    fn swap(inout self, inout other: C):\n        t = self.v\n        self.v = other.v\n        other.v = t\nfn main() -> i32:\n    c = C(v: 1)\n    c.swap(c)\n    return 0\n",
+        "struct C:\n    int v\nimpl C:\n    fn swap(inout self, inout C other):\n        t = self.v\n        self.v = other.v\n        other.v = t\nfn int main():\n    c = C(v: 1)\n    c.swap(c)\n    return 0\n",
         OptLevel::Dev,
     )
     .unwrap_err();
@@ -238,7 +239,7 @@ fn move_and_drop_negative_diagnostics() {
     // E0099: Drop field inside enum without custom drop rejected
     let e_enum = compile_and_run(
         "m_enum_drop",
-        &format!("{base}enum Wrap:\n    Empty\n    Hold(Res)\nfn main() -> i32:\n    return 0\n"),
+        &format!("{base}enum Wrap:\n    Empty\n    Hold(Res)\nfn int main():\n    return 0\n"),
         OptLevel::Dev,
     )
     .unwrap_err();
