@@ -415,6 +415,27 @@ pub enum HirExprKind {
         index: Box<HirExpr>,
         value: Box<HirExpr>,
     },
+    PtrDeref {
+        ptr: Box<HirExpr>,
+        elem: TypeId,
+    },
+    PtrStore {
+        ptr: Box<HirExpr>,
+        elem: TypeId,
+        value: Box<HirExpr>,
+    },
+    AddrOf {
+        local: LocalId,
+        mutable: bool,
+    },
+    PtrAdd {
+        ptr: Box<HirExpr>,
+        elem: TypeId,
+        offset: Box<HirExpr>,
+    },
+    PtrIsNull {
+        ptr: Box<HirExpr>,
+    },
     EnumLit {
         enum_id: EnumId,
         variant_idx: u32,
@@ -601,39 +622,85 @@ pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgr
         enums[eid.0 as usize].variants = variants;
     }
 
-    // Pass 1c: recursive struct/enum cycle detection (E0072) + Copy/ZST propagation.
-    let mut color = vec![0u8; structs.len()];
-    for i in 0..structs.len() {
+    // Pass 1c: unified recursive struct/enum/array cycle detection (E0072) + fixed-point TypeFlags.
+    let n_structs = structs.len();
+    let mut color = vec![0u8; n_structs + enums.len()];
+    for i in 0..n_structs {
         if color[i] == 0 {
-            check_struct_cycle(StructId(i as u32), &structs, &types, &mut color, diags);
-        }
-    }
-    let mut layouts = LayoutCache::new();
-    for i in 0..structs.len() {
-        if color[i] == 2 {
-            let ty_id = structs[i].ty_id;
-            let lay = layouts.layout_of_all(ty_id, &types, &structs, &enums);
-            let mut fl = TypeFlags::IS_COPY;
-            for f in &structs[i].fields {
-                if !types.flags(f.ty).has(TypeFlags::IS_COPY) { fl &= !TypeFlags::IS_COPY; }
-                if types.flags(f.ty).has(TypeFlags::IS_NON_ESCAPING) { fl |= TypeFlags::IS_NON_ESCAPING; }
-                if types.flags(f.ty).has(TypeFlags::CONTAINS_UNSAFE_CELL) { fl |= TypeFlags::CONTAINS_UNSAFE_CELL; }
-                if types.flags(f.ty).has(TypeFlags::NEEDS_DROP) { fl |= TypeFlags::NEEDS_DROP; }
-            }
-            if lay.size == 0 { fl |= TypeFlags::IS_ZST; }
-            types.set_flags(ty_id, TypeFlags(fl));
+            check_type_cycle(i, &structs, &enums, &types, &mut color, diags);
         }
     }
     for i in 0..enums.len() {
-        let ty_id = enums[i].ty_id;
-        let _ = layouts.layout_of_all(ty_id, &types, &structs, &enums);
-        let mut fl = TypeFlags::IS_COPY;
-        for v in &enums[i].variants {
-            for &fty in &v.fields {
-                if !types.flags(fty).has(TypeFlags::IS_COPY) { fl &= !TypeFlags::IS_COPY; }
+        let node = n_structs + i;
+        if color[node] == 0 {
+            check_type_cycle(node, &structs, &enums, &types, &mut color, diags);
+        }
+    }
+    let mut layouts = LayoutCache::new();
+    // Initialize non-cyclic aggregate flags conservatively before fixed-point propagation.
+    for i in 0..n_structs {
+        if color[i] == 2 {
+            let lay = layouts.layout_of_all(structs[i].ty_id, &types, &structs, &enums);
+            let mut fl = TypeFlags::IS_COPY;
+            if lay.size == 0 {
+                fl |= TypeFlags::IS_ZST;
+            }
+            types.set_flags(structs[i].ty_id, TypeFlags(fl));
+        }
+    }
+    for i in 0..enums.len() {
+        if color[n_structs + i] == 2 {
+            let lay = layouts.layout_of_all(enums[i].ty_id, &types, &structs, &enums);
+            let mut fl = TypeFlags::IS_COPY;
+            if lay.size == 0 {
+                fl |= TypeFlags::IS_ZST;
+            }
+            types.set_flags(enums[i].ty_id, TypeFlags(fl));
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..n_structs {
+            if color[i] != 2 {
+                continue;
+            }
+            let ty_id = structs[i].ty_id;
+            let old = types.flags(ty_id);
+            let mut fl = old.0;
+            for f in &structs[i].fields {
+                let ff = types.flags(f.ty);
+                if !ff.has(TypeFlags::IS_COPY) { fl &= !TypeFlags::IS_COPY; }
+                if ff.has(TypeFlags::IS_NON_ESCAPING) { fl |= TypeFlags::IS_NON_ESCAPING; }
+                if ff.has(TypeFlags::CONTAINS_UNSAFE_CELL) { fl |= TypeFlags::CONTAINS_UNSAFE_CELL; }
+                if ff.has(TypeFlags::NEEDS_DROP) { fl |= TypeFlags::NEEDS_DROP; }
+            }
+            if fl != old.0 {
+                types.set_flags(ty_id, TypeFlags(fl));
+                changed = true;
             }
         }
-        types.set_flags(ty_id, TypeFlags(fl));
+        for i in 0..enums.len() {
+            if color[n_structs + i] != 2 {
+                continue;
+            }
+            let ty_id = enums[i].ty_id;
+            let old = types.flags(ty_id);
+            let mut fl = old.0;
+            for v in &enums[i].variants {
+                for &fty in &v.fields {
+                    let ff = types.flags(fty);
+                    if !ff.has(TypeFlags::IS_COPY) { fl &= !TypeFlags::IS_COPY; }
+                    if ff.has(TypeFlags::IS_NON_ESCAPING) { fl |= TypeFlags::IS_NON_ESCAPING; }
+                    if ff.has(TypeFlags::CONTAINS_UNSAFE_CELL) { fl |= TypeFlags::CONTAINS_UNSAFE_CELL; }
+                    if ff.has(TypeFlags::NEEDS_DROP) { fl |= TypeFlags::NEEDS_DROP; }
+                }
+            }
+            if fl != old.0 {
+                types.set_flags(ty_id, TypeFlags(fl));
+                changed = true;
+            }
+        }
     }
 
     // Pass 1d: collect function & extern "C" signatures.
@@ -659,6 +726,12 @@ pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgr
             Some(r) => resolve_type_ast(ast, r, interner, &mut types, &struct_map, &enum_map, diags),
             None => TypeInterner::UNIT,
         };
+        if decl.is_extern_c || decl.no_mangle {
+            for (_, pty) in &params {
+                reject_non_c_abi_type(*pty, &types, &enums, decl.span, diags);
+            }
+            reject_non_c_abi_type(ret, &types, &enums, decl.span, diags);
+        }
         if interner.get(decl.name) == "main" {
             entry_fn = Some(id);
         }
@@ -755,36 +828,107 @@ pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgr
     }
 }
 
-fn check_struct_cycle(
-    sid: StructId,
+fn check_type_cycle(
+    node: usize,
     structs: &[StructDef],
+    enums: &[EnumDef],
     types: &TypeInterner,
     color: &mut [u8],
     diags: &mut DiagSink,
 ) -> bool {
-    let i = sid.0 as usize;
-    color[i] = 1;
+    let n_structs = structs.len();
+    color[node] = 1;
     let mut bad = false;
-    for f in &structs[i].fields {
-        if let TypeKind::Struct(child) = types.kind(f.ty) {
-            let ci = child.0 as usize;
-            if color[ci] == 1 {
-                diags.error(
-                    "E0072",
-                    format!(
-                        "recursive type '{}' has infinite size (use indirection such as raw pointer)",
-                        structs[i].name_str
-                    ),
-                    structs[i].span,
-                );
-                bad = true;
-            } else if color[ci] == 0 && check_struct_cycle(*child, structs, types, color, diags) {
+    let (name_str, span) = if node < n_structs {
+        (structs[node].name_str.as_str(), structs[node].span)
+    } else {
+        (enums[node - n_structs].name_str.as_str(), enums[node - n_structs].span)
+    };
+
+    let visit_ty = |ty: TypeId, color: &mut [u8], diags: &mut DiagSink| -> bool {
+        let mut cur = ty;
+        loop {
+            match types.kind(cur) {
+                TypeKind::Array { elem, .. } => cur = *elem,
+                TypeKind::Struct(child) => {
+                    let ci = child.0 as usize;
+                    if color[ci] == 1 {
+                        diags.error(
+                            "E0072",
+                            format!("recursive type '{name_str}' has infinite size (use indirection such as raw pointer)"),
+                            span,
+                        );
+                        return true;
+                    } else if color[ci] == 0 {
+                        return check_type_cycle(ci, structs, enums, types, color, diags);
+                    }
+                    return false;
+                }
+                TypeKind::Enum(child) => {
+                    let ci = n_structs + child.0 as usize;
+                    if color[ci] == 1 {
+                        diags.error(
+                            "E0072",
+                            format!("recursive type '{name_str}' has infinite size (use indirection such as raw pointer)"),
+                            span,
+                        );
+                        return true;
+                    } else if color[ci] == 0 {
+                        return check_type_cycle(ci, structs, enums, types, color, diags);
+                    }
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+    };
+
+    if node < n_structs {
+        for f in &structs[node].fields {
+            if visit_ty(f.ty, color, diags) {
                 bad = true;
             }
         }
+    } else {
+        for v in &enums[node - n_structs].variants {
+            for &fty in &v.fields {
+                if visit_ty(fty, color, diags) {
+                    bad = true;
+                }
+            }
+        }
     }
-    color[i] = if bad { 3 } else { 2 };
+    color[node] = if bad { 3 } else { 2 };
     bad
+}
+
+fn reject_non_c_abi_type(
+    ty: TypeId,
+    types: &TypeInterner,
+    enums: &[EnumDef],
+    span: Span,
+    diags: &mut DiagSink,
+) {
+    match types.kind(ty) {
+        TypeKind::Slice { .. } => {
+            diags.error(
+                "E0099",
+                format!("non-escaping {} cannot cross `extern \"C\"` / `#[no_mangle]` boundary (pass ptr + len)", types.display(ty)),
+                span,
+            );
+        }
+        TypeKind::Enum(eid) => {
+            let ed = &enums[eid.0 as usize];
+            if ed.variants.iter().any(|v| !v.fields.is_empty()) {
+                diags.error(
+                    "E0099",
+                    format!("payload enum '{}' cannot cross `extern \"C\"` / `#[no_mangle]` boundary yet", ed.name_str),
+                    span,
+                );
+            }
+        }
+        _ => {}
+    }
 }
 
 fn resolve_type_ast(
@@ -1147,6 +1291,77 @@ impl<'a> FnChecker<'a> {
                         span: st.span,
                     });
                 }
+                StmtKind::DerefAssign { ptr, op, value } => {
+                    if !self.in_unsafe {
+                        self.diags.error(
+                            "E0133",
+                            "dereference of raw pointer requires `unsafe` block",
+                            st.span,
+                        );
+                    }
+                    let ptr_hir = self.check_expr(*ptr, None);
+                    let (elem, mutable) = match self.types.kind(ptr_hir.ty).clone() {
+                        TypeKind::RawPtr { mutable, inner } => (inner, mutable),
+                        _ => {
+                            if ptr_hir.ty != TypeInterner::ERROR {
+                                self.diags.error(
+                                    "E0614",
+                                    format!("type {} cannot be dereferenced", self.types.display(ptr_hir.ty)),
+                                    st.span,
+                                );
+                            }
+                            let _ = self.check_expr(*value, None);
+                            continue;
+                        }
+                    };
+                    if !mutable {
+                        self.diags.error(
+                            "E0384",
+                            "cannot write through immutable `*const T` raw pointer (use `*mut T`)",
+                            st.span,
+                        );
+                    }
+                    let rhs_hir = self.check_expr(*value, Some(elem));
+                    let final_val = match op {
+                        AssignOp::Assign => {
+                            self.expect_ty(elem, rhs_hir.ty, rhs_hir.span);
+                            rhs_hir
+                        }
+                        _ => {
+                            let bin_op = match op {
+                                AssignOp::Add => BinOp::Add,
+                                AssignOp::Sub => BinOp::Sub,
+                                AssignOp::Mul => BinOp::Mul,
+                                AssignOp::Div => BinOp::Div,
+                                AssignOp::Rem => BinOp::Rem,
+                                AssignOp::BitAnd => BinOp::BitAnd,
+                                AssignOp::BitOr => BinOp::BitOr,
+                                AssignOp::BitXor => BinOp::BitXor,
+                                AssignOp::Shl => BinOp::Shl,
+                                AssignOp::Shr => BinOp::Shr,
+                                AssignOp::Assign => unreachable!(),
+                            };
+                            let lhs_deref = HirExpr {
+                                kind: HirExprKind::PtrDeref {
+                                    ptr: Box::new(ptr_hir.clone()),
+                                    elem,
+                                },
+                                ty: elem,
+                                span: st.span,
+                            };
+                            self.check_binary_types(bin_op, lhs_deref, rhs_hir, st.span)
+                        }
+                    };
+                    stmts.push(HirStmt::Expr(HirExpr {
+                        kind: HirExprKind::PtrStore {
+                            ptr: Box::new(ptr_hir),
+                            elem,
+                            value: Box::new(final_val),
+                        },
+                        ty: TypeInterner::UNIT,
+                        span: st.span,
+                    }));
+                }
                 StmtKind::Expr(eid) => {
                     let e = self.check_expr(*eid, None);
                     if e.ty == TypeInterner::NEVER {
@@ -1486,6 +1701,37 @@ impl<'a> FnChecker<'a> {
                 }
             }
             ExprKind::Unary { op, expr } => {
+                // Fold negated integer literals so `i8::MIN`/`i16::MIN`/`i32::MIN`/`i64::MIN` are accepted.
+                if *op == UnaryOp::Neg {
+                    if let ExprKind::IntLit(val, suf) = self.ast.exprs[expr.0 as usize].kind.clone() {
+                        let ty = if let Some(suf_sym) = suf {
+                            let s = self.interner.get(suf_sym);
+                            match self.types.by_name(s) {
+                                Some(t) if self.types.is_signed_int(t) => t,
+                                _ => {
+                                    self.diags.error("E0600", format!("cannot apply unary `-` to integer suffix '{s}'"), sp);
+                                    TypeInterner::ERROR
+                                }
+                            }
+                        } else if let Some(exp) = expected {
+                            if self.types.is_signed_int(exp) { exp } else { TypeInterner::I32 }
+                        } else {
+                            TypeInterner::I32
+                        };
+                        if ty != TypeInterner::ERROR && !int_fits_neg_type(val, self.types.kind(ty)) {
+                            self.diags.error(
+                                "E0008",
+                                format!("integer literal -{val} out of range for {}", self.types.display(ty)),
+                                sp,
+                            );
+                        }
+                        return HirExpr {
+                            kind: HirExprKind::IntLit(0u128.wrapping_sub(val)),
+                            ty,
+                            span: sp,
+                        };
+                    }
+                }
                 let inner = self.check_expr(*expr, expected);
                 match op {
                     UnaryOp::Neg => {
@@ -1537,6 +1783,35 @@ impl<'a> FnChecker<'a> {
                             span: sp,
                         }
                     }
+                    UnaryOp::Deref => {
+                        if !self.in_unsafe {
+                            self.diags.error(
+                                "E0133",
+                                "dereference of raw pointer requires `unsafe` block",
+                                sp,
+                            );
+                        }
+                        match self.types.kind(inner.ty).clone() {
+                            TypeKind::RawPtr { inner: elem, .. } => HirExpr {
+                                kind: HirExprKind::PtrDeref {
+                                    ptr: Box::new(inner),
+                                    elem,
+                                },
+                                ty: elem,
+                                span: sp,
+                            },
+                            _ => {
+                                if inner.ty != TypeInterner::ERROR {
+                                    self.diags.error(
+                                        "E0614",
+                                        format!("type {} cannot be dereferenced", self.types.display(inner.ty)),
+                                        sp,
+                                    );
+                                }
+                                HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp }
+                            }
+                        }
+                    }
                 }
             }
             ExprKind::Binary { op, lhs, rhs } => {
@@ -1564,6 +1839,8 @@ impl<'a> FnChecker<'a> {
             ExprKind::Cast { expr, ty } => {
                 let inner = self.check_expr(*expr, None);
                 let to = resolve_type_ast(self.ast, *ty, self.interner, self.types, self.struct_map, self.enum_map, self.diags);
+                let from_ptr = matches!(self.types.kind(inner.ty), TypeKind::RawPtr { .. });
+                let to_ptr = matches!(self.types.kind(to), TypeKind::RawPtr { .. });
                 let ok = inner.ty == to
                     || inner.ty == TypeInterner::ERROR
                     || to == TypeInterner::ERROR
@@ -1571,7 +1848,10 @@ impl<'a> FnChecker<'a> {
                     || (self.types.is_int(inner.ty) && self.types.is_float(to))
                     || (self.types.is_float(inner.ty) && self.types.is_int(to))
                     || (self.types.is_float(inner.ty) && self.types.is_float(to))
-                    || (inner.ty == TypeInterner::BOOL && self.types.is_int(to));
+                    || (inner.ty == TypeInterner::BOOL && self.types.is_int(to))
+                    || (from_ptr && to_ptr)
+                    || (from_ptr && self.types.is_int(to))
+                    || (self.types.is_int(inner.ty) && to_ptr);
                 if !ok {
                     self.diags.error(
                         "E0605",
@@ -1757,6 +2037,46 @@ impl<'a> FnChecker<'a> {
                         };
                     }
                 }
+                if matches!(self.types.kind(recv.ty), TypeKind::RawPtr { .. }) {
+                    if mname == "is_null" && args.is_empty() {
+                        return HirExpr {
+                            kind: HirExprKind::PtrIsNull { ptr: Box::new(recv) },
+                            ty: TypeInterner::BOOL,
+                            span: sp,
+                        };
+                    }
+                    if (mname == "add" || mname == "offset") && args.len() == 1 {
+                        if !self.in_unsafe {
+                            self.diags.error(
+                                "E0133",
+                                format!("raw pointer `{mname}` requires `unsafe` block"),
+                                sp,
+                            );
+                        }
+                        let off = self.check_expr(args[0].expr, Some(TypeInterner::ISIZE));
+                        if !self.types.is_int(off.ty) && off.ty != TypeInterner::ERROR {
+                            self.diags.error(
+                                "E0308",
+                                format!("pointer offset must be integer, found {}", self.types.display(off.ty)),
+                                off.span,
+                            );
+                        }
+                        let elem = match self.types.kind(recv.ty) {
+                            TypeKind::RawPtr { inner, .. } => *inner,
+                            _ => TypeInterner::ERROR,
+                        };
+                        let rty = recv.ty;
+                        return HirExpr {
+                            kind: HirExprKind::PtrAdd {
+                                ptr: Box::new(recv),
+                                elem,
+                                offset: Box::new(off),
+                            },
+                            ty: rty,
+                            span: sp,
+                        };
+                    }
+                }
                 self.diags.error(
                     "E0599",
                     format!("no method '{mname}' found for type {}", self.types.display(recv.ty)),
@@ -1777,6 +2097,30 @@ impl<'a> FnChecker<'a> {
                         ty: TypeInterner::UNIT,
                         span: sp,
                     };
+                }
+                if (cname == "addr_of" || cname == "addr_of_mut") && !self.fns.contains_key(callee) {
+                    let want_mut = cname == "addr_of_mut";
+                    if args.len() != 1 {
+                        self.diags.error("E0061", format!("`{cname}` expects 1 argument, found {}", args.len()), sp);
+                        return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                    }
+                    let target = self.check_expr(args[0].expr, None);
+                    if let HirExprKind::Local(lid) = target.kind {
+                        if want_mut && !self.locals[lid.0 as usize].mutable {
+                            self.diags.error("E0384", "cannot take `addr_of_mut` of immutable `const` variable", sp);
+                        }
+                        let pty = self.types.intern(TypeKind::RawPtr {
+                            mutable: want_mut,
+                            inner: target.ty,
+                        });
+                        return HirExpr {
+                            kind: HirExprKind::AddrOf { local: lid, mutable: want_mut },
+                            ty: pty,
+                            span: sp,
+                        };
+                    }
+                    self.diags.error("E0308", format!("`{cname}` requires a local variable"), sp);
+                    return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
                 }
                 let Some(sig) = self.fns.get(callee).cloned() else {
                     self.diags.error(
@@ -2302,5 +2646,15 @@ fn int_fits_type(val: u128, kind: &TypeKind) -> bool {
         TypeKind::U32 => val <= u32::MAX as u128,
         TypeKind::U64 | TypeKind::USize => val <= u64::MAX as u128,
         _ => true,
+    }
+}
+
+fn int_fits_neg_type(val: u128, kind: &TypeKind) -> bool {
+    match kind {
+        TypeKind::I8 => val <= (i8::MAX as u128) + 1,
+        TypeKind::I16 => val <= (i16::MAX as u128) + 1,
+        TypeKind::I32 => val <= (i32::MAX as u128) + 1,
+        TypeKind::I64 | TypeKind::ISize => val <= (i64::MAX as u128) + 1,
+        _ => false,
     }
 }

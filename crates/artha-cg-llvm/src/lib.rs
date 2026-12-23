@@ -460,7 +460,15 @@ fn lower_module(
                     let inst = &f.insts[vid.0 as usize];
                     let ty = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, inst.ty);
                     let v = match &inst.kind {
-                        InstKind::ConstInt(n) => sys::LLVMConstInt(ty, *n, 0),
+                        InstKind::ConstInt(n) => {
+                            let bits = artha_ir::int_bits(types.kind(inst.ty));
+                            let masked = if bits > 0 && bits < 64 {
+                                *n & ((1u64 << bits) - 1)
+                            } else {
+                                *n
+                            };
+                            sys::LLVMConstInt(ty, masked, 0)
+                        }
                         InstKind::ConstFloat(bits) => {
                             sys::LLVMConstReal(ty, f64::from_bits(*bits))
                         }
@@ -490,6 +498,24 @@ fn lower_module(
                         InstKind::LoadPtr(p, elem_ty) => {
                             let ety = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, *elem_ty);
                             sys::LLVMBuildLoad2(builder.raw, ety, vals[p.0 as usize], empty.as_ptr())
+                        }
+                        InstKind::StorePtr(p, v) => {
+                            let vv = vals[v.0 as usize];
+                            if !vv.is_null() {
+                                sys::LLVMBuildStore(builder.raw, vv, vals[p.0 as usize]);
+                            }
+                            std::ptr::null_mut()
+                        }
+                        InstKind::PtrAdd(p, elem_ty, off) => {
+                            let ety = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, *elem_ty);
+                            let mut idxs = [vals[off.0 as usize]];
+                            sys::LLVMBuildGEP2(builder.raw, ety, vals[p.0 as usize], idxs.as_mut_ptr(), 1, empty.as_ptr())
+                        }
+                        InstKind::PtrToInt(p) => {
+                            sys::LLVMBuildPtrToInt(builder.raw, vals[p.0 as usize], ty, empty.as_ptr())
+                        }
+                        InstKind::IntToPtr(v) => {
+                            sys::LLVMBuildIntToPtr(builder.raw, vals[v.0 as usize], ty, empty.as_ptr())
                         }
                         InstKind::StoreLocal(lid, src) => {
                             let slot = local_slots[lid.0 as usize];
@@ -876,8 +902,22 @@ fn lower_module(
                         InstKind::SExt(a) => sys::LLVMBuildSExt(builder.raw, vals[a.0 as usize], ty, empty.as_ptr()),
                         InstKind::IntToFloat(a, true) => sys::LLVMBuildSIToFP(builder.raw, vals[a.0 as usize], ty, empty.as_ptr()),
                         InstKind::IntToFloat(a, false) => sys::LLVMBuildUIToFP(builder.raw, vals[a.0 as usize], ty, empty.as_ptr()),
-                        InstKind::FloatToInt(a, true) => sys::LLVMBuildFPToSI(builder.raw, vals[a.0 as usize], ty, empty.as_ptr()),
-                        InstKind::FloatToInt(a, false) => sys::LLVMBuildFPToUI(builder.raw, vals[a.0 as usize], ty, empty.as_ptr()),
+                        InstKind::FloatToInt(a, signed) => {
+                            // Saturating float-to-int via LLVM 23 intrinsics (no UB on NaN/overflow!).
+                            let intr_name: &[u8] = if *signed {
+                                b"llvm.fptosi.sat"
+                            } else {
+                                b"llvm.fptoui.sat"
+                            };
+                            let src_ty = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, f.insts[a.0 as usize].ty);
+                            let intr_id = sys::LLVMLookupIntrinsicID(intr_name.as_ptr() as *const _, intr_name.len());
+                            let mut overload = [ty, src_ty];
+                            let decl = sys::LLVMGetIntrinsicDeclaration(module.raw, intr_id, overload.as_mut_ptr(), 2);
+                            let mut fparams = [src_ty];
+                            let fty = sys::LLVMFunctionType(ty, fparams.as_mut_ptr(), 1, 0);
+                            let mut cargs = [vals[a.0 as usize]];
+                            sys::LLVMBuildCall2(builder.raw, fty, decl, cargs.as_mut_ptr(), 1, empty.as_ptr())
+                        }
                         InstKind::FloatCast(a) => {
                             if matches!(types.kind(inst.ty), TypeKind::F32) {
                                 sys::LLVMBuildFPTrunc(builder.raw, vals[a.0 as usize], ty, empty.as_ptr())

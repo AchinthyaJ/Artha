@@ -559,6 +559,19 @@ impl<'a> Parser<'a> {
         while self.peek_at(off) == TokenKind::Dot && self.peek_at(off + 1) == TokenKind::Ident {
             off += 2;
         }
+        if self.peek_at(off) == TokenKind::LBracket {
+            let mut depth = 1usize;
+            off += 1;
+            while depth > 0 {
+                match self.peek_at(off) {
+                    TokenKind::LBracket => depth += 1,
+                    TokenKind::RBracket => depth -= 1,
+                    TokenKind::Eof | TokenKind::Newline => return false,
+                    _ => {}
+                }
+                off += 1;
+            }
+        }
         is_assign_op(self.peek_at(off))
     }
 
@@ -665,6 +678,13 @@ impl<'a> Parser<'a> {
                                 break;
                             }
                         }
+                        let index = if self.eat(TokenKind::LBracket) {
+                            let idx_expr = self.parse_expr(0);
+                            self.expect(TokenKind::RBracket, "']'");
+                            Some(idx_expr)
+                        } else {
+                            None
+                        };
                         let (op_kind, _, _) = self.bump();
                         let op = tok_to_assign_op(op_kind);
                         let value = self.parse_expr(0);
@@ -674,7 +694,7 @@ impl<'a> Parser<'a> {
                                 target,
                                 ty,
                                 fields,
-                                index: None,
+                                index,
                                 op,
                                 value,
                             },
@@ -744,6 +764,16 @@ impl<'a> Parser<'a> {
                 _ => {
                     let expr = self.parse_expr(0);
                     let esp = self.ast.exprs[expr.0 as usize].span;
+                    if is_assign_op(self.peek()) {
+                        if let ExprKind::Unary { op: UnaryOp::Deref, expr: ptr } = self.ast.exprs[expr.0 as usize].kind {
+                            let (op_kind, _, _) = self.bump();
+                            let op = tok_to_assign_op(op_kind);
+                            let value = self.parse_expr(0);
+                            self.expect_end_of_line();
+                            stmts.push(self.ast.add_stmt(StmtKind::DerefAssign { ptr, op, value }, esp));
+                            continue;
+                        }
+                    }
                     self.expect_end_of_line();
                     stmts.push(self.ast.add_stmt(StmtKind::Expr(expr), esp));
                 }
@@ -930,6 +960,11 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let expr = self.parse_expr(21);
                 self.ast.add_expr(ExprKind::Unary { op: UnaryOp::Move, expr }, sp)
+            }
+            TokenKind::Star => {
+                self.bump();
+                let expr = self.parse_expr(21);
+                self.ast.add_expr(ExprKind::Unary { op: UnaryOp::Deref, expr }, sp)
             }
             TokenKind::Ident => {
                 let (_, idx, sp) = self.bump();

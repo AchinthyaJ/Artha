@@ -117,7 +117,17 @@ pub fn verify_function(f: &AirFunction, types: &TypeInterner) -> Result<(), Vec<
                     }
                 }
                 InstKind::ExtractField(b, _, _) => check_val(&mut errs, *b),
-                InstKind::LoadPtr(p, _) => check_val(&mut errs, *p),
+                InstKind::LoadPtr(p, _) | InstKind::PtrToInt(p) | InstKind::IntToPtr(p) => {
+                    check_val(&mut errs, *p);
+                }
+                InstKind::StorePtr(p, v) => {
+                    check_val(&mut errs, *p);
+                    check_val(&mut errs, *v);
+                }
+                InstKind::PtrAdd(p, _, off) => {
+                    check_val(&mut errs, *p);
+                    check_val(&mut errs, *off);
+                }
                 InstKind::Add(a, b, _)
                 | InstKind::Sub(a, b, _)
                 | InstKind::Mul(a, b, _)

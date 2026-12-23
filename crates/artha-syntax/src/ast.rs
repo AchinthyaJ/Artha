@@ -39,6 +39,7 @@ pub enum UnaryOp {
     Neg,
     Not,
     Move,
+    Deref,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -191,6 +192,11 @@ pub enum StmtKind {
         ty: Option<TypeAstId>,
         fields: Vec<Symbol>,
         index: Option<ExprId>,
+        op: AssignOp,
+        value: ExprId,
+    },
+    DerefAssign {
+        ptr: ExprId,
         op: AssignOp,
         value: ExprId,
     },

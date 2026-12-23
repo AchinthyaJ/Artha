@@ -263,6 +263,8 @@ extern "C" {
     pub fn LLVMBuildFPToUI(b: LLVMBuilderRef, v: LLVMValueRef, dest: LLVMTypeRef, n: *const c_char) -> LLVMValueRef;
     pub fn LLVMBuildFPTrunc(b: LLVMBuilderRef, v: LLVMValueRef, dest: LLVMTypeRef, n: *const c_char) -> LLVMValueRef;
     pub fn LLVMBuildFPExt(b: LLVMBuilderRef, v: LLVMValueRef, dest: LLVMTypeRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildPtrToInt(b: LLVMBuilderRef, v: LLVMValueRef, dest: LLVMTypeRef, n: *const c_char) -> LLVMValueRef;
+    pub fn LLVMBuildIntToPtr(b: LLVMBuilderRef, v: LLVMValueRef, dest: LLVMTypeRef, n: *const c_char) -> LLVMValueRef;
 
     pub fn LLVMBuildSelect(
         b: LLVMBuilderRef,

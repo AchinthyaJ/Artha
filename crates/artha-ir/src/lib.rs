@@ -111,6 +111,10 @@ pub enum InstKind {
     },
     LocalAddr(LocalId),
     LoadPtr(ValueId, TypeId),
+    StorePtr(ValueId, ValueId),
+    PtrAdd(ValueId, TypeId, ValueId),
+    PtrToInt(ValueId),
+    IntToPtr(ValueId),
 
     MakeStruct(StructId, Vec<ValueId>),
     ExtractField(ValueId, StructId, usize),
@@ -346,7 +350,7 @@ pub fn lower_hir(module_name: &str, hir: &HirProgram, opt: OptLevel) -> AirModul
 
     let mut fns = Vec::with_capacity(hir.fns.len());
     for hf in &hir.fns {
-        fns.push(lower_fn(hf, &hir.types, overflow));
+        fns.push(lower_fn(hf, &hir.types, &hir.structs, overflow));
     }
     AirModule {
         name: module_name.to_owned(),
@@ -355,7 +359,7 @@ pub fn lower_hir(module_name: &str, hir: &HirProgram, opt: OptLevel) -> AirModul
     }
 }
 
-fn lower_fn(hf: &HirFn, types: &TypeInterner, overflow: OverflowMode) -> AirFunction {
+fn lower_fn(hf: &HirFn, types: &TypeInterner, structs: &[StructDef], overflow: OverflowMode) -> AirFunction {
     let params: Vec<AirParam> = hf
         .params
         .iter()
@@ -396,6 +400,7 @@ fn lower_fn(hf: &HirFn, types: &TypeInterner, overflow: OverflowMode) -> AirFunc
         let mut lb = FnLower {
             f: &mut f,
             types,
+            structs,
             overflow,
             cur_bb: BlockId(0),
             terminated: Vec::new(),
@@ -425,6 +430,7 @@ fn lower_fn(hf: &HirFn, types: &TypeInterner, overflow: OverflowMode) -> AirFunc
 struct FnLower<'a> {
     f: &'a mut AirFunction,
     types: &'a TypeInterner,
+    structs: &'a [StructDef],
     overflow: OverflowMode,
     cur_bb: BlockId,
     terminated: Vec<bool>,
@@ -483,9 +489,8 @@ impl<'a> FnLower<'a> {
                             let iv = self.lower_expr(idx_expr);
                             // Compute array type after optional field path
                             let mut cur_ty = self.f.locals[local.0 as usize].ty;
-                            if !field_path.is_empty() {
-                                // Only top-level array local indexing wired right now
-                                cur_ty = self.f.locals[local.0 as usize].ty;
+                            for &(sid, fidx) in field_path {
+                                cur_ty = self.structs[sid.0 as usize].fields[fidx].ty;
                             }
                             let (elem_ty, len) = match self.types.kind(cur_ty) {
                                 TypeKind::Array { elem, len } => (*elem, *len),
@@ -667,6 +672,40 @@ impl<'a> FnLower<'a> {
                 self.cur_bb = ok_bb;
                 self.emit(InstKind::SliceStore { slice_local: *slice_local, elem_ty: *elem, index: idx_u64, value: vv }, TypeInterner::UNIT)
             }
+            HirExprKind::PtrDeref { ptr, elem } => {
+                let pv = self.lower_expr(ptr);
+                self.emit(InstKind::LoadPtr(pv, *elem), *elem)
+            }
+            HirExprKind::PtrStore { ptr, value, .. } => {
+                let pv = self.lower_expr(ptr);
+                let vv = self.lower_expr(value);
+                self.emit(InstKind::StorePtr(pv, vv), TypeInterner::UNIT)
+            }
+            HirExprKind::AddrOf { local, .. } => {
+                self.emit(InstKind::LocalAddr(*local), e.ty)
+            }
+            HirExprKind::PtrAdd { ptr, elem, offset } => {
+                let pv = self.lower_expr(ptr);
+                let ov = self.lower_expr(offset);
+                let off_i64 = if offset.ty == TypeInterner::I64
+                    || offset.ty == TypeInterner::ISIZE
+                    || offset.ty == TypeInterner::U64
+                    || offset.ty == TypeInterner::USIZE
+                {
+                    ov
+                } else if self.types.is_signed_int(offset.ty) {
+                    self.emit(InstKind::SExt(ov), TypeInterner::I64)
+                } else {
+                    self.emit(InstKind::ZExt(ov), TypeInterner::I64)
+                };
+                self.emit(InstKind::PtrAdd(pv, *elem, off_i64), e.ty)
+            }
+            HirExprKind::PtrIsNull { ptr } => {
+                let pv = self.lower_expr(ptr);
+                let addr = self.emit(InstKind::PtrToInt(pv), TypeInterner::USIZE);
+                let zero = self.emit(InstKind::ConstInt(0), TypeInterner::USIZE);
+                self.emit(InstKind::ICmp(IntCmp::Eq, addr, zero), TypeInterner::BOOL)
+            }
             HirExprKind::EnumLit { enum_id, variant_idx, fields } => {
                 let vals: Vec<ValueId> = fields.iter().map(|f| self.lower_expr(f)).collect();
                 self.emit(InstKind::MakeEnum { enum_id: *enum_id, variant_idx: *variant_idx, fields: vals }, e.ty)
@@ -750,6 +789,7 @@ impl<'a> FnLower<'a> {
                     }
                     UnaryOp::Not => self.emit(InstKind::Not(v), e.ty),
                     UnaryOp::Move => v,
+                    UnaryOp::Deref => unreachable!("UnaryOp::Deref lowers to HirExprKind::PtrDeref"),
                 }
             }
             HirExprKind::Binary { op, lhs, rhs } => {
@@ -865,6 +905,32 @@ impl<'a> FnLower<'a> {
                     self.emit(InstKind::FloatToInt(v, self.types.is_signed_int(*to)), *to)
                 } else if self.types.is_float(from) && self.types.is_float(*to) {
                     self.emit(InstKind::FloatCast(v), *to)
+                } else if matches!(self.types.kind(from), TypeKind::RawPtr { .. })
+                    && matches!(self.types.kind(*to), TypeKind::RawPtr { .. })
+                {
+                    v
+                } else if matches!(self.types.kind(from), TypeKind::RawPtr { .. })
+                    && self.types.is_int(*to)
+                {
+                    let as_u64 = self.emit(InstKind::PtrToInt(v), TypeInterner::USIZE);
+                    if int_bits(self.types.kind(*to)) < 64 {
+                        self.emit(InstKind::Trunc(as_u64), *to)
+                    } else {
+                        as_u64
+                    }
+                } else if self.types.is_int(from)
+                    && matches!(self.types.kind(*to), TypeKind::RawPtr { .. })
+                {
+                    let as_u64 = if int_bits(self.types.kind(from)) < 64 {
+                        if self.types.is_signed_int(from) {
+                            self.emit(InstKind::SExt(v), TypeInterner::USIZE)
+                        } else {
+                            self.emit(InstKind::ZExt(v), TypeInterner::USIZE)
+                        }
+                    } else {
+                        v
+                    };
+                    self.emit(InstKind::IntToPtr(as_u64), *to)
                 } else {
                     v
                 }
