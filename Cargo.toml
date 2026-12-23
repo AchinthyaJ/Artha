@@ -1,7 +1,20 @@
 [workspace]
-members = [
-    "artha-core",
-    "artha-stdlib",
-    "artha-cli",
-]
 resolver = "2"
+members = [
+    "crates/artha-syntax",
+    "crates/artha-sema",
+    "crates/artha-ir",
+    "crates/artha-cg-llvm",
+    "crates/artha-driver",
+    "crates/artha-cli",
+]
+
+[workspace.package]
+version = "0.2.0-dev"
+edition = "2021"
+license = "Apache-2.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,13 @@
+[package]
+name = "artha-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "arthac"
+path = "src/main.rs"
+
+[dependencies]
+artha-syntax = { path = "../artha-syntax" }
+artha-driver = { path = "../artha-driver" }

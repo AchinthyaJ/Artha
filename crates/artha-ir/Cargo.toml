@@ -1,0 +1,9 @@
+[package]
+name = "artha-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+artha-syntax = { path = "../artha-syntax" }
+artha-sema = { path = "../artha-sema" }
