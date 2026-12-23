@@ -90,6 +90,7 @@ pub enum TypeAstKind {
     Unit,
     Never,
     Array { elem: TypeAstId, len: u64 },
+    Slice { elem: TypeAstId, mutable: bool },
     RawPtr { mutable: bool, inner: TypeAstId },
     Error,
 }
@@ -99,6 +100,40 @@ pub struct FieldDecl {
     pub is_pub: bool,
     pub name: Symbol,
     pub ty: TypeAstId,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct VariantDecl {
+    pub name: Symbol,
+    pub fields: Vec<TypeAstId>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumDecl {
+    pub is_pub: bool,
+    pub name: Symbol,
+    pub variants: Vec<VariantDecl>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum PatternAst {
+    Wildcard,
+    Bool(bool),
+    Int(i128),
+    Variant {
+        enum_name: Symbol,
+        variant: Symbol,
+        bindings: Vec<Symbol>, // `_` stored as interned "_"
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct MatchArmAst {
+    pub pat: PatternAst,
+    pub body: BlockId,
     pub span: Span,
 }
 
@@ -237,6 +272,10 @@ pub enum ExprKind {
         then_block: BlockId,
         else_block: Option<BlockId>,
     },
+    Match {
+        scrutinee: ExprId,
+        arms: Vec<MatchArmAst>,
+    },
     While {
         cond: ExprId,
         body: BlockId,
@@ -261,6 +300,7 @@ pub enum ExprKind {
 #[derive(Debug, Default)]
 pub struct Ast {
     pub structs: Vec<StructDecl>,
+    pub enums: Vec<EnumDecl>,
     pub fns: Vec<FnDecl>,
     pub blocks: Vec<BlockAst>,
     pub stmts: Vec<StmtAst>,
@@ -295,6 +335,7 @@ impl Ast {
 
     pub fn node_count(&self) -> usize {
         self.structs.len()
+            + self.enums.len()
             + self.fns.len()
             + self.blocks.len()
             + self.stmts.len()

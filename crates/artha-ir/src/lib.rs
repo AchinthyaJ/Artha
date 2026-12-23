@@ -7,8 +7,8 @@ pub mod verify;
 
 use artha_sema::layout::LayoutCache;
 use artha_sema::{
-    FuncId, HirBlock, HirExpr, HirExprKind, HirFn, HirProgram, HirStmt, LocalId, ParamMode,
-    StructDef, StructId, TypeId, TypeInterner, TypeKind,
+    EnumDef, EnumId, FuncId, HirBlock, HirExpr, HirExprKind, HirFn, HirPattern, HirProgram,
+    HirStmt, LocalId, ParamMode, StructDef, StructId, TypeId, TypeInterner, TypeKind,
 };
 use artha_syntax::ast::{BinOp, UnaryOp};
 
@@ -120,6 +120,38 @@ pub enum InstKind {
         elem_ty: TypeId,
         len: u64,
         index: ValueId,
+    },
+    SliceFromLocal {
+        local: LocalId,
+        elem_ty: TypeId,
+        len: u64,
+    },
+    SliceLen(ValueId),
+    SliceLoad {
+        slice: ValueId,
+        elem_ty: TypeId,
+        index: ValueId,
+    },
+    SliceStore {
+        slice_local: LocalId,
+        elem_ty: TypeId,
+        index: ValueId,
+        value: ValueId,
+    },
+    MakeEnum {
+        enum_id: EnumId,
+        variant_idx: u32,
+        fields: Vec<ValueId>,
+    },
+    ExtractEnumTag {
+        val: ValueId,
+        enum_id: EnumId,
+    },
+    ExtractEnumField {
+        val: ValueId,
+        enum_id: EnumId,
+        variant_idx: u32,
+        field_idx: usize,
     },
     Print {
         args: Vec<ValueId>,
@@ -297,6 +329,7 @@ pub trait CodegenBackend {
         unit: &AirModule,
         types: &TypeInterner,
         structs: &[StructDef],
+        enums: &[EnumDef],
         layouts: &mut LayoutCache,
         target: &TargetSpec,
         opt: OptLevel,
@@ -585,6 +618,121 @@ impl<'a> FnLower<'a> {
                     },
                     e.ty,
                 )
+            }
+            HirExprKind::SliceFromArray { local, elem, len, .. } => {
+                self.emit(InstKind::SliceFromLocal { local: *local, elem_ty: *elem, len: *len }, e.ty)
+            }
+            HirExprKind::SliceLen { slice } => {
+                let sv = self.lower_expr(slice);
+                self.emit(InstKind::SliceLen(sv), TypeInterner::USIZE)
+            }
+            HirExprKind::SliceIndex { slice, elem, index } => {
+                let sv = self.lower_expr(slice);
+                let iv = self.lower_expr(index);
+                let idx_u64 = if index.ty == TypeInterner::U64 || index.ty == TypeInterner::USIZE {
+                    iv
+                } else if self.types.is_signed_int(index.ty) {
+                    self.emit(InstKind::SExt(iv), TypeInterner::U64)
+                } else {
+                    self.emit(InstKind::ZExt(iv), TypeInterner::U64)
+                };
+                let len_v = self.emit(InstKind::SliceLen(sv), TypeInterner::U64);
+                let oob = self.emit(InstKind::ICmp(IntCmp::UGe, idx_u64, len_v), TypeInterner::BOOL);
+                let trap_bb = self.new_block();
+                let ok_bb = self.new_block();
+                self.set_term(self.cur_bb, Terminator::Branch { cond: oob, then_bb: trap_bb, else_bb: ok_bb });
+                self.cur_bb = trap_bb;
+                self.set_term(self.cur_bb, Terminator::Trap);
+                self.cur_bb = ok_bb;
+                self.emit(InstKind::SliceLoad { slice: sv, elem_ty: *elem, index: idx_u64 }, e.ty)
+            }
+            HirExprKind::SliceStore { slice_local, elem, index, value } => {
+                let iv = self.lower_expr(index);
+                let vv = self.lower_expr(value);
+                let idx_u64 = if index.ty == TypeInterner::U64 || index.ty == TypeInterner::USIZE {
+                    iv
+                } else if self.types.is_signed_int(index.ty) {
+                    self.emit(InstKind::SExt(iv), TypeInterner::U64)
+                } else {
+                    self.emit(InstKind::ZExt(iv), TypeInterner::U64)
+                };
+                let sv = self.emit(InstKind::LoadLocal(*slice_local), self.f.locals[slice_local.0 as usize].ty);
+                let len_v = self.emit(InstKind::SliceLen(sv), TypeInterner::U64);
+                let oob = self.emit(InstKind::ICmp(IntCmp::UGe, idx_u64, len_v), TypeInterner::BOOL);
+                let trap_bb = self.new_block();
+                let ok_bb = self.new_block();
+                self.set_term(self.cur_bb, Terminator::Branch { cond: oob, then_bb: trap_bb, else_bb: ok_bb });
+                self.cur_bb = trap_bb;
+                self.set_term(self.cur_bb, Terminator::Trap);
+                self.cur_bb = ok_bb;
+                self.emit(InstKind::SliceStore { slice_local: *slice_local, elem_ty: *elem, index: idx_u64, value: vv }, TypeInterner::UNIT)
+            }
+            HirExprKind::EnumLit { enum_id, variant_idx, fields } => {
+                let vals: Vec<ValueId> = fields.iter().map(|f| self.lower_expr(f)).collect();
+                self.emit(InstKind::MakeEnum { enum_id: *enum_id, variant_idx: *variant_idx, fields: vals }, e.ty)
+            }
+            HirExprKind::Match { scrutinee, arms } => {
+                let sv = self.lower_expr(scrutinee);
+                let sty = scrutinee.ty;
+                let end_bb = self.new_block();
+                let mut any_open = false;
+                for arm in arms {
+                    let body_bb = self.new_block();
+                    let next_bb = self.new_block();
+                    match &arm.pat {
+                        HirPattern::Wildcard => {
+                            self.set_term(self.cur_bb, Terminator::Jump(body_bb));
+                        }
+                        HirPattern::Bool(b) => {
+                            let bv = self.emit(InstKind::ConstBool(*b), TypeInterner::BOOL);
+                            let eq = self.emit(InstKind::ICmp(IntCmp::Eq, sv, bv), TypeInterner::BOOL);
+                            self.set_term(self.cur_bb, Terminator::Branch { cond: eq, then_bb: body_bb, else_bb: next_bb });
+                        }
+                        HirPattern::Int(n) => {
+                            let iv = self.emit(InstKind::ConstInt(*n as u64), sty);
+                            let eq = self.emit(InstKind::ICmp(IntCmp::Eq, sv, iv), TypeInterner::BOOL);
+                            self.set_term(self.cur_bb, Terminator::Branch { cond: eq, then_bb: body_bb, else_bb: next_bb });
+                        }
+                        HirPattern::Variant { enum_id, variant_idx, .. } => {
+                            let tag = self.emit(InstKind::ExtractEnumTag { val: sv, enum_id: *enum_id }, TypeInterner::U32);
+                            let tv = self.emit(InstKind::ConstInt(*variant_idx as u64), TypeInterner::U32);
+                            let eq = self.emit(InstKind::ICmp(IntCmp::Eq, tag, tv), TypeInterner::BOOL);
+                            self.set_term(self.cur_bb, Terminator::Branch { cond: eq, then_bb: body_bb, else_bb: next_bb });
+                        }
+                    }
+                    self.cur_bb = body_bb;
+                    if let HirPattern::Variant { enum_id, variant_idx, bindings } = &arm.pat {
+                        for (fi, bopt) in bindings.iter().enumerate() {
+                            if let Some(lid) = bopt {
+                                let lty = self.f.locals[lid.0 as usize].ty;
+                                let fv = self.emit(
+                                    InstKind::ExtractEnumField {
+                                        val: sv,
+                                        enum_id: *enum_id,
+                                        variant_idx: *variant_idx,
+                                        field_idx: fi,
+                                    },
+                                    lty,
+                                );
+                                self.emit(InstKind::StoreLocal(*lid, fv), TypeInterner::UNIT);
+                            }
+                        }
+                    }
+                    let _ = self.lower_block(&arm.body);
+                    if !self.is_terminated(self.cur_bb) {
+                        any_open = true;
+                        self.set_term(self.cur_bb, Terminator::Jump(end_bb));
+                    }
+                    self.cur_bb = next_bb;
+                }
+                if !self.is_terminated(self.cur_bb) {
+                    self.set_term(self.cur_bb, Terminator::Trap);
+                }
+                self.cur_bb = end_bb;
+                if !any_open {
+                    self.set_term(end_bb, Terminator::Unreachable);
+                }
+                self.emit(InstKind::ConstUnit, TypeInterner::UNIT)
             }
             HirExprKind::Print { args, newline } => {
                 let vals: Vec<ValueId> = args.iter().map(|a| self.lower_expr(a)).collect();

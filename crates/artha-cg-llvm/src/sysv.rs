@@ -91,6 +91,10 @@ fn classify_fields(
                 );
             }
         }
+        TypeKind::Slice { .. } => {
+            slots[0] = Eightbyte { class: RegClass::Integer, size: 8, has_f64: false, f32_count: 0 };
+            slots[1] = Eightbyte { class: RegClass::Integer, size: 8, has_f64: false, f32_count: 0 };
+        }
         TypeKind::Array { elem, len } => {
             let el = layouts.layout_of(elem, types, structs);
             for i in 0..len {
@@ -136,6 +140,11 @@ pub fn classify_type(
 ) -> PassAbi {
     match types.kind(ty) {
         TypeKind::Unit | TypeKind::Never => PassAbi::Ignore,
+        TypeKind::Enum(_) => PassAbi::Direct(DirectKind::Scalar),
+        TypeKind::Slice { .. } => PassAbi::Direct(DirectKind::Two(
+            Eightbyte { class: RegClass::Integer, size: 8, has_f64: false, f32_count: 0 },
+            Eightbyte { class: RegClass::Integer, size: 8, has_f64: false, f32_count: 0 },
+        )),
         TypeKind::Struct(_) => {
             let lay = layouts.layout_of(ty, types, structs);
             if lay.size == 0 {

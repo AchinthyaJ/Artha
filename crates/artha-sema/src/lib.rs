@@ -18,6 +18,9 @@ pub struct TypeId(pub u32);
 pub struct StructId(pub u32);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct EnumId(pub u32);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FuncId(pub u32);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -65,7 +68,9 @@ pub enum TypeKind {
     F64,
     RawPtr { mutable: bool, inner: TypeId },
     Array { elem: TypeId, len: u64 },
+    Slice { elem: TypeId, mutable: bool },
     Struct(StructId),
+    Enum(EnumId),
     Error,
 }
 
@@ -74,6 +79,24 @@ pub struct FieldDef {
     pub name: Symbol,
     pub name_str: String,
     pub ty: TypeId,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct VariantDef {
+    pub name: Symbol,
+    pub name_str: String,
+    pub fields: Vec<TypeId>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumDef {
+    pub id: EnumId,
+    pub name: Symbol,
+    pub name_str: String,
+    pub variants: Vec<VariantDef>,
+    pub ty_id: TypeId,
     pub span: Span,
 }
 
@@ -161,7 +184,8 @@ impl TypeInterner {
                 }
                 TypeFlags(fl)
             }
-            TypeKind::Struct(_) => TypeFlags(TypeFlags::IS_COPY), // refined once fields resolve
+            TypeKind::Slice { .. } => TypeFlags(TypeFlags::IS_COPY | TypeFlags::IS_NON_ESCAPING),
+            TypeKind::Struct(_) | TypeKind::Enum(_) => TypeFlags(TypeFlags::IS_COPY),
             _ => TypeFlags::default(),
         };
         let id = TypeId(self.kinds.len() as u32);
@@ -252,7 +276,10 @@ impl TypeInterner {
             TypeKind::RawPtr { mutable: false, inner } => format!("*const {}", self.display(*inner)),
             TypeKind::RawPtr { mutable: true, inner } => format!("*mut {}", self.display(*inner)),
             TypeKind::Array { elem, len } => format!("[{}; {len}]", self.display(*elem)),
+            TypeKind::Slice { elem, mutable: false } => format!("Slice[{}]", self.display(*elem)),
+            TypeKind::Slice { elem, mutable: true } => format!("MutSlice[{}]", self.display(*elem)),
             TypeKind::Struct(sid) => format!("struct#{}", sid.0),
+            TypeKind::Enum(eid) => format!("enum#{}", eid.0),
             TypeKind::Error => "<error>".into(),
         }
     }
@@ -279,6 +306,8 @@ pub struct HirLocal {
     pub ty: TypeId,
     pub mutable: bool,
     pub is_param_inout: bool,
+    /// True if this local holds a non-escaping view derived from a local variable (ADR-006 E0411).
+    pub derived_from_local: bool,
     pub span: Span,
 }
 
@@ -366,6 +395,35 @@ pub enum HirExprKind {
         len: u64,
         index: Box<HirExpr>,
     },
+    SliceFromArray {
+        local: LocalId,
+        elem: TypeId,
+        len: u64,
+        mutable: bool,
+    },
+    SliceLen {
+        slice: Box<HirExpr>,
+    },
+    SliceIndex {
+        slice: Box<HirExpr>,
+        elem: TypeId,
+        index: Box<HirExpr>,
+    },
+    SliceStore {
+        slice_local: LocalId,
+        elem: TypeId,
+        index: Box<HirExpr>,
+        value: Box<HirExpr>,
+    },
+    EnumLit {
+        enum_id: EnumId,
+        variant_idx: u32,
+        fields: Vec<HirExpr>,
+    },
+    Match {
+        scrutinee: Box<HirExpr>,
+        arms: Vec<HirMatchArm>,
+    },
     Print {
         args: Vec<HirExpr>,
         newline: bool,
@@ -406,8 +464,27 @@ pub enum HirExprKind {
     Error,
 }
 
+#[derive(Clone, Debug)]
+pub enum HirPattern {
+    Wildcard,
+    Bool(bool),
+    Int(i128),
+    Variant {
+        enum_id: EnumId,
+        variant_idx: u32,
+        bindings: Vec<Option<LocalId>>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct HirMatchArm {
+    pub pat: HirPattern,
+    pub body: HirBlock,
+}
+
 pub struct HirProgram {
     pub structs: Vec<StructDef>,
+    pub enums: Vec<EnumDef>,
     pub fns: Vec<HirFn>,
     pub types: TypeInterner,
     pub layouts: LayoutCache,
@@ -416,7 +493,7 @@ pub struct HirProgram {
 
 impl HirProgram {
     pub fn node_count(&self) -> usize {
-        self.structs.len() + self.fns.iter().map(|f| f.locals.len() + 1).sum::<usize>()
+        self.structs.len() + self.enums.len() + self.fns.iter().map(|f| f.locals.len() + 1).sum::<usize>()
     }
 }
 
@@ -433,15 +510,31 @@ pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgr
     let mut struct_map: HashMap<Symbol, StructId> = HashMap::new();
     let mut structs: Vec<StructDef> = Vec::with_capacity(ast.structs.len());
 
-    // Pass 1a: register struct names (forward references & mutual types allowed).
+    // Pass 1a: register struct & enum names (forward references allowed).
+    let mut enum_map: HashMap<Symbol, EnumId> = HashMap::new();
+    let mut enums: Vec<EnumDef> = Vec::with_capacity(ast.enums.len());
+    for (idx, ed) in ast.enums.iter().enumerate() {
+        let eid = EnumId(idx as u32);
+        if enum_map.contains_key(&ed.name) || struct_map.contains_key(&ed.name) {
+            diags.error("E0428", format!("duplicate type definition '{}'", interner.get(ed.name)), ed.span);
+            continue;
+        }
+        let ty_id = types.intern(TypeKind::Enum(eid));
+        enum_map.insert(ed.name, eid);
+        enums.push(EnumDef {
+            id: eid,
+            name: ed.name,
+            name_str: interner.get(ed.name).to_owned(),
+            variants: Vec::new(),
+            ty_id,
+            span: ed.span,
+        });
+    }
+
     for (idx, sd) in ast.structs.iter().enumerate() {
         let sid = StructId(idx as u32);
-        if struct_map.contains_key(&sd.name) {
-            diags.error(
-                "E0428",
-                format!("duplicate struct definition '{}'", interner.get(sd.name)),
-                sd.span,
-            );
+        if struct_map.contains_key(&sd.name) || enum_map.contains_key(&sd.name) {
+            diags.error("E0428", format!("duplicate struct definition '{}'", interner.get(sd.name)), sd.span);
             continue;
         }
         let ty_id = types.intern(TypeKind::Struct(sid));
@@ -457,40 +550,59 @@ pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgr
         });
     }
 
-    // Pass 1b: resolve struct fields.
+    // Pass 1b: resolve struct fields & enum variant payloads (enforcing ADR-006 E0410!).
     for (idx, sd) in ast.structs.iter().enumerate() {
         let Some(&sid) = struct_map.get(&sd.name) else { continue };
-        if sid.0 as usize != idx {
-            continue;
-        }
+        if sid.0 as usize != idx { continue; }
         let mut seen = HashSet::new();
         let mut fields = Vec::with_capacity(sd.fields.len());
         for fd in &sd.fields {
             if !seen.insert(fd.name) {
-                diags.error(
-                    "E0124",
-                    format!(
-                        "duplicate field '{}' in struct '{}'",
-                        interner.get(fd.name),
-                        interner.get(sd.name)
-                    ),
-                    fd.span,
-                );
+                diags.error("E0124", format!("duplicate field '{}' in struct '{}'", interner.get(fd.name), interner.get(sd.name)), fd.span);
                 continue;
             }
-            let fty = resolve_type_ast(ast, fd.ty, interner, &mut types, &struct_map, diags);
-            fields.push(FieldDef {
-                name: fd.name,
-                name_str: interner.get(fd.name).to_owned(),
-                ty: fty,
-                span: fd.span,
-            });
+            let fty = resolve_type_ast(ast, fd.ty, interner, &mut types, &struct_map, &enum_map, diags);
+            if types.flags(fty).has(TypeFlags::IS_NON_ESCAPING) {
+                diags.error(
+                    "E0410",
+                    format!("non-escaping view type {} cannot be stored in struct '{}' (ADR-006)", types.display(fty), interner.get(sd.name)),
+                    fd.span,
+                );
+            }
+            fields.push(FieldDef { name: fd.name, name_str: interner.get(fd.name).to_owned(), ty: fty, span: fd.span });
         }
         structs[sid.0 as usize].fields = fields;
     }
 
-    // Pass 1c: recursive struct value cycle detection (E0072) + Copy/ZST propagation.
-    let mut color = vec![0u8; structs.len()]; // 0=unvisited, 1=visiting, 2=done
+    for (idx, ed) in ast.enums.iter().enumerate() {
+        let Some(&eid) = enum_map.get(&ed.name) else { continue };
+        if eid.0 as usize != idx { continue; }
+        let mut seen = HashSet::new();
+        let mut variants = Vec::with_capacity(ed.variants.len());
+        for vd in &ed.variants {
+            if !seen.insert(vd.name) {
+                diags.error("E0124", format!("duplicate variant '{}' in enum '{}'", interner.get(vd.name), interner.get(ed.name)), vd.span);
+                continue;
+            }
+            let mut vfields = Vec::with_capacity(vd.fields.len());
+            for &ft in &vd.fields {
+                let fty = resolve_type_ast(ast, ft, interner, &mut types, &struct_map, &enum_map, diags);
+                if types.flags(fty).has(TypeFlags::IS_NON_ESCAPING) {
+                    diags.error(
+                        "E0410",
+                        format!("non-escaping view type {} cannot be stored in enum '{}' (ADR-006)", types.display(fty), interner.get(ed.name)),
+                        vd.span,
+                    );
+                }
+                vfields.push(fty);
+            }
+            variants.push(VariantDef { name: vd.name, name_str: interner.get(vd.name).to_owned(), fields: vfields, span: vd.span });
+        }
+        enums[eid.0 as usize].variants = variants;
+    }
+
+    // Pass 1c: recursive struct/enum cycle detection (E0072) + Copy/ZST propagation.
+    let mut color = vec![0u8; structs.len()];
     for i in 0..structs.len() {
         if color[i] == 0 {
             check_struct_cycle(StructId(i as u32), &structs, &types, &mut color, diags);
@@ -498,30 +610,30 @@ pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgr
     }
     let mut layouts = LayoutCache::new();
     for i in 0..structs.len() {
-        // Compute layouts only if no cycle was reported on this struct.
         if color[i] == 2 {
             let ty_id = structs[i].ty_id;
-            let lay = layouts.layout_of(ty_id, &types, &structs);
+            let lay = layouts.layout_of_all(ty_id, &types, &structs, &enums);
             let mut fl = TypeFlags::IS_COPY;
             for f in &structs[i].fields {
-                if !types.flags(f.ty).has(TypeFlags::IS_COPY) {
-                    fl &= !TypeFlags::IS_COPY;
-                }
-                if types.flags(f.ty).has(TypeFlags::IS_NON_ESCAPING) {
-                    fl |= TypeFlags::IS_NON_ESCAPING;
-                }
-                if types.flags(f.ty).has(TypeFlags::CONTAINS_UNSAFE_CELL) {
-                    fl |= TypeFlags::CONTAINS_UNSAFE_CELL;
-                }
-                if types.flags(f.ty).has(TypeFlags::NEEDS_DROP) {
-                    fl |= TypeFlags::NEEDS_DROP;
-                }
+                if !types.flags(f.ty).has(TypeFlags::IS_COPY) { fl &= !TypeFlags::IS_COPY; }
+                if types.flags(f.ty).has(TypeFlags::IS_NON_ESCAPING) { fl |= TypeFlags::IS_NON_ESCAPING; }
+                if types.flags(f.ty).has(TypeFlags::CONTAINS_UNSAFE_CELL) { fl |= TypeFlags::CONTAINS_UNSAFE_CELL; }
+                if types.flags(f.ty).has(TypeFlags::NEEDS_DROP) { fl |= TypeFlags::NEEDS_DROP; }
             }
-            if lay.size == 0 {
-                fl |= TypeFlags::IS_ZST;
-            }
+            if lay.size == 0 { fl |= TypeFlags::IS_ZST; }
             types.set_flags(ty_id, TypeFlags(fl));
         }
+    }
+    for i in 0..enums.len() {
+        let ty_id = enums[i].ty_id;
+        let _ = layouts.layout_of_all(ty_id, &types, &structs, &enums);
+        let mut fl = TypeFlags::IS_COPY;
+        for v in &enums[i].variants {
+            for &fty in &v.fields {
+                if !types.flags(fty).has(TypeFlags::IS_COPY) { fl &= !TypeFlags::IS_COPY; }
+            }
+        }
+        types.set_flags(ty_id, TypeFlags(fl));
     }
 
     // Pass 1d: collect function & extern "C" signatures.
@@ -530,11 +642,7 @@ pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgr
     for (idx, decl) in ast.fns.iter().enumerate() {
         let id = FuncId(idx as u32);
         if fn_map.contains_key(&decl.name) {
-            diags.error(
-                "E0428",
-                format!("duplicate function definition '{}'", interner.get(decl.name)),
-                decl.span,
-            );
+            diags.error("E0428", format!("duplicate function definition '{}'", interner.get(decl.name)), decl.span);
             continue;
         }
         let mut params = Vec::with_capacity(decl.params.len());
@@ -544,40 +652,32 @@ pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgr
                 ParamPass::Inout => ParamMode::Inout,
                 ParamPass::Sink => ParamMode::Sink,
             };
-            let ty = resolve_type_ast(ast, p.ty, interner, &mut types, &struct_map, diags);
+            let ty = resolve_type_ast(ast, p.ty, interner, &mut types, &struct_map, &enum_map, diags);
             params.push((mode, ty));
         }
         let ret = match decl.ret {
-            Some(r) => resolve_type_ast(ast, r, interner, &mut types, &struct_map, diags),
+            Some(r) => resolve_type_ast(ast, r, interner, &mut types, &struct_map, &enum_map, diags),
             None => TypeInterner::UNIT,
         };
         if interner.get(decl.name) == "main" {
             entry_fn = Some(id);
         }
-        fn_map.insert(
-            decl.name,
-            FnSig {
-                id,
-                is_extern_c: decl.is_extern_c,
-                params,
-                ret,
-            },
-        );
+        fn_map.insert(decl.name, FnSig { id, is_extern_c: decl.is_extern_c, params, ret });
     }
 
     // Pass 2: typecheck, HIR lower, and MVS checks per function.
     let mut hir_fns = Vec::with_capacity(ast.fns.len());
     for (idx, decl) in ast.fns.iter().enumerate() {
         let id = FuncId(idx as u32);
-        let Some(sig) = fn_map.get(&decl.name).cloned() else {
-            continue;
-        };
+        let Some(sig) = fn_map.get(&decl.name).cloned() else { continue; };
         let mut checker = FnChecker {
             ast,
             interner,
             types: &mut types,
             structs: &structs,
+            enums: &enums,
             struct_map: &struct_map,
+            enum_map: &enum_map,
             fns: &fn_map,
             diags,
             ret_ty: sig.ret,
@@ -647,6 +747,7 @@ pub fn analyze(ast: &Ast, interner: &Interner, diags: &mut DiagSink) -> HirProgr
 
     HirProgram {
         structs,
+        enums,
         fns: hir_fns,
         types,
         layouts,
@@ -692,6 +793,7 @@ fn resolve_type_ast(
     interner: &Interner,
     types: &mut TypeInterner,
     struct_map: &HashMap<Symbol, StructId>,
+    enum_map: &HashMap<Symbol, EnumId>,
     diags: &mut DiagSink,
 ) -> TypeId {
     let t = &ast.types[id.0 as usize];
@@ -705,21 +807,31 @@ fn resolve_type_ast(
                 ty
             } else if let Some(&sid) = struct_map.get(&sym) {
                 types.intern(TypeKind::Struct(sid))
+            } else if let Some(&eid) = enum_map.get(&sym) {
+                types.intern(TypeKind::Enum(eid))
             } else {
                 diags.error("E0412", format!("unknown type '{name}'"), t.span);
                 TypeInterner::ERROR
             }
         }
         TypeAstKind::RawPtr { mutable, inner } => {
-            let inner_ty = resolve_type_ast(ast, inner, interner, types, struct_map, diags);
-            types.intern(TypeKind::RawPtr {
-                mutable,
-                inner: inner_ty,
-            })
+            let inner_ty = resolve_type_ast(ast, inner, interner, types, struct_map, enum_map, diags);
+            types.intern(TypeKind::RawPtr { mutable, inner: inner_ty })
         }
         TypeAstKind::Array { elem, len } => {
-            let elem_ty = resolve_type_ast(ast, elem, interner, types, struct_map, diags);
+            let elem_ty = resolve_type_ast(ast, elem, interner, types, struct_map, enum_map, diags);
+            if types.flags(elem_ty).has(TypeFlags::IS_NON_ESCAPING) {
+                diags.error(
+                    "E0410",
+                    format!("non-escaping view type {} cannot be stored in array (ADR-006)", types.display(elem_ty)),
+                    t.span,
+                );
+            }
             types.intern(TypeKind::Array { elem: elem_ty, len })
+        }
+        TypeAstKind::Slice { elem, mutable } => {
+            let elem_ty = resolve_type_ast(ast, elem, interner, types, struct_map, enum_map, diags);
+            types.intern(TypeKind::Slice { elem: elem_ty, mutable })
         }
     }
 }
@@ -729,7 +841,9 @@ struct FnChecker<'a> {
     interner: &'a Interner,
     types: &'a mut TypeInterner,
     structs: &'a [StructDef],
+    enums: &'a [EnumDef],
     struct_map: &'a HashMap<Symbol, StructId>,
+    enum_map: &'a HashMap<Symbol, EnumId>,
     fns: &'a HashMap<Symbol, FnSig>,
     diags: &'a mut DiagSink,
     ret_ty: TypeId,
@@ -758,6 +872,7 @@ impl<'a> FnChecker<'a> {
             ty,
             mutable,
             is_param_inout,
+            derived_from_local: false,
             span,
         });
         if let Some(scope) = self.scopes.last_mut() {
@@ -786,12 +901,14 @@ impl<'a> FnChecker<'a> {
             match &st.kind {
                 StmtKind::Const { name, ty, init } => {
                     let ann_ty = ty.map(|tid| {
-                        resolve_type_ast(self.ast, tid, self.interner, self.types, self.struct_map, self.diags)
+                        resolve_type_ast(self.ast, tid, self.interner, self.types, self.struct_map, self.enum_map, self.diags)
                     });
                     let init_hir = self.check_expr(*init, ann_ty);
                     let final_ty = ann_ty.unwrap_or(init_hir.ty);
                     self.expect_ty(final_ty, init_hir.ty, init_hir.span);
+                    let derived = expr_derived_from_local(&init_hir, &self.locals);
                     let lid = self.add_local(*name, final_ty, false, false, st.span);
+                    self.locals[lid.0 as usize].derived_from_local = derived;
                     self.initialized.insert(lid);
                     self.moved.remove(&lid);
                     stmts.push(HirStmt::Let {
@@ -815,12 +932,14 @@ impl<'a> FnChecker<'a> {
                         && (ty.is_some() || self.lookup_local(*target).is_none())
                     {
                         let ann_ty = ty.map(|tid| {
-                            resolve_type_ast(self.ast, tid, self.interner, self.types, self.struct_map, self.diags)
+                            resolve_type_ast(self.ast, tid, self.interner, self.types, self.struct_map, self.enum_map, self.diags)
                         });
                         let init_hir = self.check_expr(*value, ann_ty);
                         let final_ty = ann_ty.unwrap_or(init_hir.ty);
                         self.expect_ty(final_ty, init_hir.ty, init_hir.span);
+                        let derived = expr_derived_from_local(&init_hir, &self.locals);
                         let lid = self.add_local(*target, final_ty, true, false, st.span);
+                        self.locals[lid.0 as usize].derived_from_local = derived;
                         self.initialized.insert(lid);
                         self.moved.remove(&lid);
                         stmts.push(HirStmt::Let {
@@ -839,7 +958,13 @@ impl<'a> FnChecker<'a> {
                         );
                         continue;
                     };
-                    if !self.locals[lid.0 as usize].mutable {
+                    let writing_through_slice = fields.is_empty()
+                        && index.is_some()
+                        && matches!(
+                            self.types.kind(self.locals[lid.0 as usize].ty),
+                            TypeKind::Slice { .. }
+                        );
+                    if !writing_through_slice && !self.locals[lid.0 as usize].mutable {
                         self.diags.error(
                             "E0384",
                             format!(
@@ -926,6 +1051,55 @@ impl<'a> FnChecker<'a> {
                             };
                             cur_ty = elem;
                             idx_hir_opt = Some(idx_e);
+                        } else if let TypeKind::Slice { elem, mutable } = self.types.kind(cur_ty).clone() {
+                            if !mutable {
+                                self.diags.error(
+                                    "E0384",
+                                    "cannot write through immutable `Slice[T]` (use `MutSlice[T]`)",
+                                    st.span,
+                                );
+                            }
+                            let rhs_hir = self.check_expr(*value, Some(elem));
+                            self.expect_ty(elem, rhs_hir.ty, rhs_hir.span);
+                            let final_val = match op {
+                                AssignOp::Assign => rhs_hir,
+                                _ => {
+                                    let bin_op = match op {
+                                        AssignOp::Add => BinOp::Add,
+                                        AssignOp::Sub => BinOp::Sub,
+                                        AssignOp::Mul => BinOp::Mul,
+                                        AssignOp::Div => BinOp::Div,
+                                        AssignOp::Rem => BinOp::Rem,
+                                        AssignOp::BitAnd => BinOp::BitAnd,
+                                        AssignOp::BitOr => BinOp::BitOr,
+                                        AssignOp::BitXor => BinOp::BitXor,
+                                        AssignOp::Shl => BinOp::Shl,
+                                        AssignOp::Shr => BinOp::Shr,
+                                        AssignOp::Assign => unreachable!(),
+                                    };
+                                    let lhs_slice = HirExpr {
+                                        kind: HirExprKind::SliceIndex {
+                                            slice: Box::new(lhs_expr),
+                                            elem,
+                                            index: Box::new(idx_e.clone()),
+                                        },
+                                        ty: elem,
+                                        span: st.span,
+                                    };
+                                    self.check_binary_types(bin_op, lhs_slice, rhs_hir, st.span)
+                                }
+                            };
+                            stmts.push(HirStmt::Expr(HirExpr {
+                                kind: HirExprKind::SliceStore {
+                                    slice_local: lid,
+                                    elem,
+                                    index: Box::new(idx_e),
+                                    value: Box::new(final_val),
+                                },
+                                ty: TypeInterner::UNIT,
+                                span: st.span,
+                            }));
+                            continue;
                         } else if cur_ty != TypeInterner::ERROR {
                             self.diags.error(
                                 "E0608",
@@ -960,6 +1134,8 @@ impl<'a> FnChecker<'a> {
                         }
                     };
                     if fields.is_empty() && idx_hir_opt.is_none() {
+                        let derived = expr_derived_from_local(&final_val, &self.locals);
+                        self.locals[lid.0 as usize].derived_from_local |= derived;
                         self.initialized.insert(lid);
                         self.moved.remove(&lid);
                     }
@@ -982,6 +1158,15 @@ impl<'a> FnChecker<'a> {
                     let val_hir = val_opt.map(|eid| {
                         let e = self.check_expr(eid, Some(self.ret_ty));
                         self.expect_ty(self.ret_ty, e.ty, e.span);
+                        if self.types.flags(e.ty).has(TypeFlags::IS_NON_ESCAPING)
+                            && expr_derived_from_local(&e, &self.locals)
+                        {
+                            self.diags.error(
+                                "E0411",
+                                "projection escapes local owner: cannot return view of local variable (ADR-006)",
+                                e.span,
+                            );
+                        }
                         e
                     });
                     if val_hir.is_none()
@@ -1219,6 +1404,39 @@ impl<'a> FnChecker<'a> {
                 }
             }
             ExprKind::Field { base, field } => {
+                // Unit enum variant syntax: `Enum.Variant`
+                if let ExprKind::Ident(ename) = self.ast.exprs[base.0 as usize].kind {
+                    if self.lookup_local(ename).is_none() {
+                        if let Some(&eid) = self.enum_map.get(&ename) {
+                            let edef = &self.enums[eid.0 as usize];
+                            if let Some((vidx, vd)) = edef.variants.iter().enumerate().find(|(_, v)| v.name == *field) {
+                                if !vd.fields.is_empty() {
+                                    self.diags.error(
+                                        "E0061",
+                                        format!("enum variant '{}.{}' requires {} argument(s)", edef.name_str, vd.name_str, vd.fields.len()),
+                                        sp,
+                                    );
+                                }
+                                return HirExpr {
+                                    kind: HirExprKind::EnumLit {
+                                        enum_id: eid,
+                                        variant_idx: vidx as u32,
+                                        fields: Vec::new(),
+                                    },
+                                    ty: edef.ty_id,
+                                    span: sp,
+                                };
+                            } else {
+                                self.diags.error(
+                                    "E0599",
+                                    format!("no variant '{}' in enum '{}'", self.interner.get(*field), edef.name_str),
+                                    sp,
+                                );
+                                return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                            }
+                        }
+                    }
+                }
                 let b = self.check_expr(*base, None);
                 if let TypeKind::Struct(sid) = self.types.kind(b.ty).clone() {
                     let sdef = &self.structs[sid.0 as usize];
@@ -1345,7 +1563,7 @@ impl<'a> FnChecker<'a> {
             }
             ExprKind::Cast { expr, ty } => {
                 let inner = self.check_expr(*expr, None);
-                let to = resolve_type_ast(self.ast, *ty, self.interner, self.types, self.struct_map, self.diags);
+                let to = resolve_type_ast(self.ast, *ty, self.interner, self.types, self.struct_map, self.enum_map, self.diags);
                 let ok = inner.ty == to
                     || inner.ty == TypeInterner::ERROR
                     || to == TypeInterner::ERROR
@@ -1446,6 +1664,16 @@ impl<'a> FnChecker<'a> {
                         ty: elem,
                         span: sp,
                     }
+                } else if let TypeKind::Slice { elem, .. } = self.types.kind(b.ty).clone() {
+                    HirExpr {
+                        kind: HirExprKind::SliceIndex {
+                            slice: Box::new(b),
+                            elem,
+                            index: Box::new(idx),
+                        },
+                        ty: elem,
+                        span: sp,
+                    }
                 } else {
                     if b.ty != TypeInterner::ERROR {
                         self.diags.error(
@@ -1458,14 +1686,73 @@ impl<'a> FnChecker<'a> {
                 }
             }
             ExprKind::MethodCall { receiver, method, args } => {
+                // Payload enum variant syntax: `Enum.Variant(a, b)`
+                if let ExprKind::Ident(ename) = self.ast.exprs[receiver.0 as usize].kind {
+                    if self.lookup_local(ename).is_none() {
+                        if let Some(&eid) = self.enum_map.get(&ename) {
+                            let edef = &self.enums[eid.0 as usize];
+                            let mname = self.interner.get(*method);
+                            if let Some((vidx, vd)) = edef.variants.iter().enumerate().find(|(_, v)| v.name_str == mname) {
+                                if args.len() != vd.fields.len() {
+                                    self.diags.error(
+                                        "E0061",
+                                        format!("variant '{}.{}' expects {} arg(s), found {}", edef.name_str, vd.name_str, vd.fields.len(), args.len()),
+                                        sp,
+                                    );
+                                }
+                                let mut hfields = Vec::with_capacity(args.len());
+                                for (i, a) in args.iter().enumerate() {
+                                    let fty = vd.fields.get(i).copied().unwrap_or(TypeInterner::ERROR);
+                                    let he = self.check_expr(a.expr, Some(fty));
+                                    self.expect_ty(fty, he.ty, a.span);
+                                    hfields.push(he);
+                                }
+                                return HirExpr {
+                                    kind: HirExprKind::EnumLit {
+                                        enum_id: eid,
+                                        variant_idx: vidx as u32,
+                                        fields: hfields,
+                                    },
+                                    ty: edef.ty_id,
+                                    span: sp,
+                                };
+                            }
+                        }
+                    }
+                }
+
                 let recv = self.check_expr(*receiver, None);
                 let mname = self.interner.get(*method);
                 if mname == "len" && args.is_empty() {
                     if let TypeKind::Array { len, .. } = self.types.kind(recv.ty).clone() {
                         let ret_ty = expected.filter(|t| self.types.is_int(*t)).unwrap_or(TypeInterner::I32);
+                        return HirExpr { kind: HirExprKind::IntLit(len as u128), ty: ret_ty, span: sp };
+                    }
+                    if let TypeKind::Slice { .. } = self.types.kind(recv.ty).clone() {
                         return HirExpr {
-                            kind: HirExprKind::IntLit(len as u128),
-                            ty: ret_ty,
+                            kind: HirExprKind::SliceLen { slice: Box::new(recv) },
+                            ty: TypeInterner::USIZE,
+                            span: sp,
+                        };
+                    }
+                }
+                if (mname == "as_slice" || mname == "as_mut_slice") && args.is_empty() {
+                    let want_mut = mname == "as_mut_slice";
+                    if let (HirExprKind::Local(lid), TypeKind::Array { elem, len }) =
+                        (&recv.kind, self.types.kind(recv.ty).clone())
+                    {
+                        if want_mut && !self.locals[lid.0 as usize].mutable {
+                            self.diags.error("E0384", "cannot take `MutSlice` of immutable `const` array", sp);
+                        }
+                        let st = self.types.intern(TypeKind::Slice { elem, mutable: want_mut });
+                        return HirExpr {
+                            kind: HirExprKind::SliceFromArray {
+                                local: *lid,
+                                elem,
+                                len,
+                                mutable: want_mut,
+                            },
+                            ty: st,
                             span: sp,
                         };
                     }
@@ -1604,6 +1891,120 @@ impl<'a> FnChecker<'a> {
                         args: hir_args,
                     },
                     ty: sig.ret,
+                    span: sp,
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let scrut = self.check_expr(*scrutinee, None);
+                let sty = scrut.ty;
+                let mut h_arms = Vec::with_capacity(arms.len());
+                let mut has_wildcard = false;
+                let mut covered_variants: HashSet<usize> = HashSet::new();
+                let mut covered_true = false;
+                let mut covered_false = false;
+
+                for arm in arms {
+                    self.scopes.push(HashMap::new());
+                    let pat = match &arm.pat {
+                        PatternAst::Wildcard => {
+                            has_wildcard = true;
+                            HirPattern::Wildcard
+                        }
+                        PatternAst::Bool(b) => {
+                            self.expect_ty(TypeInterner::BOOL, sty, arm.span);
+                            if *b { covered_true = true; } else { covered_false = true; }
+                            HirPattern::Bool(*b)
+                        }
+                        PatternAst::Int(v) => {
+                            if !self.types.is_int(sty) && sty != TypeInterner::ERROR {
+                                self.diags.error("E0308", format!("integer pattern against {}", self.types.display(sty)), arm.span);
+                            }
+                            HirPattern::Int(*v)
+                        }
+                        PatternAst::Variant { enum_name, variant, bindings } => {
+                            if let TypeKind::Enum(eid) = self.types.kind(sty).clone() {
+                                let edef = &self.enums[eid.0 as usize];
+                                if edef.name != *enum_name {
+                                    self.diags.error("E0308", format!("expected pattern for enum '{}'", edef.name_str), arm.span);
+                                }
+                                if let Some((vidx, vd)) = edef.variants.iter().enumerate().find(|(_, v)| v.name == *variant) {
+                                    covered_variants.insert(vidx);
+                                    if bindings.len() != vd.fields.len() {
+                                        self.diags.error(
+                                            "E0023",
+                                            format!("variant '{}' has {} field(s), pattern binds {}", vd.name_str, vd.fields.len(), bindings.len()),
+                                            arm.span,
+                                        );
+                                    }
+                                    let mut hbinds = Vec::with_capacity(bindings.len());
+                                    for (i, &bsym) in bindings.iter().enumerate() {
+                                        if self.interner.get(bsym) == "_" {
+                                            hbinds.push(None);
+                                        } else {
+                                            let fty = vd.fields.get(i).copied().unwrap_or(TypeInterner::ERROR);
+                                            let lid = self.add_local(bsym, fty, false, false, arm.span);
+                                            self.initialized.insert(lid);
+                                            hbinds.push(Some(lid));
+                                        }
+                                    }
+                                    HirPattern::Variant { enum_id: eid, variant_idx: vidx as u32, bindings: hbinds }
+                                } else {
+                                    self.diags.error("E0599", format!("no variant '{}' in '{}'", self.interner.get(*variant), edef.name_str), arm.span);
+                                    HirPattern::Wildcard
+                                }
+                            } else {
+                                self.diags.error("E0308", format!("variant pattern on non-enum {}", self.types.display(sty)), arm.span);
+                                HirPattern::Wildcard
+                            }
+                        }
+                    };
+                    let body = self.check_block(arm.body, None);
+                    self.scopes.pop();
+                    h_arms.push(HirMatchArm { pat, body });
+                }
+
+                // Exhaustiveness check (E0510)!
+                if !has_wildcard && sty != TypeInterner::ERROR {
+                    match self.types.kind(sty).clone() {
+                        TypeKind::Enum(eid) => {
+                            let edef = &self.enums[eid.0 as usize];
+                            for (i, vd) in edef.variants.iter().enumerate() {
+                                if !covered_variants.contains(&i) {
+                                    self.diags.error(
+                                        "E0510",
+                                        format!("non-exhaustive match on '{}': missing variant '{}'", edef.name_str, vd.name_str),
+                                        sp,
+                                    );
+                                }
+                            }
+                        }
+                        TypeKind::Bool => {
+                            if !covered_true || !covered_false {
+                                self.diags.error("E0510", "non-exhaustive match on bool", sp);
+                            }
+                        }
+                        _ if self.types.is_int(sty) => {
+                            self.diags.error("E0510", "non-exhaustive match on integer (add `_:` arm)", sp);
+                        }
+                        _ => {}
+                    }
+                }
+
+                let match_ty = if has_wildcard
+                    || matches!(self.types.kind(sty), TypeKind::Enum(_) | TypeKind::Bool)
+                {
+                    if !arms.is_empty() && h_arms.iter().all(|a| a.body.ty == TypeInterner::NEVER) {
+                        TypeInterner::NEVER
+                    } else {
+                        TypeInterner::UNIT
+                    }
+                } else {
+                    TypeInterner::UNIT
+                };
+
+                HirExpr {
+                    kind: HirExprKind::Match { scrutinee: Box::new(scrut), arms: h_arms },
+                    ty: match_ty,
                     span: sp,
                 }
             }
@@ -1855,6 +2256,38 @@ impl<'a> FnChecker<'a> {
             ),
             sp,
         );
+    }
+}
+
+fn expr_derived_from_local(expr: &HirExpr, locals: &[HirLocal]) -> bool {
+    match &expr.kind {
+        HirExprKind::SliceFromArray { .. } => true,
+        HirExprKind::Local(lid) => locals
+            .get(lid.0 as usize)
+            .map(|l| l.derived_from_local)
+            .unwrap_or(false),
+        HirExprKind::Call { args, .. } => {
+            args.iter().any(|a| expr_derived_from_local(&a.expr, locals))
+        }
+        HirExprKind::If {
+            then_block,
+            else_block,
+            ..
+        } => {
+            then_block
+                .tail
+                .as_deref()
+                .is_some_and(|e| expr_derived_from_local(e, locals))
+                || else_block
+                    .as_ref()
+                    .and_then(|b| b.tail.as_deref())
+                    .is_some_and(|e| expr_derived_from_local(e, locals))
+        }
+        HirExprKind::Block(b) => b
+            .tail
+            .as_deref()
+            .is_some_and(|e| expr_derived_from_local(e, locals)),
+        _ => false,
     }
 }
 

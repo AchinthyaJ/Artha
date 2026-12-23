@@ -1,6 +1,6 @@
 //! Deterministic type layout computation (`#[repr(C)]` and `#[repr(artha)]`, ABI.md §2–§3).
 
-use crate::{StructDef, StructId, TypeId, TypeInterner, TypeKind};
+use crate::{EnumDef, EnumId, StructDef, StructId, TypeId, TypeInterner, TypeKind};
 use artha_syntax::ast::ReprKind;
 use std::collections::HashMap;
 
@@ -8,10 +8,12 @@ use std::collections::HashMap;
 pub struct TypeLayout {
     pub size: u64,
     pub align: u64,
-    /// Physical field offsets indexed by logical (declaration) field index!
     pub field_offsets: Vec<u64>,
-    /// Physical layout order: list of logical field indices in memory order.
     pub physical_order: Vec<usize>,
+    /// For enums: byte offset of the payload region (and tag size: 1 or 4).
+    pub enum_tag_size: u64,
+    pub enum_payload_offset: u64,
+    pub enum_payload_size: u64,
 }
 
 #[derive(Default)]
@@ -43,6 +45,16 @@ impl LayoutCache {
         types: &TypeInterner,
         structs: &[StructDef],
     ) -> TypeLayout {
+        self.layout_of_all(ty, types, structs, &[])
+    }
+
+    pub fn layout_of_all(
+        &mut self,
+        ty: TypeId,
+        types: &TypeInterner,
+        structs: &[StructDef],
+        enums: &[EnumDef],
+    ) -> TypeLayout {
         if let Some(l) = self.cache.get(&ty) {
             return l.clone();
         }
@@ -52,22 +64,38 @@ impl LayoutCache {
                 align: 1,
                 field_offsets: Vec::new(),
                 physical_order: Vec::new(),
+                enum_tag_size: 0,
+                enum_payload_offset: 0,
+                enum_payload_size: 0,
             },
             TypeKind::Bool | TypeKind::I8 | TypeKind::U8 => scalar(1),
             TypeKind::I16 | TypeKind::U16 => scalar(2),
             TypeKind::I32 | TypeKind::U32 | TypeKind::F32 | TypeKind::Char => scalar(4),
             TypeKind::I64 | TypeKind::U64 | TypeKind::ISize | TypeKind::USize | TypeKind::F64 | TypeKind::RawPtr { .. } => scalar(8),
+            TypeKind::Slice { .. } => TypeLayout {
+                size: 16,
+                align: 8,
+                field_offsets: vec![0, 8],
+                physical_order: vec![0, 1],
+                enum_tag_size: 0,
+                enum_payload_offset: 0,
+                enum_payload_size: 0,
+            },
             TypeKind::Error => scalar(4),
             TypeKind::Array { elem, len } => {
-                let el = self.layout_of(elem, types, structs);
+                let el = self.layout_of_all(elem, types, structs, enums);
                 TypeLayout {
                     size: el.size.saturating_mul(len),
                     align: el.align,
                     field_offsets: Vec::new(),
                     physical_order: Vec::new(),
+                    enum_tag_size: 0,
+                    enum_payload_offset: 0,
+                    enum_payload_size: 0,
                 }
             }
-            TypeKind::Struct(sid) => self.compute_struct(sid, types, structs),
+            TypeKind::Struct(sid) => self.compute_struct(sid, types, structs, enums),
+            TypeKind::Enum(eid) => self.compute_enum(eid, types, structs, enums),
         };
         self.cache.insert(ty, layout.clone());
         layout
@@ -78,17 +106,17 @@ impl LayoutCache {
         sid: StructId,
         types: &TypeInterner,
         structs: &[StructDef],
+        enums: &[EnumDef],
     ) -> TypeLayout {
         let def = &structs[sid.0 as usize];
         let field_layouts: Vec<TypeLayout> = def
             .fields
             .iter()
-            .map(|f| self.layout_of(f.ty, types, structs))
+            .map(|f| self.layout_of_all(f.ty, types, structs, enums))
             .collect();
 
         let mut order: Vec<usize> = (0..def.fields.len()).collect();
         if def.repr == ReprKind::Artha {
-            // Sort descending by alignment, tie-breaking stably by declaration order.
             order.sort_by(|&a, &b| field_layouts[b].align.cmp(&field_layouts[a].align));
         }
 
@@ -108,6 +136,50 @@ impl LayoutCache {
             align: max_align,
             field_offsets,
             physical_order: order,
+            enum_tag_size: 0,
+            enum_payload_offset: 0,
+            enum_payload_size: 0,
+        }
+    }
+
+    fn compute_enum(
+        &mut self,
+        eid: EnumId,
+        types: &TypeInterner,
+        structs: &[StructDef],
+        enums: &[EnumDef],
+    ) -> TypeLayout {
+        let def = &enums[eid.0 as usize];
+        let tag_size: u64 = if def.variants.len() <= 256 { 1 } else { 4 };
+        let mut max_align = tag_size;
+        let mut max_payload_size = 0u64;
+        for v in &def.variants {
+            let mut off = 0u64;
+            let mut v_align = 1u64;
+            for &fty in &v.fields {
+                let fl = self.layout_of_all(fty, types, structs, enums);
+                v_align = v_align.max(fl.align);
+                off = align_up(off, fl.align);
+                off += fl.size;
+            }
+            let v_size = align_up(off, v_align);
+            max_align = max_align.max(v_align);
+            max_payload_size = max_payload_size.max(v_size);
+        }
+        let payload_off = align_up(tag_size, max_align);
+        let size = if max_payload_size == 0 {
+            tag_size
+        } else {
+            align_up(payload_off + max_payload_size, max_align)
+        };
+        TypeLayout {
+            size,
+            align: max_align,
+            field_offsets: Vec::new(),
+            physical_order: Vec::new(),
+            enum_tag_size: tag_size,
+            enum_payload_offset: payload_off,
+            enum_payload_size: max_payload_size,
         }
     }
 }
@@ -118,5 +190,8 @@ fn scalar(n: u64) -> TypeLayout {
         align: n,
         field_offsets: Vec::new(),
         physical_order: Vec::new(),
+        enum_tag_size: 0,
+        enum_payload_offset: 0,
+        enum_payload_size: 0,
     }
 }

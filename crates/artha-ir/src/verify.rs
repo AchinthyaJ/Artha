@@ -87,6 +87,30 @@ pub fn verify_function(f: &AirFunction, types: &TypeInterner) -> Result<(), Vec<
                     check_val(&mut errs, *base);
                     check_val(&mut errs, *index);
                 }
+                InstKind::SliceFromLocal { local, .. } => {
+                    if local.0 as usize >= n_locals {
+                        err(&mut errs, format!("v{} slices invalid local {}", vid.0, local.0));
+                    }
+                }
+                InstKind::SliceLen(s) | InstKind::ExtractEnumTag { val: s, .. } | InstKind::ExtractEnumField { val: s, .. } => {
+                    check_val(&mut errs, *s);
+                }
+                InstKind::SliceLoad { slice, index, .. } => {
+                    check_val(&mut errs, *slice);
+                    check_val(&mut errs, *index);
+                }
+                InstKind::SliceStore { slice_local, index, value, .. } => {
+                    if slice_local.0 as usize >= n_locals {
+                        err(&mut errs, format!("v{} stores invalid slice local {}", vid.0, slice_local.0));
+                    }
+                    check_val(&mut errs, *index);
+                    check_val(&mut errs, *value);
+                }
+                InstKind::MakeEnum { fields, .. } => {
+                    for &fv in fields {
+                        check_val(&mut errs, fv);
+                    }
+                }
                 InstKind::Print { args, .. } => {
                     for &a in args {
                         check_val(&mut errs, a);

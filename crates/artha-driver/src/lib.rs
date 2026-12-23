@@ -110,6 +110,7 @@ pub fn compile_file(opts: &CompileOptions, timings: &mut Timings) -> Result<Comp
                 &air,
                 &hir.types,
                 &hir.structs,
+                &hir.enums,
                 &mut hir.layouts,
                 &target,
                 opts.opt,

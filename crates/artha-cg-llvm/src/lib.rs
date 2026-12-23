@@ -10,8 +10,8 @@ use artha_ir::{
     AirModule, AliasProof, CodegenBackend, CodegenError, FloatCmp, InstKind, IntCmp,
     ObjectArtifact, OptLevel, OverflowMode, TargetSpec, Terminator, UnwindMode,
 };
-use artha_sema::layout::LayoutCache;
-use artha_sema::{FuncId, ParamMode, StructDef, StructId, TypeId, TypeInterner, TypeKind};
+use artha_sema::layout::{align_up, LayoutCache};
+use artha_sema::{EnumDef, FuncId, ParamMode, StructDef, StructId, TypeId, TypeInterner, TypeKind};
 use std::collections::HashMap;
 use std::ffi::CString;
 use sysv::{DirectKind, Eightbyte, FnAbi, PassAbi, RegClass};
@@ -99,6 +99,7 @@ unsafe fn llvm_type(
     ctx: sys::LLVMContextRef,
     types: &TypeInterner,
     struct_tys: &[sys::LLVMTypeRef],
+    enum_tys: &[sys::LLVMTypeRef],
     id: TypeId,
 ) -> sys::LLVMTypeRef {
     match types.kind(id) {
@@ -114,61 +115,117 @@ unsafe fn llvm_type(
         TypeKind::F64 => sys::LLVMDoubleTypeInContext(ctx),
         TypeKind::RawPtr { .. } => sys::LLVMPointerTypeInContext(ctx, 0),
         TypeKind::Array { elem, len } => {
-            let ety = llvm_type(ctx, types, struct_tys, *elem);
+            let ety = llvm_type(ctx, types, struct_tys, enum_tys, *elem);
             sys::LLVMArrayType2(ety, *len)
         }
+        TypeKind::Slice { .. } => {
+            let mut els = [
+                sys::LLVMPointerTypeInContext(ctx, 0),
+                sys::LLVMInt64TypeInContext(ctx),
+            ];
+            sys::LLVMStructTypeInContext(ctx, els.as_mut_ptr(), 2, 0)
+        }
         TypeKind::Struct(sid) => struct_tys[sid.0 as usize],
+        TypeKind::Enum(eid) => enum_tys[eid.0 as usize],
         TypeKind::Error => sys::LLVMInt32TypeInContext(ctx),
     }
 }
 
 #[allow(unsafe_code)]
-unsafe fn build_struct_types(
+unsafe fn build_aggregate_types(
     ctx: sys::LLVMContextRef,
     types: &TypeInterner,
     structs: &[StructDef],
+    enums: &[EnumDef],
     layouts: &mut LayoutCache,
-) -> (Vec<sys::LLVMTypeRef>, Vec<Vec<u32>>) {
-    let mut llvm_tys: Vec<sys::LLVMTypeRef> = vec![std::ptr::null_mut(); structs.len()];
+) -> (Vec<sys::LLVMTypeRef>, Vec<Vec<u32>>, Vec<sys::LLVMTypeRef>) {
+    let mut llvm_structs: Vec<sys::LLVMTypeRef> = vec![std::ptr::null_mut(); structs.len()];
     let mut logical_to_phys: Vec<Vec<u32>> = vec![Vec::new(); structs.len()];
+    let mut llvm_enums: Vec<sys::LLVMTypeRef> = vec![std::ptr::null_mut(); enums.len()];
 
-    unsafe fn ensure(
+    // Pre-build enum representations as `{ i8/i32, [pad x i8], [payload x i8] }` (exact LayoutCache match).
+    for (i, ed) in enums.iter().enumerate() {
+        let lay = layouts.layout_of_all(ed.ty_id, types, structs, enums);
+        let tag_ty = if lay.enum_tag_size <= 1 {
+            sys::LLVMInt8TypeInContext(ctx)
+        } else {
+            sys::LLVMInt32TypeInContext(ctx)
+        };
+        if lay.enum_payload_size == 0 {
+            llvm_enums[i] = tag_ty;
+        } else {
+            // Use aligned integer chunk matching `lay.align` so LLVM enforces exact enum alignment.
+            let chunk_bytes = lay.align.min(8);
+            let chunk_ty = match chunk_bytes {
+                1 => sys::LLVMInt8TypeInContext(ctx),
+                2 => sys::LLVMInt16TypeInContext(ctx),
+                4 => sys::LLVMInt32TypeInContext(ctx),
+                _ => sys::LLVMInt64TypeInContext(ctx),
+            };
+            let n_chunks = align_up(lay.size, chunk_bytes) / chunk_bytes;
+            let arr_ty = sys::LLVMArrayType2(chunk_ty, n_chunks);
+            let mut els = [arr_ty];
+            llvm_enums[i] = sys::LLVMStructTypeInContext(ctx, els.as_mut_ptr(), 1, 0);
+        }
+    }
+
+    unsafe fn ensure_struct(
         sid: StructId,
         ctx: sys::LLVMContextRef,
         types: &TypeInterner,
         structs: &[StructDef],
+        enums: &[EnumDef],
         layouts: &mut LayoutCache,
-        llvm_tys: &mut [sys::LLVMTypeRef],
+        llvm_structs: &mut [sys::LLVMTypeRef],
+        llvm_enums: &[sys::LLVMTypeRef],
         logical_to_phys: &mut [Vec<u32>],
     ) -> sys::LLVMTypeRef {
-        if !llvm_tys[sid.0 as usize].is_null() {
-            return llvm_tys[sid.0 as usize];
+        if !llvm_structs[sid.0 as usize].is_null() {
+            return llvm_structs[sid.0 as usize];
         }
         let def = &structs[sid.0 as usize];
-        let lay = layouts.layout_of(def.ty_id, types, structs);
+        let lay = layouts.layout_of_all(def.ty_id, types, structs, enums);
         let mut l2p = vec![0u32; def.fields.len()];
         let mut elems = Vec::with_capacity(def.fields.len());
         for (phys_idx, &log_idx) in lay.physical_order.iter().enumerate() {
             l2p[log_idx] = phys_idx as u32;
             let fty = def.fields[log_idx].ty;
             let lt = match types.kind(fty) {
-                TypeKind::Struct(child) => {
-                    ensure(*child, ctx, types, structs, layouts, llvm_tys, logical_to_phys)
-                }
-                _ => llvm_type(ctx, types, llvm_tys, fty),
+                TypeKind::Struct(child) => ensure_struct(
+                    *child,
+                    ctx,
+                    types,
+                    structs,
+                    enums,
+                    layouts,
+                    llvm_structs,
+                    llvm_enums,
+                    logical_to_phys,
+                ),
+                _ => llvm_type(ctx, types, llvm_structs, llvm_enums, fty),
             };
             elems.push(lt);
         }
         let st = sys::LLVMStructTypeInContext(ctx, elems.as_mut_ptr(), elems.len() as u32, 0);
-        llvm_tys[sid.0 as usize] = st;
+        llvm_structs[sid.0 as usize] = st;
         logical_to_phys[sid.0 as usize] = l2p;
         st
     }
 
     for i in 0..structs.len() {
-        ensure(StructId(i as u32), ctx, types, structs, layouts, &mut llvm_tys, &mut logical_to_phys);
+        ensure_struct(
+            StructId(i as u32),
+            ctx,
+            types,
+            structs,
+            enums,
+            layouts,
+            &mut llvm_structs,
+            &llvm_enums,
+            &mut logical_to_phys,
+        );
     }
-    (llvm_tys, logical_to_phys)
+    (llvm_structs, logical_to_phys, llvm_enums)
 }
 
 #[allow(unsafe_code)]
@@ -179,6 +236,7 @@ fn lower_module(
     unit: &AirModule,
     types: &TypeInterner,
     structs: &[StructDef],
+    enums: &[EnumDef],
     layouts: &mut LayoutCache,
 ) {
     let empty = CString::new("").unwrap();
@@ -194,7 +252,9 @@ fn lower_module(
         let sret_kind = sys::LLVMGetEnumAttributeKindForName(b"sret".as_ptr() as *const _, 4);
         let byval_kind = sys::LLVMGetEnumAttributeKindForName(b"byval".as_ptr() as *const _, 5);
 
-        let (struct_tys, l2p) = build_struct_types(ctx.raw, types, structs, layouts);
+        let (struct_tys, l2p, enum_tys) = build_aggregate_types(ctx.raw, types, structs, enums, layouts);
+        let i8_ty = sys::LLVMInt8TypeInContext(ctx.raw);
+        let i32_ty = sys::LLVMInt32TypeInContext(ctx.raw);
 
         let trap_name = CString::new("llvm.trap").unwrap();
         let trap_ty = sys::LLVMFunctionType(void_ty, std::ptr::null_mut(), 0, 0);
@@ -217,14 +277,14 @@ fn lower_module(
             let ret_ty = match &abi.ret {
                 PassAbi::Ignore => void_ty,
                 PassAbi::IndirectSret => {
-                    let sret_ty = llvm_type(ctx.raw, types, &struct_tys, f.ret);
+                    let sret_ty = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, f.ret);
                     llvm_params.push(ptr_ty);
                     if sret_kind != 0 {
                         attr_queue.push((1, sys::LLVMCreateTypeAttribute(ctx.raw, sret_kind, sret_ty)));
                     }
                     void_ty
                 }
-                PassAbi::Direct(DirectKind::Scalar) => llvm_type(ctx.raw, types, &struct_tys, f.ret),
+                PassAbi::Direct(DirectKind::Scalar) => llvm_type(ctx.raw, types, &struct_tys, &enum_tys, f.ret),
                 PassAbi::Direct(DirectKind::One(eb)) => llvm_eightbyte_ty(ctx.raw, *eb),
                 PassAbi::Direct(DirectKind::Two(e0, e1)) => {
                     let mut els = [llvm_eightbyte_ty(ctx.raw, *e0), llvm_eightbyte_ty(ctx.raw, *e1)];
@@ -239,7 +299,7 @@ fn lower_module(
                 match p_abi {
                     PassAbi::Ignore => {}
                     PassAbi::IndirectByVal => {
-                        let agg_ty = llvm_type(ctx.raw, types, &struct_tys, p.ty);
+                        let agg_ty = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, p.ty);
                         llvm_params.push(ptr_ty);
                         if byval_kind != 0 {
                             attr_queue.push((param_start_idx, sys::LLVMCreateTypeAttribute(ctx.raw, byval_kind, agg_ty)));
@@ -249,7 +309,7 @@ fn lower_module(
                         if p.mode == ParamMode::Inout {
                             llvm_params.push(ptr_ty);
                         } else {
-                            llvm_params.push(llvm_type(ctx.raw, types, &struct_tys, p.ty));
+                            llvm_params.push(llvm_type(ctx.raw, types, &struct_tys, &enum_tys, p.ty));
                         }
                         // Correction 1: emit `noalias`/`readonly` ONLY when proven!
                         match p.alias_proof {
@@ -338,7 +398,7 @@ fn lower_module(
                 let slot_ty = if l.is_inout_ptr {
                     ptr_ty
                 } else {
-                    llvm_type(ctx.raw, types, &struct_tys, l.ty)
+                    llvm_type(ctx.raw, types, &struct_tys, &enum_tys, l.ty)
                 };
                 let lname = CString::new(format!("l{}", l.id.0)).unwrap();
                 local_slots.push(sys::LLVMBuildAlloca(builder.raw, slot_ty, lname.as_ptr()));
@@ -359,13 +419,13 @@ fn lower_module(
                     PassAbi::IndirectByVal => {
                         let src_ptr = sys::LLVMGetParam(fn_val, llvm_arg_cursor);
                         llvm_arg_cursor += 1;
-                        let st_ty = llvm_type(ctx.raw, types, &struct_tys, p.ty);
+                        let st_ty = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, p.ty);
                         sys::LLVMBuildLoad2(builder.raw, st_ty, src_ptr, empty.as_ptr())
                     }
                     PassAbi::Direct(DirectKind::One(eb)) => {
                         let raw_eb = sys::LLVMGetParam(fn_val, llvm_arg_cursor);
                         llvm_arg_cursor += 1;
-                        let st_ty = llvm_type(ctx.raw, types, &struct_tys, p.ty);
+                        let st_ty = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, p.ty);
                         let eb_ty = llvm_eightbyte_ty(ctx.raw, *eb);
                         let lay = layouts.layout_of(p.ty, types, structs);
                         let buf_ty = if lay.size <= 8 { eb_ty } else { st_ty };
@@ -377,7 +437,7 @@ fn lower_module(
                         let r0 = sys::LLVMGetParam(fn_val, llvm_arg_cursor);
                         let r1 = sys::LLVMGetParam(fn_val, llvm_arg_cursor + 1);
                         llvm_arg_cursor += 2;
-                        let st_ty = llvm_type(ctx.raw, types, &struct_tys, p.ty);
+                        let st_ty = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, p.ty);
                         let mut pair_els = [llvm_eightbyte_ty(ctx.raw, *e0), llvm_eightbyte_ty(ctx.raw, *e1)];
                         let pair_ty = sys::LLVMStructTypeInContext(ctx.raw, pair_els.as_mut_ptr(), 2, 0);
                         let tmp = sys::LLVMBuildAlloca(builder.raw, pair_ty, empty.as_ptr());
@@ -398,7 +458,7 @@ fn lower_module(
                 sys::LLVMPositionBuilderAtEnd(builder.raw, bbs[bi]);
                 for &vid in &b.insts {
                     let inst = &f.insts[vid.0 as usize];
-                    let ty = llvm_type(ctx.raw, types, &struct_tys, inst.ty);
+                    let ty = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, inst.ty);
                     let v = match &inst.kind {
                         InstKind::ConstInt(n) => sys::LLVMConstInt(ty, *n, 0),
                         InstKind::ConstFloat(bits) => {
@@ -428,7 +488,7 @@ fn lower_module(
                             }
                         }
                         InstKind::LoadPtr(p, elem_ty) => {
-                            let ety = llvm_type(ctx.raw, types, &struct_tys, *elem_ty);
+                            let ety = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, *elem_ty);
                             sys::LLVMBuildLoad2(builder.raw, ety, vals[p.0 as usize], empty.as_ptr())
                         }
                         InstKind::StoreLocal(lid, src) => {
@@ -486,7 +546,7 @@ fn lower_module(
                                     empty.as_ptr(),
                                 );
                             }
-                            let ety = llvm_type(ctx.raw, types, &struct_tys, *elem_ty);
+                            let ety = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, *elem_ty);
                             let aty = sys::LLVMArrayType2(ety, *len);
                             let mut idxs = [sys::LLVMConstInt(i64_ty, 0, 0), vals[index.0 as usize]];
                             let ep = sys::LLVMBuildGEP2(builder.raw, aty, cur_ptr, idxs.as_mut_ptr(), 2, empty.as_ptr());
@@ -494,7 +554,7 @@ fn lower_module(
                             std::ptr::null_mut()
                         }
                         InstKind::MakeArray(elem_ty, elems) => {
-                            let ety = llvm_type(ctx.raw, types, &struct_tys, *elem_ty);
+                            let ety = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, *elem_ty);
                             let aty = sys::LLVMArrayType2(ety, elems.len() as u64);
                             let tmp = sys::LLVMBuildAlloca(builder.raw, aty, empty.as_ptr());
                             for (idx, &ev) in elems.iter().enumerate() {
@@ -510,13 +570,108 @@ fn lower_module(
                             len,
                             index,
                         } => {
-                            let ety = llvm_type(ctx.raw, types, &struct_tys, *elem_ty);
+                            let ety = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, *elem_ty);
                             let aty = sys::LLVMArrayType2(ety, *len);
                             let tmp = sys::LLVMBuildAlloca(builder.raw, aty, empty.as_ptr());
                             sys::LLVMBuildStore(builder.raw, vals[base.0 as usize], tmp);
                             let mut idxs = [sys::LLVMConstInt(i64_ty, 0, 0), vals[index.0 as usize]];
                             let ep = sys::LLVMBuildGEP2(builder.raw, aty, tmp, idxs.as_mut_ptr(), 2, empty.as_ptr());
                             sys::LLVMBuildLoad2(builder.raw, ety, ep, empty.as_ptr())
+                        }
+                        InstKind::SliceFromLocal { local, len, .. } => {
+                            let slot = local_slots[local.0 as usize];
+                            let mut els = [ptr_ty, i64_ty];
+                            let sl_ty = sys::LLVMStructTypeInContext(ctx.raw, els.as_mut_ptr(), 2, 0);
+                            let tmp = sys::LLVMBuildAlloca(builder.raw, sl_ty, empty.as_ptr());
+                            let p0 = sys::LLVMBuildStructGEP2(builder.raw, sl_ty, tmp, 0, empty.as_ptr());
+                            let p1 = sys::LLVMBuildStructGEP2(builder.raw, sl_ty, tmp, 1, empty.as_ptr());
+                            sys::LLVMBuildStore(builder.raw, slot, p0);
+                            sys::LLVMBuildStore(builder.raw, sys::LLVMConstInt(i64_ty, *len, 0), p1);
+                            sys::LLVMBuildLoad2(builder.raw, sl_ty, tmp, empty.as_ptr())
+                        }
+                        InstKind::SliceLen(sl) => {
+                            sys::LLVMBuildExtractValue(builder.raw, vals[sl.0 as usize], 1, empty.as_ptr())
+                        }
+                        InstKind::SliceLoad { slice, elem_ty, index } => {
+                            let ety = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, *elem_ty);
+                            let base_ptr = sys::LLVMBuildExtractValue(builder.raw, vals[slice.0 as usize], 0, empty.as_ptr());
+                            let mut idxs = [vals[index.0 as usize]];
+                            let ep = sys::LLVMBuildGEP2(builder.raw, ety, base_ptr, idxs.as_mut_ptr(), 1, empty.as_ptr());
+                            sys::LLVMBuildLoad2(builder.raw, ety, ep, empty.as_ptr())
+                        }
+                        InstKind::SliceStore { slice_local, elem_ty, index, value } => {
+                            let ety = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, *elem_ty);
+                            let mut els = [ptr_ty, i64_ty];
+                            let sl_ty = sys::LLVMStructTypeInContext(ctx.raw, els.as_mut_ptr(), 2, 0);
+                            let sl_val = sys::LLVMBuildLoad2(builder.raw, sl_ty, local_slots[slice_local.0 as usize], empty.as_ptr());
+                            let base_ptr = sys::LLVMBuildExtractValue(builder.raw, sl_val, 0, empty.as_ptr());
+                            let mut idxs = [vals[index.0 as usize]];
+                            let ep = sys::LLVMBuildGEP2(builder.raw, ety, base_ptr, idxs.as_mut_ptr(), 1, empty.as_ptr());
+                            sys::LLVMBuildStore(builder.raw, vals[value.0 as usize], ep);
+                            std::ptr::null_mut()
+                        }
+                        InstKind::MakeEnum { enum_id, variant_idx, fields } => {
+                            let ed = &enums[enum_id.0 as usize];
+                            let lay = layouts.layout_of_all(ed.ty_id, types, structs, enums);
+                            let ety = enum_tys[enum_id.0 as usize];
+                            if lay.enum_payload_size == 0 {
+                                let tag_ty = if lay.enum_tag_size <= 1 { i8_ty } else { i32_ty };
+                                sys::LLVMConstInt(tag_ty, *variant_idx as u64, 0)
+                            } else {
+                                let tmp = sys::LLVMBuildAlloca(builder.raw, ety, empty.as_ptr());
+                                let tag_ty = if lay.enum_tag_size <= 1 { i8_ty } else { i32_ty };
+                                sys::LLVMBuildStore(builder.raw, sys::LLVMConstInt(tag_ty, *variant_idx as u64, 0), tmp);
+                                let vd = &ed.variants[*variant_idx as usize];
+                                let mut off = lay.enum_payload_offset;
+                                for (fi, &fv) in fields.iter().enumerate() {
+                                    let f_ty = vd.fields[fi];
+                                    let fl = layouts.layout_of_all(f_ty, types, structs, enums);
+                                    off = align_up(off, fl.align);
+                                    let mut idxs = [sys::LLVMConstInt(i64_ty, off, 0)];
+                                    let fp = sys::LLVMBuildGEP2(builder.raw, i8_ty, tmp, idxs.as_mut_ptr(), 1, empty.as_ptr());
+                                    sys::LLVMBuildStore(builder.raw, vals[fv.0 as usize], fp);
+                                    off += fl.size;
+                                }
+                                sys::LLVMBuildLoad2(builder.raw, ety, tmp, empty.as_ptr())
+                            }
+                        }
+                        InstKind::ExtractEnumTag { val, enum_id } => {
+                            let ed = &enums[enum_id.0 as usize];
+                            let lay = layouts.layout_of_all(ed.ty_id, types, structs, enums);
+                            let tag_ty = if lay.enum_tag_size <= 1 { i8_ty } else { i32_ty };
+                            let raw_tag = if lay.enum_payload_size == 0 {
+                                vals[val.0 as usize]
+                            } else {
+                                let ety = enum_tys[enum_id.0 as usize];
+                                let tmp = sys::LLVMBuildAlloca(builder.raw, ety, empty.as_ptr());
+                                sys::LLVMBuildStore(builder.raw, vals[val.0 as usize], tmp);
+                                sys::LLVMBuildLoad2(builder.raw, tag_ty, tmp, empty.as_ptr())
+                            };
+                            if lay.enum_tag_size <= 1 {
+                                sys::LLVMBuildZExt(builder.raw, raw_tag, i32_ty, empty.as_ptr())
+                            } else {
+                                raw_tag
+                            }
+                        }
+                        InstKind::ExtractEnumField { val, enum_id, variant_idx, field_idx } => {
+                            let ed = &enums[enum_id.0 as usize];
+                            let lay = layouts.layout_of_all(ed.ty_id, types, structs, enums);
+                            let ety = enum_tys[enum_id.0 as usize];
+                            let tmp = sys::LLVMBuildAlloca(builder.raw, ety, empty.as_ptr());
+                            sys::LLVMBuildStore(builder.raw, vals[val.0 as usize], tmp);
+                            let vd = &ed.variants[*variant_idx as usize];
+                            let mut off = lay.enum_payload_offset;
+                            for fi in 0..*field_idx {
+                                let fl = layouts.layout_of_all(vd.fields[fi], types, structs, enums);
+                                off = align_up(off, fl.align) + fl.size;
+                            }
+                            let target_ty = vd.fields[*field_idx];
+                            let fl = layouts.layout_of_all(target_ty, types, structs, enums);
+                            off = align_up(off, fl.align);
+                            let mut idxs = [sys::LLVMConstInt(i64_ty, off, 0)];
+                            let fp = sys::LLVMBuildGEP2(builder.raw, i8_ty, tmp, idxs.as_mut_ptr(), 1, empty.as_ptr());
+                            let lty = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, target_ty);
+                            sys::LLVMBuildLoad2(builder.raw, lty, fp, empty.as_ptr())
                         }
                         InstKind::Print { args, newline } => {
                             let (pf, pfty) = ensure_printf();
@@ -749,7 +904,7 @@ fn lower_module(
                                     PassAbi::Direct(DirectKind::Scalar) => llvm_args.push(a_val),
                                     PassAbi::IndirectByVal => {
                                         let lay = layouts.layout_of(a_ty, types, structs);
-                                        let st_ty = llvm_type(ctx.raw, types, &struct_tys, a_ty);
+                                        let st_ty = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, a_ty);
                                         let tmp = sys::LLVMBuildAlloca(builder.raw, st_ty, empty.as_ptr());
                                         sys::LLVMSetAlignment(tmp, lay.align as u32);
                                         sys::LLVMBuildStore(builder.raw, a_val, tmp);
@@ -829,7 +984,7 @@ fn lower_module(
                             PassAbi::IndirectSret => {
                                 let sret_ptr = sys::LLVMGetParam(fn_val, 0);
                                 let lay = layouts.layout_of(f.ret, types, structs);
-                                let st_ty = llvm_type(ctx.raw, types, &struct_tys, f.ret);
+                                let st_ty = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, f.ret);
                                 let tmp = sys::LLVMBuildAlloca(builder.raw, st_ty, empty.as_ptr());
                                 sys::LLVMBuildStore(builder.raw, rv, tmp);
                                 let sz = sys::LLVMConstInt(i64_ty, lay.size, 0);
@@ -881,6 +1036,7 @@ impl CodegenBackend for LlvmBackend {
         unit: &AirModule,
         types: &TypeInterner,
         structs: &[StructDef],
+        enums: &[EnumDef],
         layouts: &mut LayoutCache,
         target: &TargetSpec,
         opt: OptLevel,
@@ -906,7 +1062,7 @@ impl CodegenBackend for LlvmBackend {
         tm.apply_to_module(&module, &target.triple)
             .map_err(CodegenError::new)?;
 
-        lower_module(&ctx, &module, &builder, unit, types, structs, layouts);
+        lower_module(&ctx, &module, &builder, unit, types, structs, enums, layouts);
 
         if verify_ir || cfg!(debug_assertions) {
             module.verify().map_err(|e| {

@@ -15,16 +15,17 @@ Prototype target: **December 29, 2026**. Evaluation target: **January 20, 2027**
 
 ## Status
 
-Core architectural decisions (`ADR-001`–`ADR-012`, `ADR-014`, `ADR-015`) are **`ACCEPTED`**.
+Core architectural decisions (`ADR-001`–`ADR-006`, `ADR-008`–`ADR-012`, `ADR-014`–`ADR-016`) are **`ACCEPTED`** (`ADR-007` superseded by `ADR-016`).
 
 ### Current `IMPLEMENTED` Compiler Status (`arthac 0.2.0-dev`)
 - 6-crate offline Rust workspace (`artha-syntax`, `artha-sema`, `artha-ir`, `artha-cg-llvm`, `artha-driver`, `artha-cli`), linked with `mold 3.0.0`, zero external Cargo dependencies.
 - Day-1 `--timings` / `--timings-json` per-stage profiler (wall, CPU via `getrusage`, peak RSS, counters).
 - End-to-end native compilation through LLVM 23.1.5 C API (`LLVMVerifyModule` + `AIR` verifier), `panic=abort` (`nounwind`), conservative alias attributes (no unproved `noalias`/`readonly`), bounded parser recursion (`MAX_PARSE_DEPTH = 256`), and resource limits.
 - Primitives, `i32`/`f64` literal defaults, Python-style indentation (`:` + spaces, no `{}` or `;`, **`ADR-016`**), `x = val` (mutable) / `const x = val` (immutable), `and`/`or`/`not` (plus `&&`/`||`/`!`), `Point(x: 1, y: 2)` struct literals, `if`/`elif`/`else`, `while`/`loop`/`for..in`, `extern "C"` gated by `unsafe`, `#[no_mangle]`, signature-driven `inout` exclusivity checks (`E0412`), checked div-by-zero traps, differential parity vs `rustc`.
-- Structs (`#[repr(C)]` & `#[repr(artha)]` reordering), `LayoutCache`, recursive cycle detection (`E0072`), `--emit-obj`, and **exact SysV AMD64 aggregate classification** verified bidirectionally against `clang -O2` (including ASan/UBSan).
+- Structs (`#[repr(C)]` & `#[repr(artha)]` reordering), `LayoutCache`, recursive struct cycle detection (`E0072`), `--emit-obj`, and **exact SysV AMD64 aggregate classification** verified bidirectionally against `clang -O2` (including ASan/UBSan).
+- Safe built-in `print(...)` / `println(...)`, checked integer overflow & shift traps in `Dev` (wrapping/masked in release), fixed arrays `[T; N]` / `[v; N]` with bounds traps, `enum` with payloads + exhaustive `match` (`E0510`), and non-escaping `Slice[T]` / `MutSlice[T]` views (`E0410`/`E0411`/`E0384`, bounds traps).
 
-*Still unimplemented (`PROPOSED`/`DEFERRED`):* enums + `match`, non-escaping views (`Slice[T]`/`MutSlice[T]`/`Str`), generics (`[T]`/`::[T]`), `interface`/`impl`, `Drop`/heap `alloc`/`std`, checked overflow traps in `Dev`, multi-module imports, incremental caching, parallelism, and full B1–B9 benchmark suite.
+*Still unimplemented (`PROPOSED`/`DEFERRED`):* raw pointer deref / `addr_of`, mutual `enum`<->`struct` cycle detection, generics (`[T]`/`::[T]`), `interface`/`impl`, `Drop`/heap `alloc`/`std`, multi-module imports, incremental caching, parallelism, and full B1–B9 benchmark suite.
 
 ## Documentation Index
 
