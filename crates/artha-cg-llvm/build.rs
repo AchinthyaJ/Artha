@@ -76,17 +76,28 @@ fn main() {
                 "c" | "m" | "dl" | "pthread" | "rt" | "util" | "anl" | "resolv"
             )
         };
-        let has_static_archive = |name: &str| -> bool {
+        let find_static_archive = |name: &str| -> Option<&str> {
             let fname = format!("lib{name}.a");
             search_dirs
                 .iter()
-                .any(|d| std::path::Path::new(d).join(&fname).is_file())
+                .copied()
+                .find(|d| std::path::Path::new(d).join(&fname).is_file())
+        };
+        let mut added_dirs = std::collections::HashSet::new();
+        added_dirs.insert(lib_dir.clone());
+        let emit_static = |name: &str, dir: &str, added: &mut std::collections::HashSet<String>| {
+            if added.insert(dir.to_owned()) {
+                println!("cargo:rustc-link-search=native={dir}");
+            }
+            println!("cargo:rustc-link-lib=static={name}");
         };
         let mut saw_stdcpp = false;
         let mut extra_static_deps: Vec<&str> = Vec::new();
         for tok in sys_libs.split_whitespace() {
             if let Some(dir) = tok.strip_prefix("-L") {
-                println!("cargo:rustc-link-search=native={dir}");
+                if added_dirs.insert(dir.to_owned()) {
+                    println!("cargo:rustc-link-search=native={dir}");
+                }
             } else if let Some(name) = tok.strip_prefix("-l") {
                 if name == "stdc++" {
                     saw_stdcpp = true;
@@ -95,11 +106,15 @@ fn main() {
                     } else {
                         println!("cargo:rustc-link-lib=dylib=stdc++");
                     }
-                } else if static_sys_libs && !is_glibc(name) && has_static_archive(name) {
-                    println!("cargo:rustc-link-lib=static={name}");
-                    if name == "xml2" {
-                        // Static libxml2 on Debian/Ubuntu depends on icu, lzma, z.
-                        extra_static_deps.extend(["icuuc", "icudata", "lzma", "z"]);
+                } else if static_sys_libs && !is_glibc(name) {
+                    if let Some(dir) = find_static_archive(name) {
+                        emit_static(name, dir, &mut added_dirs);
+                        if name == "xml2" {
+                            // Static libxml2 on Debian/Ubuntu depends on icu, lzma, z.
+                            extra_static_deps.extend(["icuuc", "icudata", "lzma", "z"]);
+                        }
+                    } else {
+                        println!("cargo:rustc-link-lib={name}");
                     }
                 } else {
                     println!("cargo:rustc-link-lib={name}");
@@ -113,7 +128,7 @@ fn main() {
                         .and_then(|f| f.strip_prefix("lib"))
                         .and_then(|f| f.strip_suffix(".a")),
                 ) {
-                    if !parent.is_empty() {
+                    if !parent.is_empty() && added_dirs.insert(parent.to_owned()) {
                         println!("cargo:rustc-link-search=native={parent}");
                     }
                     println!("cargo:rustc-link-lib=static={stem}");
@@ -121,13 +136,30 @@ fn main() {
             }
         }
         for dep in extra_static_deps {
-            if has_static_archive(dep) {
-                println!("cargo:rustc-link-lib=static={dep}");
+            if let Some(dir) = find_static_archive(dep) {
+                emit_static(dep, dir, &mut added_dirs);
             }
         }
         if !saw_stdcpp {
             if static_stdcpp {
-                println!("cargo:rustc-link-lib=static=stdc++");
+                if let Some(dir) = find_static_archive("stdc++") {
+                    emit_static("stdc++", dir, &mut added_dirs);
+                } else if let Ok(out) = Command::new("g++")
+                    .args(["-print-file-name=libstdc++.a"])
+                    .output()
+                {
+                    let p = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    let path = std::path::Path::new(&p);
+                    if path.is_file() {
+                        if let Some(parent) = path.parent().and_then(|d| d.to_str()) {
+                            emit_static("stdc++", parent, &mut added_dirs);
+                        }
+                    } else {
+                        println!("cargo:rustc-link-lib=static=stdc++");
+                    }
+                } else {
+                    println!("cargo:rustc-link-lib=static=stdc++");
+                }
             } else {
                 println!("cargo:rustc-link-lib=dylib=stdc++");
             }
