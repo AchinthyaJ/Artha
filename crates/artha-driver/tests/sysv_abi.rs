@@ -32,15 +32,28 @@ fn bidirectional_sysv_amd64_abi_with_clang() {
     let mut t = Timings::start();
     compile_file(&opts, &mut t).expect("failed to compile abi_artha.artha");
 
-    let link = Command::new("clang")
-        .args(["-O2", "-fuse-ld=mold"])
-        .arg(&c_src)
-        .arg(&obj_path)
-        .arg("-o")
-        .arg(&bin_path)
-        .output()
-        .expect("failed to invoke clang");
-    assert!(link.status.success(), "clang link failed: {}", String::from_utf8_lossy(&link.stderr));
+    let mut linked = false;
+    let mut last_err = String::new();
+    for flag in ["-fuse-ld=mold", "-fuse-ld=lld", ""] {
+        let mut cmd = Command::new("clang");
+        cmd.arg("-O2");
+        if !flag.is_empty() {
+            cmd.arg(flag);
+        }
+        let link = cmd
+            .arg(&c_src)
+            .arg(&obj_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .expect("failed to invoke clang");
+        if link.status.success() {
+            linked = true;
+            break;
+        }
+        last_err = String::from_utf8_lossy(&link.stderr).into_owned();
+    }
+    assert!(linked, "clang link failed: {last_err}");
 
     let run = Command::new(&bin_path).output().unwrap();
     let _ = fs::remove_file(&obj_path);

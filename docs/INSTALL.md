@@ -73,7 +73,7 @@ Each `arthac-<version>-x86_64-unknown-linux-gnu.tar.gz` archive includes:
 
 ## Building & Testing Releases (Maintainers)
 
-- **CI workflow:** [.github/workflows/release.yml](../.github/workflows/release.yml) builds static LLVM 23.1.5 inside `ubuntu:22.04`, builds `arthac` with `ARTHA_LLVM_STATIC=1 ARTHA_STATIC_LIBSTDCPP=1`, verifies `ldd` contains no `libLLVM`/`libstdc++`/`libxml2`/`libicu`/`libedit`/`libzstd` and `GLIBC_* <= 2.35`, packages via [scripts/package_release.sh](../scripts/package_release.sh), runs clean-container compatibility tests via [scripts/test_compat.sh](../scripts/test_compat.sh) on **Ubuntu 22.04, Ubuntu 24.04, Debian Bookworm, Fedora 41, and Arch Linux**, and publishes on `v*` tags after all checks pass.
+- **CI workflow:** [.github/workflows/release.yml](../.github/workflows/release.yml) uses prebuilt `apt.llvm.org` jammy static LLVM 23 inside `ubuntu:22.04`, builds `arthac` with `ARTHA_LLVM_STATIC=1 ARTHA_LLVM_STATIC_SYSTEM_LIBS=1 ARTHA_STATIC_LIBSTDCPP=1`, verifies `ldd` contains no `libLLVM`/`libstdc++`/`libxml2`/`libicu`/`libedit`/`libzstd`/`libtinfo`/`libncurses`/`libz.so`/`libffi`/`libz3` and `GLIBC_* <= 2.35`, packages via [scripts/package_release.sh](../scripts/package_release.sh), runs clean-container compatibility tests via [scripts/test_compat.sh](../scripts/test_compat.sh) on **Ubuntu 22.04, Ubuntu 24.04, Debian Bookworm, Fedora (latest), and Arch Linux**, and publishes on `v*` tags after all checks pass.
 - **Local packaging check:**
   ```sh
   ./scripts/package_release.sh v0.2.0 target/release/arthac dist

@@ -77,7 +77,7 @@ jobs:
           ARTHA_LLVM_STATIC_SYSTEM_LIBS: "1"
           ARTHA_LLVM_CONFIG: /usr/lib/llvm-23/bin/llvm-config
           ARTHA_STATIC_LIBSTDCPP: "1"
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld -C link-arg=-static-libgcc -C link-arg=-Wl,--gc-sections"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--gc-sections"
         run: cargo test --workspace --offline
 
       - name: Build release arthac (static LLVM ${{ env.LLVM_MAJOR }} + static deps)
@@ -86,7 +86,7 @@ jobs:
           ARTHA_LLVM_STATIC_SYSTEM_LIBS: "1"
           ARTHA_LLVM_CONFIG: /usr/lib/llvm-23/bin/llvm-config
           ARTHA_STATIC_LIBSTDCPP: "1"
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld -C link-arg=-static-libgcc -C link-arg=-Wl,--gc-sections"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--gc-sections"
         run: |
           cargo build --release --offline -p artha-cli
           strip target/release/arthac
@@ -151,8 +151,8 @@ jobs:
           - name: Debian Bookworm
             image: debian:bookworm
             pkg_mgr: apt
-          - name: Fedora 41
-            image: fedora:41
+          - name: Fedora (latest)
+            image: fedora:latest
             pkg_mgr: dnf
           - name: Arch Linux
             image: archlinux:latest
@@ -164,13 +164,13 @@ jobs:
             apt)
               apt-get update
               DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                ca-certificates curl tar clang lld binutils libc6-dev diffutils coreutils
+                ca-certificates curl tar clang lld binutils libc6-dev diffutils coreutils findutils gawk sed
               ;;
             dnf)
-              dnf -y install ca-certificates curl tar clang lld binutils glibc-devel diffutils coreutils
+              dnf -y install ca-certificates curl tar clang lld binutils glibc-devel diffutils coreutils findutils gawk sed
               ;;
             pacman)
-              pacman -Sy --noconfirm ca-certificates curl tar clang lld binutils glibc diffutils coreutils
+              pacman -Sy --noconfirm ca-certificates curl tar clang lld binutils glibc diffutils coreutils findutils gawk sed
               ;;
           esac
 
