@@ -54,19 +54,20 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /opt/llvm-23-static
-          key: llvm-static-${{ env.LLVM_VERSION }}-x86-ubuntu22.04-v1
+          key: llvm-static-${{ env.LLVM_VERSION }}-x86-ubuntu22.04-v2
 
       - name: Build static LLVM ${{ env.LLVM_VERSION }} (X86 only, minimal system deps)
         if: steps.cache-llvm.outputs.cache-hit != 'true'
         run: |
-          mkdir -p /tmp/llvm-src /tmp/llvm-build /opt/llvm-23-static
+          mkdir -p /tmp/llvm-src /tmp/llvm-build /opt/llvm-23-static/bin /opt/llvm-23-static/lib
           curl -fsSL "https://github.com/llvm/llvm-project/archive/refs/tags/llvmorg-${LLVM_VERSION}.tar.gz" \
             | tar -xz -C /tmp/llvm-src --strip-components=1
           cmake -G Ninja -S /tmp/llvm-src/llvm -B /tmp/llvm-build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/opt/llvm-23-static \
+            -DCMAKE_SKIP_INSTALL_RPATH=ON \
             -DLLVM_TARGETS_TO_BUILD=X86 \
-            -DLLVM_BUILD_STATIC=ON \
+            -DLLVM_BUILD_STATIC=OFF \
             -DBUILD_SHARED_LIBS=OFF \
             -DLLVM_LINK_LLVM_DYLIB=OFF \
             -DLLVM_ENABLE_LIBXML2=OFF \
@@ -78,13 +79,22 @@ jobs:
             -DLLVM_ENABLE_RTTI=OFF \
             -DLLVM_ENABLE_EH=OFF \
             -DLLVM_ENABLE_PIC=ON \
+            -DLLVM_ENABLE_ASSERTIONS=OFF \
             -DLLVM_INCLUDE_BENCHMARKS=OFF \
             -DLLVM_INCLUDE_EXAMPLES=OFF \
             -DLLVM_INCLUDE_TESTS=OFF \
             -DLLVM_INCLUDE_DOCS=OFF \
             -DLLVM_BUILD_TOOLS=ON \
             -DLLVM_TOOL_LLVM_CONFIG_BUILD=ON
-          cmake --build /tmp/llvm-build --target install-llvm-config install-llvm-libraries install-llvm-headers
+          cmake --build /tmp/llvm-build --target \
+            llvm-config \
+            LLVMCore LLVMAnalysis LLVMPasses LLVMTarget \
+            LLVMX86CodeGen LLVMX86Desc LLVMX86Info LLVMX86AsmParser
+          cmake --build /tmp/llvm-build --target install-llvm-headers
+          install -m 755 /tmp/llvm-build/bin/llvm-config /opt/llvm-23-static/bin/llvm-config
+          cp /tmp/llvm-build/lib/libLLVM*.a /opt/llvm-23-static/lib/
+          # Verify llvm-config resolves every required static archive.
+          /opt/llvm-23-static/bin/llvm-config --link-static --libs core analysis passes target x86
           rm -rf /tmp/llvm-src /tmp/llvm-build
 
       - name: Install Rust ${{ env.RUST_VERSION }}
