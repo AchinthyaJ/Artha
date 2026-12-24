@@ -35,7 +35,17 @@ fn main() {
 
         let libs = run_llvm_config(
             &llvm_config,
-            &["--link-static", "--libs", "core", "analysis", "passes", "target", "x86"],
+            &[
+                "--link-static",
+                "--libs",
+                "core",
+                "analysis",
+                "passes",
+                "target",
+                "x86codegen",
+                "x86desc",
+                "x86info",
+            ],
         );
         for tok in libs.split_whitespace() {
             if let Some(name) = tok.strip_prefix("-l") {

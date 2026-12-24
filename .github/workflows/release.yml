@@ -49,9 +49,9 @@ jobs:
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "archive_name=arthac-${VER}-x86_64-unknown-linux-gnu.tar.gz" >> "$GITHUB_OUTPUT"
 
-      - name: Cache static LLVM ${{ env.LLVM_VERSION }}
+      - name: Restore static LLVM ${{ env.LLVM_VERSION }} cache
         id: cache-llvm
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: /opt/llvm-23-static
           key: llvm-static-${{ env.LLVM_VERSION }}-x86-ubuntu22.04-v2
@@ -73,9 +73,7 @@ jobs:
             -DLLVM_ENABLE_LIBXML2=OFF \
             -DLLVM_ENABLE_LIBEDIT=OFF \
             -DLLVM_ENABLE_ZSTD=OFF \
-            -DLLVM_ENABLE_TERMINFO=OFF \
             -DLLVM_ENABLE_ZLIB=OFF \
-            -DLLVM_ENABLE_LIBCURL=OFF \
             -DLLVM_ENABLE_RTTI=OFF \
             -DLLVM_ENABLE_EH=OFF \
             -DLLVM_ENABLE_PIC=ON \
@@ -89,13 +87,24 @@ jobs:
           cmake --build /tmp/llvm-build --target \
             llvm-config \
             LLVMCore LLVMAnalysis LLVMPasses LLVMTarget \
-            LLVMX86CodeGen LLVMX86Desc LLVMX86Info LLVMX86AsmParser
+            LLVMX86CodeGen LLVMX86Desc LLVMX86Info
           cmake --build /tmp/llvm-build --target install-llvm-headers
           install -m 755 /tmp/llvm-build/bin/llvm-config /opt/llvm-23-static/bin/llvm-config
           cp /tmp/llvm-build/lib/libLLVM*.a /opt/llvm-23-static/lib/
-          # Verify llvm-config resolves every required static archive.
-          /opt/llvm-23-static/bin/llvm-config --link-static --libs core analysis passes target x86
           rm -rf /tmp/llvm-src /tmp/llvm-build
+
+      - name: Save static LLVM ${{ env.LLVM_VERSION }} cache immediately
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /opt/llvm-23-static
+          key: llvm-static-${{ env.LLVM_VERSION }}-x86-ubuntu22.04-v2
+
+      - name: Verify static LLVM components
+        run: |
+          /opt/llvm-23-static/bin/llvm-config --version
+          /opt/llvm-23-static/bin/llvm-config --link-static --libs core analysis passes target x86codegen x86desc x86info
+          /opt/llvm-23-static/bin/llvm-config --link-static --system-libs
 
       - name: Install Rust ${{ env.RUST_VERSION }}
         run: |
