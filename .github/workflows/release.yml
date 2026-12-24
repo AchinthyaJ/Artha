@@ -1,0 +1,226 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version label (e.g. v0.2.0)"
+        required: true
+        default: "v0.2.0"
+
+permissions:
+  contents: read
+
+env:
+  LLVM_VERSION: "23.1.5"
+  RUST_VERSION: "1.98.1"
+  GLIBC_BASELINE: "2.35"
+
+jobs:
+  build:
+    name: Build portable x86-64 Linux release (Ubuntu 22.04)
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      archive_name: ${{ steps.meta.outputs.archive_name }}
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential cmake ninja-build python3 \
+            clang lld binutils xz-utils tar
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine version
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VER="${{ inputs.version }}"
+          else
+            VER="${GITHUB_REF_NAME}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "archive_name=arthac-${VER}-x86_64-unknown-linux-gnu.tar.gz" >> "$GITHUB_OUTPUT"
+
+      - name: Cache static LLVM ${{ env.LLVM_VERSION }}
+        id: cache-llvm
+        uses: actions/cache@v4
+        with:
+          path: /opt/llvm-23-static
+          key: llvm-static-${{ env.LLVM_VERSION }}-x86-ubuntu22.04-v1
+
+      - name: Build static LLVM ${{ env.LLVM_VERSION }} (X86 only, minimal system deps)
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/llvm-src /tmp/llvm-build /opt/llvm-23-static
+          curl -fsSL "https://github.com/llvm/llvm-project/archive/refs/tags/llvmorg-${LLVM_VERSION}.tar.gz" \
+            | tar -xz -C /tmp/llvm-src --strip-components=1
+          cmake -G Ninja -S /tmp/llvm-src/llvm -B /tmp/llvm-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/opt/llvm-23-static \
+            -DLLVM_TARGETS_TO_BUILD=X86 \
+            -DLLVM_BUILD_STATIC=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DLLVM_LINK_LLVM_DYLIB=OFF \
+            -DLLVM_ENABLE_LIBXML2=OFF \
+            -DLLVM_ENABLE_LIBEDIT=OFF \
+            -DLLVM_ENABLE_ZSTD=OFF \
+            -DLLVM_ENABLE_TERMINFO=OFF \
+            -DLLVM_ENABLE_ZLIB=OFF \
+            -DLLVM_ENABLE_LIBCURL=OFF \
+            -DLLVM_ENABLE_RTTI=OFF \
+            -DLLVM_ENABLE_EH=OFF \
+            -DLLVM_ENABLE_PIC=ON \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_INCLUDE_DOCS=OFF \
+            -DLLVM_BUILD_TOOLS=ON \
+            -DLLVM_TOOL_LLVM_CONFIG_BUILD=ON
+          cmake --build /tmp/llvm-build --target install-llvm-config install-llvm-libraries install-llvm-headers
+          rm -rf /tmp/llvm-src /tmp/llvm-build
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Run workspace tests (static LLVM 23)
+        env:
+          ARTHA_LLVM_STATIC: "1"
+          ARTHA_LLVM_CONFIG: /opt/llvm-23-static/bin/llvm-config
+          ARTHA_STATIC_LIBSTDCPP: "1"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld -C link-arg=-static-libgcc"
+        run: cargo test --workspace --offline
+
+      - name: Build release arthac (static LLVM 23 + static libstdc++/libgcc)
+        env:
+          ARTHA_LLVM_STATIC: "1"
+          ARTHA_LLVM_CONFIG: /opt/llvm-23-static/bin/llvm-config
+          ARTHA_STATIC_LIBSTDCPP: "1"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld -C link-arg=-static-libgcc"
+        run: |
+          cargo build --release --offline -p artha-cli
+          strip target/release/arthac
+
+      - name: Verify portability (no libLLVM/libstdc++, glibc <= ${{ env.GLIBC_BASELINE }})
+        run: |
+          echo "=== ldd ==="
+          ldd target/release/arthac
+          if ldd target/release/arthac | grep -qiE 'libLLVM|libstdc\+\+|libxml2|libicu|libedit|libzstd|not found'; then
+            echo "ERROR: non-portable dynamic dependency detected!" >&2
+            exit 1
+          fi
+          GLIBC_MAX="$(objdump -T target/release/arthac \
+            | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' \
+            | sort -Vu | tail -n 1 | sed 's/GLIBC_//')"
+          echo "Max required GLIBC symbol: ${GLIBC_MAX}"
+          python3 - <<PY
+          base = tuple(int(x) for x in "${GLIBC_BASELINE}".split("."))
+          got = tuple(int(x) for x in "${GLIBC_MAX}".split("."))
+          assert got <= base, f"GLIBC symbol {got} exceeds baseline {base}"
+          print(f"OK: GLIBC {got} <= baseline {base}")
+          PY
+
+      - name: Package release archive and SHA-256
+        run: |
+          ./scripts/package_release.sh "${{ steps.meta.outputs.version }}" target/release/arthac dist
+          {
+            echo "### Release Archive (${{ steps.meta.outputs.version }})"
+            echo "- File: \`${{ steps.meta.outputs.archive_name }}\`"
+            echo "- Size: \`$(du -h dist/${{ steps.meta.outputs.archive_name }} | cut -f1)\` (\`$(wc -c < dist/${{ steps.meta.outputs.archive_name }} | tr -d ' ')\` bytes)"
+            echo "- SHA-256: \`$(cat dist/${{ steps.meta.outputs.archive_name }}.sha256)\`"
+            echo "- Baseline: \`ubuntu:22.04\` (glibc <= \`${GLIBC_BASELINE}\`), static LLVM \`${LLVM_VERSION}\`"
+            echo ""
+            echo '```'
+            ldd target/release/arthac
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arthac-linux-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  test-compat:
+    name: Compat test (${{ matrix.name }})
+    needs: build
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 22.04
+            image: ubuntu:22.04
+            pkg_mgr: apt
+          - name: Ubuntu 24.04
+            image: ubuntu:24.04
+            pkg_mgr: apt
+          - name: Debian Bookworm
+            image: debian:bookworm
+            pkg_mgr: apt
+          - name: Fedora 41
+            image: fedora:41
+            pkg_mgr: dnf
+          - name: Arch Linux
+            image: archlinux:latest
+            pkg_mgr: pacman
+    steps:
+      - name: Install minimal runtime dependencies ONLY (no Rust, no LLVM dev)
+        run: |
+          case "${{ matrix.pkg_mgr }}" in
+            apt)
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                ca-certificates curl tar clang lld binutils libc6-dev diffutils coreutils
+              ;;
+            dnf)
+              dnf -y install ca-certificates curl tar clang lld binutils glibc-devel diffutils coreutils
+              ;;
+            pacman)
+              pacman -Sy --noconfirm ca-certificates curl tar clang lld binutils glibc diffutils coreutils
+              ;;
+          esac
+
+      - name: Checkout scripts and fixtures
+        uses: actions/checkout@v4
+
+      - name: Download built release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: arthac-linux-x86_64
+          path: dist
+
+      - name: Run clean-environment compatibility test
+        run: ./scripts/test_compat.sh "dist/${{ needs.build.outputs.archive_name }}" tests/run/player.artha
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build, test-compat]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download built release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: arthac-linux-x86_64
+          path: dist
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

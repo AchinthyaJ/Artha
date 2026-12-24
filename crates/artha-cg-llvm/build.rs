@@ -1,10 +1,98 @@
+use std::env;
 use std::process::Command;
 
+fn run_llvm_config(llvm_config: &str, args: &[&str]) -> String {
+    let out = Command::new(llvm_config)
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run '{llvm_config}': {e}"));
+    if !out.status.success() {
+        panic!(
+            "'{llvm_config} {}' failed ({}): {}",
+            args.join(" "),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=ARTHA_LLVM_STATIC");
+    println!("cargo:rerun-if-env-changed=ARTHA_LLVM_CONFIG");
+    println!("cargo:rerun-if-env-changed=ARTHA_STATIC_LIBSTDCPP");
+
+    let llvm_config = env::var("ARTHA_LLVM_CONFIG").unwrap_or_else(|_| "llvm-config".to_owned());
+    let want_static = matches!(
+        env::var("ARTHA_LLVM_STATIC").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    );
+
+    if want_static {
+        let lib_dir = run_llvm_config(&llvm_config, &["--libdir"]);
+        println!("cargo:rustc-link-search=native={lib_dir}");
+
+        let libs = run_llvm_config(
+            &llvm_config,
+            &["--link-static", "--libs", "core", "analysis", "passes", "target", "x86"],
+        );
+        for tok in libs.split_whitespace() {
+            if let Some(name) = tok.strip_prefix("-l") {
+                println!("cargo:rustc-link-lib=static={name}");
+            }
+        }
+
+        let sys_libs = run_llvm_config(&llvm_config, &["--link-static", "--system-libs"]);
+        let static_stdcpp = matches!(
+            env::var("ARTHA_STATIC_LIBSTDCPP").as_deref(),
+            Ok("1") | Ok("true") | Ok("yes")
+        );
+        let mut saw_stdcpp = false;
+        for tok in sys_libs.split_whitespace() {
+            if let Some(dir) = tok.strip_prefix("-L") {
+                println!("cargo:rustc-link-search=native={dir}");
+            } else if let Some(name) = tok.strip_prefix("-l") {
+                if name == "stdc++" {
+                    saw_stdcpp = true;
+                    if static_stdcpp {
+                        println!("cargo:rustc-link-lib=static=stdc++");
+                    } else {
+                        println!("cargo:rustc-link-lib=dylib=stdc++");
+                    }
+                } else {
+                    println!("cargo:rustc-link-lib={name}");
+                }
+            } else if tok.ends_with(".a") {
+                let p = std::path::Path::new(tok);
+                if let (Some(parent), Some(stem)) = (
+                    p.parent().and_then(|d| d.to_str()),
+                    p.file_name()
+                        .and_then(|f| f.to_str())
+                        .and_then(|f| f.strip_prefix("lib"))
+                        .and_then(|f| f.strip_suffix(".a")),
+                ) {
+                    if !parent.is_empty() {
+                        println!("cargo:rustc-link-search=native={parent}");
+                    }
+                    println!("cargo:rustc-link-lib=static={stem}");
+                }
+            }
+        }
+        if !saw_stdcpp {
+            if static_stdcpp {
+                println!("cargo:rustc-link-lib=static=stdc++");
+            } else {
+                println!("cargo:rustc-link-lib=dylib=stdc++");
+            }
+        }
+        return;
+    }
+
     let mut lib_dir = "/usr/lib".to_owned();
     let mut lib_name = "LLVM-23".to_owned();
 
-    if let Ok(out) = Command::new("llvm-config").args(["--libdir"]).output() {
+    if let Ok(out) = Command::new(&llvm_config).args(["--libdir"]).output() {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
             if !s.is_empty() {
@@ -12,7 +100,7 @@ fn main() {
             }
         }
     }
-    if let Ok(out) = Command::new("llvm-config").args(["--libnames"]).output() {
+    if let Ok(out) = Command::new(&llvm_config).args(["--libnames"]).output() {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
             if let Some(stripped) = s.strip_prefix("lib").and_then(|v| v.strip_suffix(".so")) {
@@ -23,5 +111,4 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={lib_dir}");
     println!("cargo:rustc-link-lib={lib_name}");
-    println!("cargo:rerun-if-changed=build.rs");
 }

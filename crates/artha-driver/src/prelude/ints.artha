@@ -53,17 +53,17 @@ fn __Grow[T] __empty[T]():
 fn int __length[T](__Grow[T] xs):
     return xs.__len as int
 
-fn T __get[T](__Grow[T] xs, int i):
+fn T __get[T](__Grow[T] xs, i64 i):
     // SAFETY: both bounds are checked before reading initialized storage.
     unsafe:
-        if(i < 0 or (i as usize) >= xs.__len):
+        if(i < 0i64 or (i as usize) >= xs.__len):
             abort()
         return *(xs.__data.add(i as usize))
 
-fn __set[T](inout __Grow[T] xs, int i, T val):
+fn __set[T](inout __Grow[T] xs, i64 i, T val):
     // SAFETY: both bounds are checked before writing initialized storage.
     unsafe:
-        if(i < 0 or (i as usize) >= xs.__len):
+        if(i < 0i64 or (i as usize) >= xs.__len):
             abort()
         *(xs.__data.add(i as usize)) = val
 

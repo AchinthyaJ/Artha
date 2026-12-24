@@ -955,9 +955,32 @@ fn lower_module(
                                 res
                             }
                         }
-                        InstKind::SDiv(a, b) => sys::LLVMBuildSDiv(builder.raw, vals[a.0 as usize], vals[b.0 as usize], empty.as_ptr()),
+                        InstKind::SDiv(a, b) | InstKind::SRem(a, b) => {
+                            let lv = vals[a.0 as usize];
+                            let rv = vals[b.0 as usize];
+                            // Guard INT_MIN / -1 and INT_MIN % -1 against LLVM UB/SIGFPE:
+                            // replacing divisor with 1 yields INT_MIN for sdiv and 0 for srem.
+                            let bits = artha_ir::int_bits(types.kind(inst.ty));
+                            let min_bits: u64 = if bits > 0 { 1u64 << (bits - 1) } else { 0 };
+                            let neg1_bits: u64 = if bits > 0 && bits < 64 {
+                                (1u64 << bits) - 1
+                            } else {
+                                u64::MAX
+                            };
+                            let min_c = sys::LLVMConstInt(ty, min_bits, 0);
+                            let neg1_c = sys::LLVMConstInt(ty, neg1_bits, 0);
+                            let one_c = sys::LLVMConstInt(ty, 1, 0);
+                            let is_min = sys::LLVMBuildICmp(builder.raw, sys::LLVMIntEQ, lv, min_c, empty.as_ptr());
+                            let is_neg1 = sys::LLVMBuildICmp(builder.raw, sys::LLVMIntEQ, rv, neg1_c, empty.as_ptr());
+                            let is_ovf = sys::LLVMBuildAnd(builder.raw, is_min, is_neg1, empty.as_ptr());
+                            let safe_rv = sys::LLVMBuildSelect(builder.raw, is_ovf, one_c, rv, empty.as_ptr());
+                            if matches!(inst.kind, InstKind::SDiv(..)) {
+                                sys::LLVMBuildSDiv(builder.raw, lv, safe_rv, empty.as_ptr())
+                            } else {
+                                sys::LLVMBuildSRem(builder.raw, lv, safe_rv, empty.as_ptr())
+                            }
+                        }
                         InstKind::UDiv(a, b) => sys::LLVMBuildUDiv(builder.raw, vals[a.0 as usize], vals[b.0 as usize], empty.as_ptr()),
-                        InstKind::SRem(a, b) => sys::LLVMBuildSRem(builder.raw, vals[a.0 as usize], vals[b.0 as usize], empty.as_ptr()),
                         InstKind::URem(a, b) => sys::LLVMBuildURem(builder.raw, vals[a.0 as usize], vals[b.0 as usize], empty.as_ptr()),
                         InstKind::BitAnd(a, b) => sys::LLVMBuildAnd(builder.raw, vals[a.0 as usize], vals[b.0 as usize], empty.as_ptr()),
                         InstKind::BitOr(a, b) => sys::LLVMBuildOr(builder.raw, vals[a.0 as usize], vals[b.0 as usize], empty.as_ptr()),
@@ -1094,6 +1117,7 @@ fn lower_module(
                                         let mut pair_els = [llvm_eightbyte_ty(ctx.raw, *e0), llvm_eightbyte_ty(ctx.raw, *e1)];
                                         let pair_ty = sys::LLVMStructTypeInContext(ctx.raw, pair_els.as_mut_ptr(), 2, 0);
                                         let tmp = entry_alloca(pair_ty);
+                                        sys::LLVMBuildStore(builder.raw, sys::LLVMConstNull(pair_ty), tmp);
                                         sys::LLVMBuildStore(builder.raw, a_val, tmp);
                                         let p0 = sys::LLVMBuildStructGEP2(builder.raw, pair_ty, tmp, 0, empty.as_ptr());
                                         let p1 = sys::LLVMBuildStructGEP2(builder.raw, pair_ty, tmp, 1, empty.as_ptr());
@@ -1183,6 +1207,7 @@ fn lower_module(
                                 let mut pair_els = [llvm_eightbyte_ty(ctx.raw, *e0), llvm_eightbyte_ty(ctx.raw, *e1)];
                                 let pair_ty = sys::LLVMStructTypeInContext(ctx.raw, pair_els.as_mut_ptr(), 2, 0);
                                 let tmp = entry_alloca(pair_ty);
+                                sys::LLVMBuildStore(builder.raw, sys::LLVMConstNull(pair_ty), tmp);
                                 sys::LLVMBuildStore(builder.raw, rv, tmp);
                                 let coerced = sys::LLVMBuildLoad2(builder.raw, pair_ty, tmp, empty.as_ptr());
                                 sys::LLVMBuildRet(builder.raw, coerced);

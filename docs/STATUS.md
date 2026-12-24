@@ -1,126 +1,73 @@
 # Artha implementation status
 
-**December 23, 2026 · `arthac 0.2.0-dev` · x86-64 Linux**
+**December 24, 2026 · `arthac 0.2.0` · x86-64 Linux**
 
-**Artha can compile and run native programs, including the complete [player example](../tests/run/player.artha).** The December 29 prototype still has correctness and validation work open. Two reproducible issues affect ordinary programs. A conditional assignment can leave a variable uninitialized, and `continue` can stall a counted loop. The five optimized workloads now pass output checks. The full January 20 evaluation remains open.
-
-The language audit covered the working tree subsequently committed as `a52c274`. The benchmark update uses that compiler plus the v0.2 workload and runner changes.
+**`artha.core` passed a full language/compiler audit and the workspace now passes 53 tests (0 failed, 0 ignored).** The compiler builds offline with zero external Cargo dependencies, passes AIR and LLVM verification across all four optimization modes, and runs the complete [player example](../tests/run/player.artha). The previously reported definite-initialization and counted-loop `continue` bugs are fixed, along with 18 additional soundness, precedence/edge-case, parsing, formatting, and diagnostic defects uncovered during the Dec 24 audit.
 
 ## What the numbers measure
 
 | Check | Result | Scope |
 |---|---:|---|
-| Offline release build | **6 of 6 crates** | All workspace crates built. [Cargo.lock](../Cargo.lock) lists zero external Rust packages. Native code generation still needs LLVM and a linker. |
-| Workspace tests | **38 passed, 0 failed, 0 ignored** | Rust test functions, including integration tests. A single function can exercise many Artha programs. |
-| Player example | **4 of 4 modes** | `dev`, `lean`, `o2` and `o3` produced identical expected output for `Alex` with IR verification enabled. |
+| Offline release build | **6 of 6 crates** | All workspace crates built. [Cargo.lock](../Cargo.lock) lists zero external Rust packages. Native code generation still needs LLVM 23 and a linker. |
+| Workspace tests | **53 passed, 0 failed, 0 ignored** | Rust unit and integration tests, including `core_audit` (6 suites covering 40+ edge cases and regressions). |
+| Player example | **4 of 4 modes** | `dev`, `lean`, `o2` and `o3` produce identical expected output for `Alex` with `--verify-ir`. |
 | Benchmark families with sources or a generator | **4 of 9** | B1, B2, B6 and B9 have initial workloads. B2 contributes two sizes. |
 | Current benchmark inputs that compile | **5 of 5** | All five passed IR verification and matched the output of both optimized Rust builds. See the [comparison](RUST_COMPARISON.md). |
 
-The [roadmap](ROADMAP.md) defines milestones with different sizes and overlapping requirements. It supplies no weighted list of all tasks. An overall completion percentage would therefore be arbitrary. The counts above each have a specific denominator.
+## What was fixed in the December 24 `artha.core` audit
 
-## What works in the player example
+Verified by [core_audit.rs](../crates/artha-driver/tests/core_audit.rs) across `dev`, `lean`, `o2`, and `o3` with `--verify-ir`:
 
-**`IMPLEMENTED`** — The root `test.artha` matched the [regression fixture](../tests/run/player.artha) byte for byte during this audit. No source edits were required.
+| Area | Bug found | Fix applied |
+|---|---|---|
+| Signed division/remainder | `i8`/`i32`/`i64` `MIN / -1` and `MIN % -1` raised `SIGFPE` in `Dev` and produced LLVM UB garbage in `o3`. | `Dev` emits a clean `llvm.trap` branch in `artha-ir`; release modes guard with a branchless `select` (`MIN` / `0`, zero UB). |
+| Comparisons & `%` | `float % float`, `struct == struct`, `array == array`, payload `enum == enum`, and `slice == slice` leaked `LLVMVerifyModule` errors. | `artha-sema` rejects unsupported comparisons and float `%` cleanly with `E0369`. |
+| Compound indexed assignment | `a[next(c)] += 5` and `a[next(c)]++` evaluated the index expression twice (reading one slot and writing another). | `artha-sema` binds non-trivial index expressions to a temporary local once before reading and writing. |
+| Growable array indexing | `xs[4294967296i64]` silently truncated to `i32` and read `xs[0]`. | `__get`/`__set` in `prelude/ints.artha` take `i64`; out-of-range indices abort loudly. |
+| Generics + `type`/`const` | `mono.rs` dropped top-level `type` aliases and `const` declarations whenever generics/stdlib were used, and blamed `stdlib/` spans for private type aliases. | `monomorphize` preserves and rewrites `type_aliases` and `consts`, and attaches caller instantiation spans to substituted type parameters. |
+| Constant folding | Negative signed `const` `/` and `%` ran unsigned `u128` ops; `u8` underflow, `i8` overflow, div-by-zero, and shift `>= width` folded silently; `bool`/comparison ops failed to fold. | `eval_const_expr` performs width-aware signed ops, checks overflow/underflow/div-zero/shift bounds (`E0008`), and folds comparisons and `and`/`or`. |
+| `for` loop validation | `for i in (0, 3, j++):` ignored the mismatched step variable; `for i in (0, 3, i += -1):` looped forever. | `artha-sema` enforces `step.var == var` and rejects negative signed literal step amounts (`E0308`). |
+| `char` & `float` formatting | `output('A')` and `output("ch={'é'}")` printed decimal code points (`65`, `233`); `str(1e16)` printed `"inf"`. | `output` formats `char` via `$str_from_char` (UTF-8); `__str_from_f64` handles IEEE `nan`/`inf`/`-inf` and uses scientific notation outside `[1e-4, 1e15)`. |
+| Strict string parsing | `int("9999999999999999999999999")`, `i8("999")`, `uint(" -1")`, and leading-whitespace/hex float strings silently returned garbage or truncated values. | Pure-Artha exact overflow-checked `__parse_i64`/`__parse_u64`, hardened `__parse_f64`, and narrow integer range checks in `checked_convert` abort loudly on invalid/out-of-range input. |
+| Interpolated strings & parser | `\xNN` escapes failed in interpolated strings; char literals containing `}` closed interpolation early; array lengths and match int patterns silently truncated/swallowed overflow. | `split_interp_str` supports `\xNN` and skips quoted literals inside `{...}`; parser reports `E0006`/`E0008` on overflow. |
+| AIR verifier & SysV ABI | Same-width integer casts (`u64 as i64`) triggered a false-positive `AIR` return-type mismatch; `DirectKind::Two` coercion didn't zero-init padding. | Added `same_bit_repr` in `verify.rs`; zero-initialized `pair_ty` temp allocas in `artha-cg-llvm`. |
 
-| Operation | Verified behavior |
-|---|---|
-| Read the player | `import artha.core` resolves. `input("Enter player name: ")` prints and flushes the prompt, then reads UTF-8 input. |
-| Construct the value | `Player(name: name)` retains the immutable name. Defaults set level to 1, XP to 0 and `health:i16` to 100. |
-| Apply four rewards | `int[]` holds 25, 50, 75 and 100. Iteration calls `gain_xp(inout self, int amount)`. The loop, compound assignments and `self.level++` update the same player. |
-| Display the result | The two level-up messages report levels 2 and 3. `display(self)` interpolates fields and prints the name, level 3, health 100 and `XP: 50/100`. |
-
-The [seven CLI tests](../crates/artha-cli/tests/player.rs) also exercise long names, Unicode, embedded NUL bytes, CRLF, EOF, string lifetime, array growth and bounds, invalid UTF-8, ownership errors and diagnostic locations.
+All 27 PEMDAS/precedence/associativity and short-circuit expressions in `core_audit.rs` match [SPEC.md §7](SPEC.md#operator-precedence-highest-to-lowest-implemented).
 
 ## Language coverage
 
-The rows follow the twelve decisions in [ADR-017](DECISIONS.md#adr-017-artha-v02-type-first-beginner-friendly-syntax--human-readable-diagnostics-supersedes-adr-016). [ADR-018](DECISIONS.md#adr-018--hosted-strings-interpolated-output-and-integer-arrays) defines the hosted subset. Each column applies only to the behavior named in it. `ACCEPTED` means the design is ratified. `DEFERRED` marks work explicitly outside the current subset.
-
-| ADR-017 area | `IMPLEMENTED` in this build | Remaining scope or observed limit |
+| ADR-017 / ADR-018 area | `IMPLEMENTED` in this build | Remaining scope or observed limit |
 |---|---|---|
-| 1. Blocks | Indentation, colons, comments and interpolation braces. | `ACCEPTED` map literal syntax reaches the checker, which rejects it with `E0412`. |
-| 2. Declarations | Type-first locals, width overrides, local constants, inferred bindings and direct uninitialized-read errors. | `ACCEPTED` definite initialization is incomplete across branches. Referencing a top-level `const int MAX = 42` failed with `E0425`. |
-| 3. Functions | Explicit results such as `fn int add(int a, int b):`, void functions, recursion with explicit types and C declarations. | `ACCEPTED` value-return inference is incomplete. Omitting `int` before `add` caused `E0308` on `return a + b`. |
-| 4. Control flow | Parenthesized conditions, `while`, `loop`, count, stepped and collection loops. `for i in (1, 7, i += 2)` printed 1, 3 and 5. | `ACCEPTED` counted-loop updates on `continue` have a confirmed defect. The growable-array loop passes its separate regression test. |
-| 5. Collections | Fixed arrays, nested reads, checked slices, `int[]` literals, growth, `add`, `clear`, `contains`, `.length`, checked reads and local iteration. | `DEFERRED` growable element types beyond `int`/`i32` (`E0412`), indexed writes (`E0608`) and `remove` (`E0599`). |
-| 6. Structs and enums | Named construction, defaults, inline methods, `impl`, receiver modes, payload enums and exhaustive matching. | `ACCEPTED` ownership restrictions apply. Fixed arrays of owning elements lack general drop support. |
-| 7. I/O and conversions | `input()`, prompted input, `output(...)`, and numeric `as` casts. | `ACCEPTED` checked conversion functions are incomplete. `int(3.5)` and `str(42)` both returned `E0425`. |
-| 8. Imports | Local and standard-library modules, circular import deduplication and matching C declarations. | `ACCEPTED` alias resolution is missing. `import mathlib as m` parsed, then `m.hidden()` failed with `E0425`. |
-| 9. Generics and hosted types | Explicit `::[T]`, generic structs and methods, deduplicated instantiations, immutable `str` and interpolation in `output`. | `ACCEPTED` generic inference failed for `id(42)`. `interface` and `try` report `E0099`. `Map` and `Set` remain outstanding. Standalone interpolation is `DEFERRED` (`E0412`). |
-| 10. Visibility and aliases | The parser records `pub` and `type` declarations. | `ACCEPTED` private-by-default access is unenforced in the import probe. Using `type Score = i32` as a local type failed with `E0412`. |
-| 11. Ownership and safety | Explicit moves, borrowed parameters, exclusivity checks, non-escaping slices, drop flags, owned field replacement and unsafe pointer gates. | `ACCEPTED` safety goals remain open. See the initialization defect below. Shared string owners are single-threaded. Thread-safe sharing is `DEFERRED`. |
-| 12. Diagnostics | Source spans, readable errors, `--verbose-errors` and machine-readable timing output. | `ACCEPTED` CLI diagnostic JSON is missing. `--diagnostics-json` exited 2 as an unknown flag. `--timings-json` reports performance data only. |
+| Blocks & syntax | Indentation, colons, comments, `\xNN` and interpolation escapes, nested `}` in char literals. | `ACCEPTED` map literal syntax is parsed and rejected with `E0412`. |
+| Declarations | Type-first locals, width overrides, top-level `const` with signed/bool/comparison folding, `type` aliases (including with generics/stdlib), definite initialization across branches and loops. | `DEFERRED` comptime evaluation beyond primitive folding (`ADR-013`). |
+| Functions | Explicit return types, non-recursive return inference, recursion with explicit types, `extern "C"` declarations. | Recursive/mutual-recursive functions require explicit return types by design. |
+| Control flow | Parenthesized `if`/`elif`/`else`/`while`/`match`, `loop`, counted/stepped/collection `for` with step-var and negative-step checks, `continue` advancing step. | — |
+| Collections | Fixed arrays, nested reads, checked slices, growable arrays (`int[]` and generic `T[]` for Copy elements), `add`, `remove`, `clear`, `contains`, `.length`, checked `i64` reads/writes, single-eval compound indexed assign. | `DEFERRED` growable arrays of owning (`Drop`) elements (`E0412`), `Map`/`Set`. |
+| Structs and enums | Named construction, defaults, inline methods, `impl`, receiver modes, payload enums, exhaustive `match`, `==`/`!=` on unit-only enums. | `ACCEPTED` fixed arrays of owning elements lack general array drop support. |
+| I/O and conversions | `input()`/`input(prompt)`, `output(...)` (including UTF-8 `char` and interpolation), `as` casts, overflow-checked `int`/`uint`/`i8`..`i64`/`u8`..`u64`/`float`/`str` conversions. | `DEFERRED` standalone interpolated string expressions (`E0412`). |
+| Imports & visibility | Local and `stdlib/` modules, module aliases (`import m as a`), private-by-default visibility (`pub`), circular import deduplication. | `ACCEPTED` full `interface` bounds enforcement remains open (`E0099` for `interface` decls). |
+| Generics & ownership | `[T]` inference + `::[T]` fallback, deduplicated mono, `Option`/`Result`/`Box`/`Vec`/`time`/`fs`/`net`/`bytes` stdlib foundations, explicit `move`, exclusivity, non-escaping slices, drop flags, `unsafe:` gates. | `DEFERRED` `try` propagation, `Send`/`Sync` threading, atomic `str` sharing. |
+| Diagnostics | Plain-English errors, source spans, hints, `--verbose-errors`. | `ACCEPTED` CLI `--diagnostics-json` flag not yet wired (`DiagSink::render_with_opts` already supports JSON). |
 
-### Confirmed correctness gaps
+## Release readiness checklist (`artha.core` v0.2.0)
 
-**`ACCEPTED` requirements with failing probes.** These are manual checks outside the 38 passing tests. Each snippet is a separate file.
-
-**1. Definite initialization.** The compiler should report `E0381`. It accepted this example with `--verify-ir`. The emitted AIR reaches a load along the false branch without a preceding store. The audit inspected the AIR without running the binary.
-
-```artha
-fn main():
-    int n
-    if(false):
-        n = 7
-    output(n)
-```
-
-**2. Counted-loop progress.** The expected output is 0 followed by 2. The development binary timed out after two seconds. AIR jumps from `continue` to the condition, skipping the increment at `i == 1`.
-
-```artha
-fn main():
-    for i in (3):
-        if(i == 1):
-            continue
-        output(i)
-```
-
-**3. Unenforced declarations.** A struct declared with `implements Unknown` compiled without a corresponding interface. A separate module could call an imported function declared without `pub`. Neither declaration currently supplies the promised check.
-
-## Compiler, libraries and tests
-
-| Evidence | Passed | What it exercises |
-|---|---:|---|
-| [Syntax unit tests](../crates/artha-syntax/src/lib.rs) | 5 | Source locations, interning, lexing, parser depth and v0.2 syntax |
-| [LLVM backend](../crates/artha-cg-llvm/src/) | 2 | ELF64 emission and System V AMD64 argument classification |
-| [Driver timing test](../crates/artha-driver/src/timings.rs) | 1 | Stage timing and peak memory accounting |
-| [Driver integration tests](../crates/artha-driver/tests/) | 23 | Native execution, Rust differential output, C interoperability, semantic errors, ownership, generics, modules and parallel code generation |
-| [CLI integration tests](../crates/artha-cli/tests/player.rs) | 7 | Hosted values, player behavior, diagnostics and cleanup |
-| **Total** | **38** | The semantic analysis and IR crates are exercised through integration tests. Both reported zero standalone unit tests. |
-
-- **`IMPLEMENTED` native pipeline.** The [driver](../crates/artha-driver/src/lib.rs) loads imports, parses source, checks types and ownership, lowers HIR to AIR, verifies it, emits LLVM objects and links executables. `--verify-ir` enables AIR and LLVM verification in release builds. The LLVM smoke test emitted a 528-byte ELF64 object.
-- **`IMPLEMENTED` library subset.** [Option and Result](../stdlib/artha/core/option.artha), [Box](../stdlib/artha/alloc/box.artha), [Vec](../stdlib/artha/alloc/vec.artha) and [monotonic time](../stdlib/artha/std/time.artha) have source modules. The [hosted prelude](../crates/artha-driver/src/prelude/) supplies strings, line input and growable integers. The presence of `Result` does not imply `try` support.
-- **`PROPOSED` validation work.** The test count does not establish the roadmap's full fuzzing, differential, verifier or sanitizer coverage. The audit did not run a million-input fuzz campaign or a fresh full sanitizer suite.
-
-## Performance and milestone readiness
-
-The [benchmark plan](BENCHMARKS.md) calls for both Cargo and controlled `rustc` comparisons. The current toolchain uses **Artha LLVM 23.1.5** and **rustc 1.98.1 with LLVM 22.1.8**. The [benchmark report](RUST_COMPARISON.md) separates optimized and development builds.
-
-| Family | Source availability | Result with `--opt=o3 --verify-ir` |
-|---|---|---|
-| B1, B6, B9 | `IMPLEMENTED` initial [workloads](../benchmarks/workloads/) | All three compiled and ran after migration to type-first syntax. |
-| B2 | `IMPLEMENTED` [generator](../benchmarks/gen_multimod.py) | The 20 × 70 and 100 × 70 generated projects both compiled and ran. |
-| B3, B4, B5, B7, B8 | `PROPOSED` | No paired workloads for generic-heavy code, threading, memory churn, SIMD or file scanning. |
-
-| Roadmap target | Evidence and remaining work |
-|---|---|
-| Dec 29 · native prototype | `IMPLEMENTED` native execution and the player example. `ACCEPTED` safety and control-flow requirements still have the failures above. |
-| Dec 30–Jan 5 · measurement | `IMPLEMENTED` timing counters and dual-track harness. Checksums match for all five optimized inputs. |
-| Jan 6–12 · optimization | `IMPLEMENTED` parallel LLVM code generation. Frontend parallelism, AIR optimization passes and incremental caches remain `PROPOSED`. |
-| Jan 13–20 · evaluation | `ACCEPTED` targets remain open across B1–B9. The five release medians all met the runtime threshold, while none reached 4× clean compilation speed against controlled Rust. |
-| After Jan 20 · ecosystem | `DEFERRED` additional targets, Cranelift, full debug info, language server, formatter, package manager and self-hosting. |
+- [x] Full `artha.core` language/compiler audit completed (syntax, sema, MVS, mono, AIR, opt, verifier, LLVM 23 codegen, prelude, `stdlib/artha/core/`).
+- [x] All 53 workspace tests pass (`cargo test --workspace --offline`).
+- [x] Release binary built offline (`cargo build --release --offline -p artha-cli`) and installed at `~/.local/bin/arthac` (symlinked to `target/release/arthac` so `stdlib/` auto-resolves from any directory).
+- [x] `player.artha` verified across `dev`, `lean`, `o2`, and `o3` with `--verify-ir`.
+- [x] Authoritative specs updated ([SPEC.md](SPEC.md), [DECISIONS.md](DECISIONS.md), [STATUS.md](STATUS.md), [README.md](../README.md)).
+- [x] Version bump (`0.2.0-dev` → `0.2.0`).
+- [ ] CI dry-run (`workflow_dispatch`) verification, git tag `v0.2.0`, and publication.
+- [ ] `--diagnostics-json` CLI flag and `Map`/`Set`/`interface`/`try` (post-`artha.core` milestones).
 
 ## Reproduce the checks
-
-Run from the repository root with the [documented toolchain](../AGENTS.md). The first block supplies `Alex` as input and should pass.
 
 ```sh
 cargo test --workspace --offline
 cargo build --release --offline -p artha-cli
-target/release/arthac --smoke-llvm
+arthac --smoke-llvm
 for mode in dev lean o2 o3; do
-    printf 'Alex\n' | target/release/arthac tests/run/player.artha \
+    printf 'Alex\n' | arthac tests/run/player.artha \
         --opt="$mode" --verify-ir --run -o "target/player-$mode"
 done
 ```
-
-For the five workloads and both Rust tracks, follow the [benchmark reproduction steps](BENCHMARKS.md#running-the-five-inputs).

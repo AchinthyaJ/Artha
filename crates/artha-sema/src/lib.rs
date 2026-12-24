@@ -1726,6 +1726,13 @@ impl<'a> FnChecker<'a> {
                                 idx_e.span,
                             );
                         }
+                        // Evaluate index expression once for IncDec so
+                        // side-effecting indices like `a[next(c)]++` never run twice.
+                        let idx_e = if !matches!(idx_e.kind, HirExprKind::Local(_) | HirExprKind::IntLit(_)) {
+                            self.temp(idx_e, &mut stmts)
+                        } else {
+                            idx_e
+                        };
                         if let TypeKind::Array { elem, len } = self.types.kind(cur_ty).clone() {
                             lhs_expr = HirExpr {
                                 kind: HirExprKind::Index {
@@ -1791,27 +1798,27 @@ impl<'a> FnChecker<'a> {
                                 );
                                 continue;
                             }
-                            let idx_i32 = if idx_e.ty == TypeInterner::I32 || idx_e.ty == TypeInterner::ERROR {
+                            let idx_i64 = if idx_e.ty == TypeInterner::I64 || idx_e.ty == TypeInterner::ERROR {
                                 idx_e
                             } else {
                                 let isp = idx_e.span;
                                 HirExpr {
-                                    kind: HirExprKind::Cast { expr: Box::new(idx_e), to: TypeInterner::I32 },
-                                    ty: TypeInterner::I32,
+                                    kind: HirExprKind::Cast { expr: Box::new(idx_e), to: TypeInterner::I64 },
+                                    ty: TypeInterner::I64,
                                     span: isp,
                                 }
                             };
                             let bin_op = if *is_inc { BinOp::Add } else { BinOp::Sub };
                             let cur_el = self.builtin(
                                 &format!("$get__{suf}"),
-                                vec![lhs_expr.clone(), idx_i32.clone()],
+                                vec![lhs_expr.clone(), idx_i64.clone()],
                                 st.span,
                             );
                             let one = HirExpr { kind: HirExprKind::IntLit(1), ty: elem, span: st.span };
                             let final_val = self.check_binary_types(bin_op, cur_el, one, st.span);
                             stmts.push(HirStmt::Expr(self.builtin(
                                 &format!("$set__{suf}"),
-                                vec![lhs_expr, idx_i32, final_val],
+                                vec![lhs_expr, idx_i64, final_val],
                                 st.span,
                             )));
                             continue;
@@ -1992,6 +1999,15 @@ impl<'a> FnChecker<'a> {
                                 idx_e.span,
                             );
                         }
+                        // Evaluate index expression once for compound assignments so
+                        // side-effecting indices like `a[next(c)] += 5` never run twice.
+                        let idx_e = if *op != AssignOp::Assign
+                            && !matches!(idx_e.kind, HirExprKind::Local(_) | HirExprKind::IntLit(_))
+                        {
+                            self.temp(idx_e, &mut stmts)
+                        } else {
+                            idx_e
+                        };
                         if let TypeKind::Array { elem, len } = self.types.kind(cur_ty).clone() {
                             lhs_expr = HirExpr {
                                 kind: HirExprKind::Index {
@@ -2063,13 +2079,13 @@ impl<'a> FnChecker<'a> {
                                 );
                                 continue;
                             }
-                            let idx_i32 = if idx_e.ty == TypeInterner::I32 || idx_e.ty == TypeInterner::ERROR {
+                            let idx_i64 = if idx_e.ty == TypeInterner::I64 || idx_e.ty == TypeInterner::ERROR {
                                 idx_e
                             } else {
                                 let isp = idx_e.span;
                                 HirExpr {
-                                    kind: HirExprKind::Cast { expr: Box::new(idx_e), to: TypeInterner::I32 },
-                                    ty: TypeInterner::I32,
+                                    kind: HirExprKind::Cast { expr: Box::new(idx_e), to: TypeInterner::I64 },
+                                    ty: TypeInterner::I64,
                                     span: isp,
                                 }
                             };
@@ -2094,7 +2110,7 @@ impl<'a> FnChecker<'a> {
                                     };
                                     let cur_el = self.builtin(
                                         &format!("$get__{suf}"),
-                                        vec![lhs_expr.clone(), idx_i32.clone()],
+                                        vec![lhs_expr.clone(), idx_i64.clone()],
                                         st.span,
                                     );
                                     self.check_binary_types(bin_op, cur_el, rhs_hir, st.span)
@@ -2102,7 +2118,7 @@ impl<'a> FnChecker<'a> {
                             };
                             stmts.push(HirStmt::Expr(self.builtin(
                                 &format!("$set__{suf}"),
-                                vec![lhs_expr, idx_i32, final_val],
+                                vec![lhs_expr, idx_i64, final_val],
                                 st.span,
                             )));
                             continue;
@@ -2982,17 +2998,17 @@ impl<'a> FnChecker<'a> {
                     );
                 }
                 if let Some((_, suf)) = self.types.grow_info(b.ty).map(|(e, s)| (e, s.to_owned())) {
-                    let idx_i32 = if idx.ty == TypeInterner::I32 || idx.ty == TypeInterner::ERROR {
+                    let idx_i64 = if idx.ty == TypeInterner::I64 || idx.ty == TypeInterner::ERROR {
                         idx
                     } else {
                         let isp = idx.span;
                         HirExpr {
-                            kind: HirExprKind::Cast { expr: Box::new(idx), to: TypeInterner::I32 },
-                            ty: TypeInterner::I32,
+                            kind: HirExprKind::Cast { expr: Box::new(idx), to: TypeInterner::I64 },
+                            ty: TypeInterner::I64,
                             span: isp,
                         }
                     };
-                    return self.builtin(&format!("$get__{suf}"), vec![b, idx_i32], sp);
+                    return self.builtin(&format!("$get__{suf}"), vec![b, idx_i64], sp);
                 }
                 if let TypeKind::Array { elem, len } = self.types.kind(b.ty).clone() {
                     HirExpr {
@@ -3816,6 +3832,17 @@ impl<'a> FnChecker<'a> {
                     }
                 }
                 ForSpecAst::CountStep { end, step } => {
+                    if step.var != *var {
+                        self.diags.error(
+                            "E0308",
+                            format!(
+                                "`for` step variable '{}' does not match loop variable '{}'",
+                                self.interner.get(step.var),
+                                self.interner.get(*var)
+                            ),
+                            step.span,
+                        );
+                    }
                     let (ascending, step_expr) = for_step_info(&step.kind);
                     if !ascending {
                         self.diags.rich(
@@ -3832,6 +3859,17 @@ impl<'a> FnChecker<'a> {
                     self.build_ranged_for(*var, start_hir, end_hir, step_expr, ascending, *body, sp)
                 }
                 ForSpecAst::RangeStep { start, end, step } => {
+                    if step.var != *var {
+                        self.diags.error(
+                            "E0308",
+                            format!(
+                                "`for` step variable '{}' does not match loop variable '{}'",
+                                self.interner.get(step.var),
+                                self.interner.get(*var)
+                            ),
+                            step.span,
+                        );
+                    }
                     let (ascending, step_expr) = for_step_info(&step.kind);
                     let start_hir = self.check_expr(*start, None);
                     let idx_ty = start_hir.ty;
@@ -3894,8 +3932,16 @@ impl<'a> FnChecker<'a> {
             Some(eid) => {
                 let s = self.check_expr(eid, Some(idx_ty));
                 self.expect_ty(idx_ty, s.ty, s.span);
-                if matches!(s.kind, HirExprKind::IntLit(0)) {
-                    self.diags.error("E0308", "`for` step must not be zero", s.span);
+                if let HirExprKind::IntLit(v) = s.kind {
+                    if v == 0 {
+                        self.diags.error("E0308", "`for` step must not be zero", s.span);
+                    } else if self.types.is_signed_int(idx_ty) && (v as i128) < 0 {
+                        self.diags.error(
+                            "E0308",
+                            "`for` step amount must be positive; use `i -= N` to count down",
+                            s.span,
+                        );
+                    }
                 }
                 s
             }
@@ -4022,7 +4068,10 @@ impl<'a> FnChecker<'a> {
             _ => unreachable!(),
         };
         let elem_read = match (grow_info.as_ref(), self.types.kind(subj_ty).clone()) {
-            (Some((_, suf)), _) => self.builtin(&format!("$get__{suf}"), vec![subj_local_ref, idx_local_ref.clone()], sp),
+            (Some((_, suf)), _) => {
+                let idx_i64 = HirExpr { kind: HirExprKind::Cast { expr: Box::new(idx_local_ref.clone()), to: TypeInterner::I64 }, ty: TypeInterner::I64, span: sp };
+                self.builtin(&format!("$get__{suf}"), vec![subj_local_ref, idx_i64], sp)
+            }
             (None, TypeKind::Array { elem, len }) => HirExpr {
                 kind: HirExprKind::Index {
                     base: Box::new(subj_local_ref.clone()),
@@ -4118,7 +4167,7 @@ impl<'a> FnChecker<'a> {
     fn check_binary_types(&mut self, op: BinOp, lhs: HirExpr, rhs: HirExpr, sp: Span) -> HirExpr {
         self.expect_ty(lhs.ty, rhs.ty, rhs.span);
         let ty = match op {
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
                 if !self.types.is_int(lhs.ty)
                     && !self.types.is_float(lhs.ty)
                     && lhs.ty != TypeInterner::ERROR
@@ -4126,6 +4175,16 @@ impl<'a> FnChecker<'a> {
                     self.diags.error(
                         "E0369",
                         format!("binary op {op:?} unsupported for {}", self.types.display(lhs.ty)),
+                        sp,
+                    );
+                }
+                lhs.ty
+            }
+            BinOp::Rem => {
+                if !self.types.is_int(lhs.ty) && lhs.ty != TypeInterner::ERROR {
+                    self.diags.error(
+                        "E0369",
+                        format!("remainder `%` requires integer operands, found {}", self.types.display(lhs.ty)),
                         sp,
                     );
                 }
@@ -4142,8 +4201,31 @@ impl<'a> FnChecker<'a> {
                 lhs.ty
             }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                if Some(lhs.ty) == self.types.string || self.types.is_grow(lhs.ty) {
-                    self.diags.error("E0369", format!("comparison is not implemented for {}", self.types.display(lhs.ty)), sp);
+                if lhs.ty != TypeInterner::ERROR {
+                    let is_unit_enum = match self.types.kind(lhs.ty) {
+                        TypeKind::Enum(eid) => self.enums[eid.0 as usize]
+                            .variants
+                            .iter()
+                            .all(|v| v.fields.is_empty()),
+                        _ => false,
+                    };
+                    let comparable = self.types.is_int(lhs.ty)
+                        || self.types.is_float(lhs.ty)
+                        || matches!(
+                            self.types.kind(lhs.ty),
+                            TypeKind::Bool | TypeKind::Char | TypeKind::RawPtr { .. }
+                        )
+                        || (matches!(op, BinOp::Eq | BinOp::Ne) && is_unit_enum);
+                    if !comparable {
+                        self.diags.error(
+                            "E0369",
+                            format!(
+                                "comparison is not implemented for {}",
+                                self.types.display(lhs.ty)
+                            ),
+                            sp,
+                        );
+                    }
                 }
                 TypeInterner::BOOL
             }
@@ -4528,34 +4610,202 @@ fn eval_const_expr(
         }
         ExprKind::Binary { op, lhs, rhs } => {
             let (lty, lval) = eval_const_expr(ast, *lhs, expected, types, consts, interner, diags)?;
-            let (_rty, rval) = eval_const_expr(ast, *rhs, Some(lty), types, consts, interner, diags)?;
+            let r_hint = if matches!(op, BinOp::And | BinOp::Or) {
+                Some(TypeInterner::BOOL)
+            } else {
+                Some(lty)
+            };
+            let (_rty, rval) = eval_const_expr(ast, *rhs, r_hint, types, consts, interner, diags)?;
+            let kind = types.kind(lty);
+            let bits: u32 = match kind {
+                TypeKind::I8 | TypeKind::U8 => 8,
+                TypeKind::I16 | TypeKind::U16 => 16,
+                TypeKind::I32 | TypeKind::U32 => 32,
+                TypeKind::I64 | TypeKind::U64 | TypeKind::ISize | TypeKind::USize => 64,
+                _ => 0,
+            };
+            let signed = types.is_signed_int(lty);
+            let mask_u128 = |v: u128| -> u128 {
+                if bits == 0 || bits >= 128 {
+                    v
+                } else {
+                    v & ((1u128 << bits) - 1)
+                }
+            };
+            let to_i128 = |v: u128| -> i128 {
+                if bits == 0 || bits >= 128 {
+                    v as i128
+                } else {
+                    let shift = 128 - bits;
+                    ((v << shift) as i128) >> shift
+                }
+            };
+            let int_range_check = |res_signed: i128, res_unsigned: u128, diags: &mut DiagSink| -> u128 {
+                if bits == 0 {
+                    return res_unsigned;
+                }
+                if signed {
+                    let min_v = -(1i128 << (bits - 1));
+                    let max_v = (1i128 << (bits - 1)) - 1;
+                    if res_signed < min_v || res_signed > max_v {
+                        diags.error("E0008", format!("constant expression overflows {}", types.display(lty)), e.span);
+                    }
+                    mask_u128(res_signed as u128)
+                } else {
+                    let max_v = (1u128 << bits) - 1;
+                    if res_unsigned > max_v {
+                        diags.error("E0008", format!("constant expression overflows {}", types.display(lty)), e.span);
+                    }
+                    mask_u128(res_unsigned)
+                }
+            };
             match (lval, rval) {
                 (ConstVal::Int(a), ConstVal::Int(b)) => {
-                    let res = match op {
-                        BinOp::Add => a.wrapping_add(b),
-                        BinOp::Sub => a.wrapping_sub(b),
-                        BinOp::Mul => a.wrapping_mul(b),
-                        BinOp::Div if b != 0 => a / b,
-                        BinOp::Rem if b != 0 => a % b,
-                        BinOp::BitAnd => a & b,
-                        BinOp::BitOr => a | b,
-                        BinOp::BitXor => a ^ b,
-                        BinOp::Shl => a.wrapping_shl(b as u32),
-                        BinOp::Shr => a.wrapping_shr(b as u32),
-                        _ => return None,
-                    };
-                    Some((lty, ConstVal::Int(res)))
+                    match op {
+                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                            let res = if signed {
+                                let sa = to_i128(a);
+                                let sb = to_i128(b);
+                                match op {
+                                    BinOp::Eq => sa == sb,
+                                    BinOp::Ne => sa != sb,
+                                    BinOp::Lt => sa < sb,
+                                    BinOp::Le => sa <= sb,
+                                    BinOp::Gt => sa > sb,
+                                    BinOp::Ge => sa >= sb,
+                                    _ => unreachable!(),
+                                }
+                            } else {
+                                let ua = mask_u128(a);
+                                let ub = mask_u128(b);
+                                match op {
+                                    BinOp::Eq => ua == ub,
+                                    BinOp::Ne => ua != ub,
+                                    BinOp::Lt => ua < ub,
+                                    BinOp::Le => ua <= ub,
+                                    BinOp::Gt => ua > ub,
+                                    BinOp::Ge => ua >= ub,
+                                    _ => unreachable!(),
+                                }
+                            };
+                            Some((TypeInterner::BOOL, ConstVal::Bool(res)))
+                        }
+                        BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                            let masked = if signed {
+                                let sa = to_i128(a);
+                                let sb = to_i128(b);
+                                let r = match op {
+                                    BinOp::Add => sa.wrapping_add(sb),
+                                    BinOp::Sub => sa.wrapping_sub(sb),
+                                    BinOp::Mul => sa.wrapping_mul(sb),
+                                    _ => unreachable!(),
+                                };
+                                int_range_check(r, 0, diags)
+                            } else {
+                                let ua = mask_u128(a);
+                                let ub = mask_u128(b);
+                                let r = match op {
+                                    BinOp::Add => ua.wrapping_add(ub),
+                                    BinOp::Sub => {
+                                        if ua < ub {
+                                            diags.error("E0008", format!("constant expression underflows {}", types.display(lty)), e.span);
+                                        }
+                                        ua.wrapping_sub(ub)
+                                    }
+                                    BinOp::Mul => ua.wrapping_mul(ub),
+                                    _ => unreachable!(),
+                                };
+                                if !matches!(op, BinOp::Sub) {
+                                    int_range_check(0, r, diags)
+                                } else {
+                                    mask_u128(r)
+                                }
+                            };
+                            Some((lty, ConstVal::Int(masked)))
+                        }
+                        BinOp::Div | BinOp::Rem => {
+                            let raw_b = if signed { to_i128(b) as u128 } else { mask_u128(b) };
+                            if raw_b == 0 {
+                                diags.error("E0008", "division or remainder by zero in constant expression", e.span);
+                                return None;
+                            }
+                            let masked = if signed {
+                                let sa = to_i128(a);
+                                let sb = to_i128(b);
+                                let min_v = if bits > 0 { -(1i128 << (bits - 1)) } else { i128::MIN };
+                                if sa == min_v && sb == -1 {
+                                    diags.error("E0008", format!("constant expression overflows {}", types.display(lty)), e.span);
+                                    return Some((lty, ConstVal::Int(mask_u128(sa as u128))));
+                                }
+                                let r = if *op == BinOp::Div { sa / sb } else { sa % sb };
+                                mask_u128(r as u128)
+                            } else {
+                                let ua = mask_u128(a);
+                                let ub = mask_u128(b);
+                                let r = if *op == BinOp::Div { ua / ub } else { ua % ub };
+                                mask_u128(r)
+                            };
+                            Some((lty, ConstVal::Int(masked)))
+                        }
+                        BinOp::BitAnd => Some((lty, ConstVal::Int(mask_u128(a & b)))),
+                        BinOp::BitOr => Some((lty, ConstVal::Int(mask_u128(a | b)))),
+                        BinOp::BitXor => Some((lty, ConstVal::Int(mask_u128(a ^ b)))),
+                        BinOp::Shl | BinOp::Shr => {
+                            let shift_amt = if signed {
+                                let sb = to_i128(b);
+                                if sb < 0 { u128::MAX } else { sb as u128 }
+                            } else {
+                                mask_u128(b)
+                            };
+                            if bits > 0 && shift_amt >= bits as u128 {
+                                diags.error(
+                                    "E0008",
+                                    format!("constant shift count out of range for {}", types.display(lty)),
+                                    e.span,
+                                );
+                                return Some((lty, ConstVal::Int(0)));
+                            }
+                            let sh = shift_amt as u32;
+                            let res = match op {
+                                BinOp::Shl => mask_u128(mask_u128(a).wrapping_shl(sh)),
+                                BinOp::Shr if signed => mask_u128((to_i128(a) >> sh) as u128),
+                                BinOp::Shr => mask_u128(mask_u128(a) >> sh),
+                                _ => unreachable!(),
+                            };
+                            Some((lty, ConstVal::Int(res)))
+                        }
+                        _ => None,
+                    }
                 }
-                (ConstVal::Float(a), ConstVal::Float(b)) => {
-                    let res = match op {
-                        BinOp::Add => a + b,
-                        BinOp::Sub => a - b,
-                        BinOp::Mul => a * b,
-                        BinOp::Div => a / b,
-                        _ => return None,
-                    };
-                    Some((lty, ConstVal::Float(res)))
-                }
+                (ConstVal::Float(a), ConstVal::Float(b)) => match op {
+                    BinOp::Add => Some((lty, ConstVal::Float(a + b))),
+                    BinOp::Sub => Some((lty, ConstVal::Float(a - b))),
+                    BinOp::Mul => Some((lty, ConstVal::Float(a * b))),
+                    BinOp::Div => Some((lty, ConstVal::Float(a / b))),
+                    BinOp::Eq => Some((TypeInterner::BOOL, ConstVal::Bool(a == b))),
+                    BinOp::Ne => Some((TypeInterner::BOOL, ConstVal::Bool(a != b))),
+                    BinOp::Lt => Some((TypeInterner::BOOL, ConstVal::Bool(a < b))),
+                    BinOp::Le => Some((TypeInterner::BOOL, ConstVal::Bool(a <= b))),
+                    BinOp::Gt => Some((TypeInterner::BOOL, ConstVal::Bool(a > b))),
+                    BinOp::Ge => Some((TypeInterner::BOOL, ConstVal::Bool(a >= b))),
+                    _ => None,
+                },
+                (ConstVal::Bool(a), ConstVal::Bool(b)) => match op {
+                    BinOp::And => Some((TypeInterner::BOOL, ConstVal::Bool(a && b))),
+                    BinOp::Or => Some((TypeInterner::BOOL, ConstVal::Bool(a || b))),
+                    BinOp::Eq => Some((TypeInterner::BOOL, ConstVal::Bool(a == b))),
+                    BinOp::Ne => Some((TypeInterner::BOOL, ConstVal::Bool(a != b))),
+                    _ => None,
+                },
+                (ConstVal::Char(a), ConstVal::Char(b)) => match op {
+                    BinOp::Eq => Some((TypeInterner::BOOL, ConstVal::Bool(a == b))),
+                    BinOp::Ne => Some((TypeInterner::BOOL, ConstVal::Bool(a != b))),
+                    BinOp::Lt => Some((TypeInterner::BOOL, ConstVal::Bool(a < b))),
+                    BinOp::Le => Some((TypeInterner::BOOL, ConstVal::Bool(a <= b))),
+                    BinOp::Gt => Some((TypeInterner::BOOL, ConstVal::Bool(a > b))),
+                    BinOp::Ge => Some((TypeInterner::BOOL, ConstVal::Bool(a >= b))),
+                    _ => None,
+                },
                 _ => None,
             }
         }

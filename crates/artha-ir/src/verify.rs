@@ -213,15 +213,18 @@ pub fn verify_function(f: &AirFunction, types: &TypeInterner) -> Result<(), Vec<
                 match (v_opt, f.ret == TypeInterner::UNIT) {
                     (Some(v), false) => {
                         check_val(&mut errs, v);
-                        if (v.0 as usize) < n_insts && f.insts[v.0 as usize].ty != f.ret {
-                            err(
-                                &mut errs,
-                                format!(
-                                    "bb{bi} returns {}, expected {}",
-                                    types.display(f.insts[v.0 as usize].ty),
-                                    types.display(f.ret)
-                                ),
-                            );
+                        if (v.0 as usize) < n_insts {
+                            let vt = f.insts[v.0 as usize].ty;
+                            if vt != f.ret && !same_bit_repr(vt, f.ret, types) {
+                                err(
+                                    &mut errs,
+                                    format!(
+                                        "bb{bi} returns {}, expected {}",
+                                        types.display(vt),
+                                        types.display(f.ret)
+                                    ),
+                                );
+                            }
                         }
                     }
                     (None, true) => {}
@@ -251,4 +254,23 @@ pub fn verify_function(f: &AirFunction, types: &TypeInterner) -> Result<(), Vec<
     } else {
         Err(errs)
     }
+}
+
+/// Returns true when two distinct Artha types share the exact same scalar
+/// machine representation because `AIR` lowers same-width casts (`u64 as i64`,
+/// `i32 as u32`, `*const T as *mut U`) as zero-instruction no-ops.
+fn same_bit_repr(a: artha_sema::TypeId, b: artha_sema::TypeId, types: &TypeInterner) -> bool {
+    use artha_sema::TypeKind;
+    let ab = crate::int_bits(types.kind(a));
+    let bb = crate::int_bits(types.kind(b));
+    if ab > 0 && ab == bb {
+        return true;
+    }
+    if (ab == 32 && matches!(types.kind(b), TypeKind::Char))
+        || (bb == 32 && matches!(types.kind(a), TypeKind::Char))
+    {
+        return true;
+    }
+    matches!(types.kind(a), TypeKind::RawPtr { .. })
+        && matches!(types.kind(b), TypeKind::RawPtr { .. })
 }

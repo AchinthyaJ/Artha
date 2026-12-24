@@ -9,7 +9,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "arthac 0.2.0-dev (LLVM 23.1.5 C API backend)\n\
+            "arthac 0.2.0 (LLVM 23.1.5 C API backend)\n\
              Usage: arthac <file.artha> [-o <out>] [--opt=dev|lean|o2|o3] [--target-cpu=<cpu>]\n\
                            [--cgu=<n>] [--verify-ir] [--emit-air] [--emit-llvm] [--timings] [--timings-json] [--run] [--verbose-errors]\n\
                     arthac --smoke-llvm [--timings|--timings-json]\n\
@@ -37,7 +37,7 @@ fn main() {
         let a = &args[i];
         match a.as_str() {
             "--version" | "-V" => {
-                println!("arthac 0.2.0-dev (llvm-23.1.5-c-api)");
+                println!("arthac 0.2.0 (llvm-23.1.5-c-api)");
                 return;
             }
             "--smoke-llvm" => smoke_llvm = true,

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "artha-cg-llvm"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "artha-ir",
  "artha-sema",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "artha-cli"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "artha-driver",
  "artha-syntax",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "artha-driver"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "artha-cg-llvm",
  "artha-ir",
@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "artha-ir"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "artha-sema",
  "artha-syntax",
@@ -39,11 +39,11 @@ dependencies = [
 
 [[package]]
 name = "artha-sema"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "artha-syntax",
 ]
 
 [[package]]
 name = "artha-syntax"
-version = "0.2.0-dev"
+version = "0.2.0"

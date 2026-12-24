@@ -918,7 +918,11 @@ impl<'a> Parser<'a> {
                 let (_, l_idx, l_sp) = self.bump();
                 self.bump();
                 let len = match decode_int_literal(self.text(l_idx)) {
-                    Ok((v, None)) => v as u64,
+                    Ok((v, None)) if v <= u64::MAX as u128 => v as u64,
+                    Ok((v, None)) => {
+                        self.diags.error("E0006", format!("array size {v} exceeds u64::MAX"), l_sp);
+                        0
+                    }
                     _ => {
                         self.diags.error("E0006", "array size must be a whole number without a suffix", l_sp);
                         0
@@ -1693,7 +1697,11 @@ impl<'a> Parser<'a> {
                 if self.eat(TokenKind::Semicolon) {
                     let len = if let Some((idx, l_sp)) = self.expect(TokenKind::IntLit, "repeat count") {
                         match decode_int_literal(self.text(idx)) {
-                            Ok((v, None)) => v as u64,
+                            Ok((v, None)) if v <= u64::MAX as u128 => v as u64,
+                            Ok((v, None)) => {
+                                self.diags.error("E0006", format!("array repeat count {v} exceeds u64::MAX"), l_sp);
+                                0
+                            }
                             _ => {
                                 self.diags.error("E0006", "array repeat count must be an unsuffixed integer", l_sp);
                                 0
@@ -1823,16 +1831,38 @@ impl<'a> Parser<'a> {
                     }
                     TokenKind::Minus => {
                         self.bump();
-                        if let Some((idx, _)) = self.expect(TokenKind::IntLit, "integer") {
-                            let v = decode_int_literal(self.text(idx)).map(|(n, _)| -(n as i128)).unwrap_or(0);
+                        if let Some((idx, l_sp)) = self.expect(TokenKind::IntLit, "integer") {
+                            let v = match decode_int_literal(self.text(idx)) {
+                                Ok((n, _)) if n <= (i128::MAX as u128) + 1 => {
+                                    0i128.wrapping_sub(n as i128)
+                                }
+                                Ok((n, _)) => {
+                                    self.diags.error("E0008", format!("match pattern -{n} out of range for i128"), l_sp);
+                                    0
+                                }
+                                Err(msg) => {
+                                    self.diags.error("E0006", msg, l_sp);
+                                    0
+                                }
+                            };
                             PatternAst::Int(v)
                         } else {
                             PatternAst::Wildcard
                         }
                     }
                     TokenKind::IntLit => {
-                        let (_, idx, _) = self.bump();
-                        let v = decode_int_literal(self.text(idx)).map(|(n, _)| n as i128).unwrap_or(0);
+                        let (_, idx, l_sp) = self.bump();
+                        let v = match decode_int_literal(self.text(idx)) {
+                            Ok((n, _)) if n <= i128::MAX as u128 => n as i128,
+                            Ok((n, _)) => {
+                                self.diags.error("E0008", format!("match pattern {n} out of range for i128"), l_sp);
+                                0
+                            }
+                            Err(msg) => {
+                                self.diags.error("E0006", msg, l_sp);
+                                0
+                            }
+                        };
                         PatternAst::Int(v)
                     }
                     TokenKind::Ident => {

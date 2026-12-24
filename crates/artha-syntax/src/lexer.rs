@@ -801,6 +801,17 @@ pub fn split_interp_str(raw: &str) -> Result<Option<Vec<RawInterpPart>>, String>
                 b'0' => lit.push(0),
                 b'{' => lit.push(b'{'),
                 b'}' => lit.push(b'}'),
+                b'x' => {
+                    if i + 2 >= bytes.len() {
+                        return Err("incomplete \\x escape".to_owned());
+                    }
+                    let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                        .map_err(|_| "invalid \\x escape".to_owned())?;
+                    let val = u8::from_str_radix(hex, 16)
+                        .map_err(|_| format!("invalid hex escape \\x{hex}"))?;
+                    lit.push(val);
+                    i += 2;
+                }
                 other => return Err(format!("unknown escape '\\{}'", other as char)),
             }
             i += 1;
@@ -820,6 +831,36 @@ pub fn split_interp_str(raw: &str) -> Result<Option<Vec<RawInterpPart>>, String>
             let mut depth = 1usize;
             while i < bytes.len() && depth > 0 {
                 match bytes[i] {
+                    b'"' => {
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                                i += 2;
+                                continue;
+                            }
+                            if bytes[i] == b'"' {
+                                i += 1;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    b'\'' => {
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                                i += 2;
+                                continue;
+                            }
+                            if bytes[i] == b'\'' {
+                                i += 1;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        continue;
+                    }
                     b'{' => depth += 1,
                     b'}' => depth -= 1,
                     _ => {}

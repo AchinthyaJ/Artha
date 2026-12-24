@@ -284,26 +284,34 @@ Full representation, compatibility, and layout rules live in [TYPE_SYSTEM.md](TY
   4. Assignment `lhs = rhs` (and compound assignment): **evaluate `rhs` first, then `lhs` place** (`PROPOSED`) to preserve exclusivity on patterns like `arr[i] = arr.len()`.
   5. Method calls `recv.f(a, b)`: `recv`, then `a`, then `b`.
 
-### Operator Precedence (Highest to Lowest, `PROPOSED`)
+### Operator Precedence (Highest to Lowest, `IMPLEMENTED`)
 
 | Level | Operators | Associativity |
 |---|---|---|
-| 1 | Path `::[T]`, field `.f`, call `()`, index `[]`, cast `as`, try `?` | Left |
-| 2 | Unary `-`, `!`, `move`, `*` (deref, `unsafe`) | Right |
-| 3 | `*`, `/`, `%` | Left |
-| 4 | `+`, `-` | Left |
-| 5 | `<<`, `>>` | Left |
-| 6 | `&` (bitwise) | Left |
-| 7 | `^` (bitwise) | Left |
-| 8 | `|` (bitwise) | Left |
-| 9 | `==`, `!=`, `<`, `<=`, `>`, `>=` | None (no chaining) |
-| 10 | `&&` | Left (short-circuit) |
-| 11 | `||` | Left (short-circuit) |
+| 1 | Path `::[T]`, field `.f`, call `()`, index `[]` | Left |
+| 2 | Cast `as` | Left |
+| 3 | Unary `-`, `!`, `not`, `move`, `*` (deref, `unsafe`) | Right |
+| 4 | `*`, `/`, `%` (integers only for `%`) | Left |
+| 5 | `+`, `-` | Left |
+| 6 | `<<`, `>>` | Left |
+| 7 | `&` (bitwise) | Left |
+| 8 | `^` (bitwise) | Left |
+| 9 | `|` (bitwise) | Left |
+| 10 | `==`, `!=`, `<`, `<=`, `>`, `>=` (scalars, raw pointers; `==`/`!=` on unit-only enums) | Left (type-checked; no Python-style chaining) |
+| 11 | `&&`, `and` | Left (short-circuit) |
+| 12 | `||`, `or` | Left (short-circuit) |
 
-**Integer arithmetic semantics (`ACCEPTED`):**
+**Notes:**
+- `not` and `!` share unary precedence (Level 3), tighter than `==` — write `not (a == b)` rather than `not a == b` (which parses as `(not a) == b`). On integers, `not` / `!` performs bitwise NOT (`!5 == -6`).
+- `as` binds tighter than unary `-` (`-x as f64` parses as `-(x as f64)`); write `(-1) as u32` when casting a negative literal to an unsigned type.
+- Signed integer division/remainder `MIN / -1` and `MIN % -1` trap cleanly in `Dev` mode and produce wrapping `MIN` / `0` in release modes (zero UB/SIGFPE).
+- Compound indexed assignments (`a[expr] += v`, `a[expr]++`) evaluate `expr` once before reading and writing.
+
+**Integer arithmetic semantics (`IMPLEMENTED`):**
 - Div/rem by zero: checked trap in safe code (elided when divisor proven non-zero).
-- Overflow: checked trap in debug builds; two's complement wrapping in release builds (`PROPOSED`, matching Rust; explicit `wrapping_*`/`checked_*`/`saturating_*` in `core.math`). Never UB.
-- Shift count `>= width`: trap in debug; masked in release. Never LLVM `poison`/UB.
+- Overflow: checked trap in debug (`Dev`) builds; two's complement wrapping in release builds (`Lean`/`o2`/`o3`, matching Rust; explicit `wrapping_add`/`wrapping_sub`/`wrapping_mul`/`wrapping_shl`/`wrapping_shr` methods on integers). Never UB.
+- Signed `MIN / -1` and `MIN % -1`: trap in `Dev`; `MIN` and `0` in release. Never UB/SIGFPE.
+- Shift count `>= width`: trap in `Dev`; masked in release. Never LLVM `poison`/UB.
 
 ---
 
@@ -369,34 +377,35 @@ Inside `unsafe { ... }`, the **programmer** is responsible for valid/aligned/non
 
 ---
 
-## 14. Representative Artha Code Example (`ACCEPTED` ADR-006/007 syntax)
+## 14. Representative Artha Code Example (`IMPLEMENTED` ADR-017/ADR-018 syntax)
 
 ```artha
 #[repr(C)]
 struct Point:
-    x: i32
-    y: i32
+    int x
+    int y
 
-fn move_point(inout p: Point, dx: i32, dy: i32):
-    p.x += dx
-    p.y += dy
+    fn move_by(inout self, int dx, int dy):
+        self.x += dx
+        self.y += dy
 
-fn fib(n: i32) -> i32:
-    if n <= 1:
+fn int fib(int n):
+    if(n <= 1):
         return n
     return fib(n - 1) + fib(n - 2)
 
-fn main() -> i32:
-    total = 0
-    for i in 1..=10:
+fn int main():
+    int total = 0
+    for i in (1, 11, i++):
         total += i
 
-    pt = Point(x: 1, y: 2)
-    move_point(pt, 4, 8)         // `inout` checked statically from signature!
+    Point pt = Point(x: 1, y: 2)
+    pt.move_by(4, 8)
 
-    if pt.x == 5 and pt.y == 10 and total == 55 and fib(10) == 55:
-        unsafe:
-            puts("hello from artha")
+    if(pt.x == 5 and pt.y == 10 and total == 55 and fib(10) == 55):
+        output("hello from artha: {pt.x}, {pt.y}")
         return 0
+    return 1
+```
     return 1
 ```

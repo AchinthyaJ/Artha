@@ -2,6 +2,23 @@
 
 Artha is a general-purpose systems programming language targeting operating systems, desktop software, game engines, AI infrastructure, and low-level systems.
 
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AchinthyaJ/Artha/main/install.sh | sh
+```
+
+`install.sh` prefers a verified prebuilt **x86-64 Linux** release (built on Ubuntu 22.04, `glibc >= 2.35`, static LLVM 23.1.5 + `libstdc++`/`libgcc`) and falls back to building from source (`--from-source` or `ARTHA_BUILD_FROM_SOURCE=1`).
+
+Remaining runtime dependencies for linking compiled programs: `clang`, a linker (`mold`, `ld.lld`, or `ld`), and system C library headers (`libc6-dev` / `glibc-devel` / `glibc`). No Rust toolchain or LLVM dev headers are needed for prebuilt installs. See [docs/INSTALL.md](docs/INSTALL.md) for distro commands, overrides, archive contents, and release verification.
+
+Verify with:
+
+```sh
+arthac --version
+arthac --smoke-llvm
+```
+
 ## Primary Engineering Targets
 
 *(Targets — not yet achieved or guaranteed.)*
@@ -15,9 +32,9 @@ Prototype target: **December 29, 2026**. Evaluation target: **January 20, 2027**
 
 ## Status
 
-**[Implementation status and known gaps](docs/STATUS.md)** · December 23, 2026
+**[Implementation status and known gaps](docs/STATUS.md)** · December 24, 2026
 
-The local v0.2 build passes **38 workspace tests**. The player example runs in all four optimization modes. The audit also found failures in definite initialization and counted-loop `continue`.
+The local v0.2 build passes **53 workspace tests** (including the full `artha.core` audit in `core_audit.rs`). The player example runs in all four optimization modes with `--verify-ir`, and the previously reported definite-initialization, counted-loop `continue`, signed `MIN / -1`, compound index double-evaluation, `const`/type-alias + generics, and strict parsing/formatting bugs are fixed.
 
 **[Artha vs Rust benchmarks](docs/RUST_COMPARISON.md)** · All five optimized workloads produced matching output. Median clean build speedups ranged from **1.42× to 2.13×** against controlled `rustc` and **1.77× to 2.25×** against standard Cargo. The 4× target remains open. Artha used LLVM 23.1.5 and rustc 1.98.1 used LLVM 22.1.8.
 
@@ -29,7 +46,7 @@ cargo run --offline -p artha-cli -- tests/run/player.artha --run --verify-ir -o 
 
 This example uses `input`, owned `str` fields, interpolated `output`, and an `int[]` reward loop. See [the supported subset](docs/SPEC.md#hosted-adr-017-subset-implemented-adr-018).
 
-### Current `IMPLEMENTED` Compiler Status (`arthac 0.2.0-dev`)
+### Current `IMPLEMENTED` Compiler Status (`arthac 0.2.0`)
 - 6-crate offline Rust workspace (`artha-syntax`, `artha-sema`, `artha-ir`, `artha-cg-llvm`, `artha-driver`, `artha-cli`), linked with `mold 3.0.0`, zero external Cargo dependencies.
 - Day-1 `--timings` / `--timings-json` per-stage profiler (wall, CPU via `getrusage`, peak RSS, counters).
 - End-to-end native compilation through LLVM 23.1.5 C API (`LLVMVerifyModule` + `AIR` verifier), `panic=abort` (`nounwind`), conservative alias attributes (no unproved `noalias`/`readonly`), bounded parser recursion (`MAX_PARSE_DEPTH = 256`), and resource limits.

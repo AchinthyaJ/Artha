@@ -186,7 +186,8 @@ fn load_prelude(
             && ast.exprs.iter().any(|e| matches!(e.kind, ExprKind::Call { callee, .. } if callee == name))
     });
     let strings = input
-        || ast.types.iter().any(|t| matches!(t.kind, TypeAstKind::Named(name) if interner.get(name) == "str"))
+        || ast.types.iter().any(|t| matches!(t.kind, TypeAstKind::Named(name) if matches!(interner.get(name), "str" | "char")))
+        || ast.exprs.iter().any(|e| matches!(e.kind, ExprKind::CharLit(_)))
         || ast.exprs.iter().any(|e| matches!(e.kind, ExprKind::Call { callee, .. } if matches!(interner.get(callee), "str" | "int" | "uint" | "float" | "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" | "f32" | "f64")));
     let arrays = ast.types.iter().any(|t| matches!(t.kind, TypeAstKind::GrowArray { .. }));
     for (needed, path, src) in [

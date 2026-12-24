@@ -158,28 +158,71 @@ fn __Str __str_from_char(char c):
 fn __Str __str_from_f64(f64 val):
     if(val != val):
         return __literal("nan", 3usize)
-    f64 abs_v = val
     bool neg = false
+    f64 abs_v = val
     if(val < 0.0):
         neg = true
         abs_v = -val
-    if(abs_v > 9000000000000000.0):
+    if(abs_v - abs_v != 0.0):
         if(neg):
             return __literal("-inf", 4usize)
         return __literal("inf", 3usize)
+    if(abs_v == 0.0):
+        return __literal("0", 1usize)
+
+    // Use scientific notation outside [1e-4, 1e15) so large/small finite values
+    // never masquerade as "inf" or "0".
+    int exp = 0
+    bool use_exp = false
+    if(abs_v >= 1000000000000000.0 or abs_v < 0.0001):
+        use_exp = true
+        while(abs_v >= 10.0):
+            abs_v = abs_v / 10.0
+            exp += 1
+        while(abs_v < 1.0):
+            abs_v = abs_v * 10.0
+            exp -= 1
+
     i64 int_part = abs_v as i64
-    f64 frac_f = (abs_v - (int_part as f64)) * 1000000.0 + 0.5
+    f64 rem = abs_v - (int_part as f64)
+    i64 scale = 1000000000i64
+    f64 frac_f = rem * 1000000000.0 + 0.5
     i64 frac_i = frac_f as i64
-    if(frac_i >= 1000000i64):
+    if(frac_i >= scale):
         int_part += 1i64
-        frac_i -= 1000000i64
-    u8[48] tmp = [0u8; 48]
-    int pos = 47
+        frac_i -= scale
+        if(use_exp and int_part >= 10i64):
+            int_part = 1i64
+            exp += 1
+
+    u8[64] tmp = [0u8; 64]
+    int pos = 63
+    if(use_exp):
+        bool exp_neg = false
+        int eabs = exp
+        if(eabs < 0):
+            exp_neg = true
+            eabs = -eabs
+        if(eabs == 0):
+            tmp[pos] = 48u8
+            pos -= 1
+        else:
+            while(eabs > 0):
+                tmp[pos] = ((eabs % 10) + 48) as u8
+                eabs = eabs / 10
+                pos -= 1
+        if(exp_neg):
+            tmp[pos] = 45u8
+        else:
+            tmp[pos] = 43u8
+        pos -= 1
+        tmp[pos] = 101u8
+        pos -= 1
     if(frac_i > 0i64):
         i64 f = frac_i
         int digits = 0
         bool nonzero = false
-        while(digits < 6):
+        while(digits < 9):
             i64 d = f % 10i64
             if(d != 0i64 or nonzero):
                 nonzero = true
@@ -202,7 +245,7 @@ fn __Str __str_from_f64(f64 val):
         tmp[pos] = 45u8
         pos -= 1
     int start = pos + 1
-    usize len = (48 - start) as usize
+    usize len = (64 - start) as usize
     usize header = size_of::[usize]()
     unsafe:
         *mut u8 out = malloc(header + len + 1usize)
@@ -221,57 +264,67 @@ fn i64 __parse_i64(__Str s):
     if(s.__len == 0usize):
         unsafe:
             abort()
+    usize i = 0usize
+    bool neg = false
     unsafe:
-        *mut u8 cbuf = malloc(s.__len + 1usize)
-        if(cbuf.is_null()):
+        u8 first = *(s.__bytes.add(0usize))
+        if(first == 45u8):
+            neg = true
+            i = 1usize
+        elif(first == 43u8):
+            i = 1usize
+        if(i >= s.__len):
             abort()
-        usize i = 0usize
+        u64 limit = 9223372036854775807u64
+        if(neg):
+            limit = 9223372036854775808u64
+        u64 acc = 0u64
         while(i < s.__len):
             u8 ch = *(s.__bytes.add(i))
-            if(ch == 0u8):
-                free(cbuf)
+            if(ch < 48u8 or ch > 57u8):
                 abort()
-            *(cbuf.add(i)) = ch
+            u64 d = (ch - 48u8) as u64
+            if(acc > (limit - d) / 10u64):
+                abort()
+            acc = acc * 10u64 + d
             i += 1usize
-        *(cbuf.add(s.__len)) = 0u8
-        *mut u8 endp = 0 as *mut u8
-        i64 res = strtoll(cbuf as *const u8, addr_of_mut(endp), 10)
-        usize consumed = (endp as usize) - (cbuf as usize)
-        free(cbuf)
-        if(consumed == 0usize or consumed != s.__len):
-            abort()
-        return res
+        if(neg):
+            return (0u64.wrapping_sub(acc)) as i64
+        return acc as i64
 
 fn u64 __parse_u64(__Str s):
     if(s.__len == 0usize):
         unsafe:
             abort()
+    usize i = 0usize
     unsafe:
-        *mut u8 cbuf = malloc(s.__len + 1usize)
-        if(cbuf.is_null()):
+        u8 first = *(s.__bytes.add(0usize))
+        if(first == 43u8):
+            i = 1usize
+        if(i >= s.__len):
             abort()
-        usize i = 0usize
+        u64 limit = 18446744073709551615u64
+        u64 acc = 0u64
         while(i < s.__len):
             u8 ch = *(s.__bytes.add(i))
-            if(ch == 0u8 or (i == 0usize and ch == 45u8)):
-                free(cbuf)
+            if(ch < 48u8 or ch > 57u8):
                 abort()
-            *(cbuf.add(i)) = ch
+            u64 d = (ch - 48u8) as u64
+            if(acc > (limit - d) / 10u64):
+                abort()
+            acc = acc * 10u64 + d
             i += 1usize
-        *(cbuf.add(s.__len)) = 0u8
-        *mut u8 endp = 0 as *mut u8
-        u64 res = strtoull(cbuf as *const u8, addr_of_mut(endp), 10)
-        usize consumed = (endp as usize) - (cbuf as usize)
-        free(cbuf)
-        if(consumed == 0usize or consumed != s.__len):
-            abort()
-        return res
+        return acc
 
 fn f64 __parse_f64(__Str s):
     if(s.__len == 0usize):
         unsafe:
             abort()
     unsafe:
+        u8 first = *(s.__bytes.add(0usize))
+        // Reject leading whitespace (strtod skips it silently).
+        if(first == 32u8 or first == 9u8 or first == 10u8 or first == 13u8 or first == 11u8 or first == 12u8):
+            abort()
         *mut u8 cbuf = malloc(s.__len + 1usize)
         if(cbuf.is_null()):
             abort()
@@ -279,6 +332,10 @@ fn f64 __parse_f64(__Str s):
         while(i < s.__len):
             u8 ch = *(s.__bytes.add(i))
             if(ch == 0u8):
+                free(cbuf)
+                abort()
+            // Reject hex floats (0x/0X).
+            if((ch == 120u8 or ch == 88u8) and i >= 1usize):
                 free(cbuf)
                 abort()
             *(cbuf.add(i)) = ch

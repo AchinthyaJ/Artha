@@ -181,7 +181,7 @@ impl FnChecker<'_> {
             && !parts
                 .iter()
                 .flatten()
-                .any(|e| Some(e.ty) == self.types.string)
+                .any(|e| Some(e.ty) == self.types.string || e.ty == TypeInterner::CHAR)
         {
             return print(parts.into_iter().flatten().collect(), true, span);
         }
@@ -199,6 +199,10 @@ impl FnChecker<'_> {
                 let arg = self.temp(expr, &mut stmts);
                 writes.push(if Some(arg.ty) == self.types.string {
                     self.builtin("$write", vec![arg], span)
+                } else if arg.ty == TypeInterner::CHAR {
+                    let s = self.builtin("$str_from_char", vec![arg], span);
+                    let st = self.temp(s, &mut stmts);
+                    self.builtin("$write", vec![st], span)
                 } else {
                     print(vec![arg], false, span)
                 });
@@ -301,7 +305,8 @@ impl FnChecker<'_> {
             ty: TypeInterner::BOOL,
             span,
         };
-        let elem_expr = self.builtin(&format!("$get__{suf}"), vec![arr_val, idx.clone()], span);
+        let idx_i64 = HirExpr { kind: HirExprKind::Cast { expr: Box::new(idx.clone()), to: TypeInterner::I64 }, ty: TypeInterner::I64, span };
+        let elem_expr = self.builtin(&format!("$get__{suf}"), vec![arr_val, idx_i64], span);
         let eq_expr = self.check_binary_types(BinOp::Eq, elem_expr, target_val, span);
         let then_block = HirBlock {
             stmts: vec![HirStmt::Assign {
@@ -432,17 +437,91 @@ impl FnChecker<'_> {
                 }
             } else if self.types.is_signed_int(target_ty) {
                 let i = self.builtin("$parse_i64", vec![s_arg], span);
-                if target_ty == TypeInterner::I64 {
+                if target_ty == TypeInterner::I64 || target_ty == TypeInterner::ISIZE {
                     i
                 } else {
-                    HirExpr { kind: HirExprKind::Cast { expr: Box::new(i), to: target_ty }, ty: target_ty, span }
+                    let iv = self.temp(i, &mut stmts);
+                    let (min_v, max_v) = match self.types.kind(target_ty) {
+                        TypeKind::I8 => (i8::MIN as i64, i8::MAX as i64),
+                        TypeKind::I16 => (i16::MIN as i64, i16::MAX as i64),
+                        TypeKind::I32 => (i32::MIN as i64, i32::MAX as i64),
+                        _ => (i64::MIN, i64::MAX),
+                    };
+                    let oob = HirExpr {
+                        kind: HirExprKind::Binary {
+                            op: BinOp::Or,
+                            lhs: Box::new(HirExpr {
+                                kind: HirExprKind::Binary {
+                                    op: BinOp::Lt,
+                                    lhs: Box::new(iv.clone()),
+                                    rhs: Box::new(HirExpr { kind: HirExprKind::IntLit(min_v as u128), ty: TypeInterner::I64, span }),
+                                },
+                                ty: TypeInterner::BOOL,
+                                span,
+                            }),
+                            rhs: Box::new(HirExpr {
+                                kind: HirExprKind::Binary {
+                                    op: BinOp::Gt,
+                                    lhs: Box::new(iv.clone()),
+                                    rhs: Box::new(HirExpr { kind: HirExprKind::IntLit(max_v as u128), ty: TypeInterner::I64, span }),
+                                },
+                                ty: TypeInterner::BOOL,
+                                span,
+                            }),
+                        },
+                        ty: TypeInterner::BOOL,
+                        span,
+                    };
+                    stmts.push(HirStmt::Expr(HirExpr {
+                        kind: HirExprKind::If {
+                            cond: Box::new(oob),
+                            then_block: HirBlock {
+                                stmts: vec![HirStmt::Expr(self.builtin("abort", vec![], span))],
+                                tail: None,
+                                ty: TypeInterner::UNIT,
+                            },
+                            else_block: None,
+                        },
+                        ty: TypeInterner::UNIT,
+                        span,
+                    }));
+                    HirExpr { kind: HirExprKind::Cast { expr: Box::new(iv), to: target_ty }, ty: target_ty, span }
                 }
             } else if self.types.is_unsigned_int(target_ty) {
                 let u = self.builtin("$parse_u64", vec![s_arg], span);
-                if target_ty == TypeInterner::U64 {
+                if target_ty == TypeInterner::U64 || target_ty == TypeInterner::USIZE {
                     u
                 } else {
-                    HirExpr { kind: HirExprKind::Cast { expr: Box::new(u), to: target_ty }, ty: target_ty, span }
+                    let uv = self.temp(u, &mut stmts);
+                    let max_v = match self.types.kind(target_ty) {
+                        TypeKind::U8 => u8::MAX as u64,
+                        TypeKind::U16 => u16::MAX as u64,
+                        TypeKind::U32 => u32::MAX as u64,
+                        _ => u64::MAX,
+                    };
+                    let oob = HirExpr {
+                        kind: HirExprKind::Binary {
+                            op: BinOp::Gt,
+                            lhs: Box::new(uv.clone()),
+                            rhs: Box::new(HirExpr { kind: HirExprKind::IntLit(max_v as u128), ty: TypeInterner::U64, span }),
+                        },
+                        ty: TypeInterner::BOOL,
+                        span,
+                    };
+                    stmts.push(HirStmt::Expr(HirExpr {
+                        kind: HirExprKind::If {
+                            cond: Box::new(oob),
+                            then_block: HirBlock {
+                                stmts: vec![HirStmt::Expr(self.builtin("abort", vec![], span))],
+                                tail: None,
+                                ty: TypeInterner::UNIT,
+                            },
+                            else_block: None,
+                        },
+                        ty: TypeInterner::UNIT,
+                        span,
+                    }));
+                    HirExpr { kind: HirExprKind::Cast { expr: Box::new(uv), to: target_ty }, ty: target_ty, span }
                 }
             } else {
                 self.diags.error("E0605", format!("cannot parse str as {}", self.types.display(target_ty)), span);

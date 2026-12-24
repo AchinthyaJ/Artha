@@ -1070,6 +1070,21 @@ impl<'a> FnLower<'a> {
                         self.cur_bb = trap_bb;
                         self.set_term(self.cur_bb, Terminator::Trap);
                         self.cur_bb = ok_bb;
+                        if is_signed && self.overflow == OverflowMode::Trap {
+                            let bits = int_bits(self.types.kind(lhs.ty));
+                            let min_bits: u64 = if bits > 0 { 1u64 << (bits - 1) } else { 0 };
+                            let min_v = self.emit(InstKind::ConstInt(min_bits), lhs.ty);
+                            let neg1 = self.emit(InstKind::ConstInt(u64::MAX), lhs.ty);
+                            let is_min = self.emit(InstKind::ICmp(IntCmp::Eq, lv, min_v), TypeInterner::BOOL);
+                            let is_neg1 = self.emit(InstKind::ICmp(IntCmp::Eq, rv, neg1), TypeInterner::BOOL);
+                            let is_ovf = self.emit(InstKind::BitAnd(is_min, is_neg1), TypeInterner::BOOL);
+                            let ovf_trap = self.new_block();
+                            let ovf_ok = self.new_block();
+                            self.set_term(self.cur_bb, Terminator::Branch { cond: is_ovf, then_bb: ovf_trap, else_bb: ovf_ok });
+                            self.cur_bb = ovf_trap;
+                            self.set_term(self.cur_bb, Terminator::Trap);
+                            self.cur_bb = ovf_ok;
+                        }
                         match (op, is_signed) {
                             (BinOp::Div, true) => self.emit(InstKind::SDiv(lv, rv), e.ty),
                             (BinOp::Div, false) => self.emit(InstKind::UDiv(lv, rv), e.ty),

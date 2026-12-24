@@ -144,13 +144,35 @@ pub fn monomorphize(src: &Ast, interner: &mut Interner, diags: &mut DiagSink) ->
         inst_fns: HashSet::new(),
         enum_base_names: HashMap::new(),
         locals: Vec::new(),
+        inst_span: None,
         raw_requests: 0,
         unique_insts: 0,
     };
 
     let empty_env: HashMap<Symbol, CanonTy> = HashMap::new();
 
-    // Seed with all non-generic items.
+    // Seed with all non-generic items (including type aliases and consts!).
+    for ta in &src.type_aliases {
+        let ty = m.rewrite_type(ta.ty, &empty_env, 0);
+        m.out.type_aliases.push(TypeAliasDecl {
+            is_pub: ta.is_pub,
+            name: ta.name,
+            ty,
+            span: ta.span,
+        });
+    }
+    for c in &src.consts {
+        let ty = c.ty.map(|t| m.rewrite_type(t, &empty_env, 0));
+        let init = m.rewrite_expr(c.init, &empty_env, 0);
+        m.out.consts.push(ConstDecl {
+            is_pub: c.is_pub,
+            ty,
+            name: c.name,
+            width_override: c.width_override,
+            init,
+            span: c.span,
+        });
+    }
     for sd in &src.structs {
         if sd.type_params.is_empty() {
             let fields = sd
@@ -247,6 +269,7 @@ struct Mono<'a> {
     inst_fns: HashSet<Symbol>,
     enum_base_names: HashMap<Symbol, Symbol>,
     locals: Vec<HashMap<Symbol, CanonTy>>,
+    inst_span: Option<Span>,
     raw_requests: u64,
     unique_insts: u64,
 }
@@ -306,7 +329,16 @@ impl<'a> Mono<'a> {
     }
 
     fn rewrite_type(&mut self, tid: TypeAstId, env: &HashMap<Symbol, CanonTy>, depth: u32) -> TypeAstId {
-        let span = self.src.types[tid.0 as usize].span;
+        let orig_span = self.src.types[tid.0 as usize].span;
+        let is_subst = matches!(
+            self.src.types[tid.0 as usize].kind,
+            TypeAstKind::Named(sym) if env.contains_key(&sym)
+        );
+        let span = if is_subst {
+            self.inst_span.unwrap_or(orig_span)
+        } else {
+            orig_span
+        };
         let canon = self.to_canon(tid, env);
         self.emit_canon_type(&canon, span, depth)
     }
@@ -348,6 +380,7 @@ impl<'a> Mono<'a> {
             for (&tp, ca) in sd.type_params.iter().zip(args.iter()) {
                 sub_env.insert(tp, ca.clone());
             }
+            let prev_inst_span = self.inst_span.replace(span);
             let fields = sd
                 .fields
                 .iter()
@@ -365,6 +398,7 @@ impl<'a> Mono<'a> {
                 .iter()
                 .map(|fd| self.rewrite_fn(fd, fd.name, &sub_env, depth + 1))
                 .collect();
+            self.inst_span = prev_inst_span;
             self.out.structs.push(StructDecl {
                 is_pub: sd.is_pub,
                 repr: sd.repr,
@@ -410,6 +444,7 @@ impl<'a> Mono<'a> {
             for (&tp, ca) in ed.type_params.iter().zip(args.iter()) {
                 sub_env.insert(tp, ca.clone());
             }
+            let prev_inst_span = self.inst_span.replace(span);
             let variants = ed
                 .variants
                 .iter()
@@ -419,6 +454,7 @@ impl<'a> Mono<'a> {
                     span: v.span,
                 })
                 .collect();
+            self.inst_span = prev_inst_span;
             self.out.enums.push(EnumDecl {
                 is_pub: ed.is_pub,
                 name: mangled,
