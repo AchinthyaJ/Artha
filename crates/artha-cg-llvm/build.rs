@@ -22,10 +22,15 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ARTHA_LLVM_STATIC");
     println!("cargo:rerun-if-env-changed=ARTHA_LLVM_CONFIG");
     println!("cargo:rerun-if-env-changed=ARTHA_STATIC_LIBSTDCPP");
+    println!("cargo:rerun-if-env-changed=ARTHA_LLVM_STATIC_SYSTEM_LIBS");
 
     let llvm_config = env::var("ARTHA_LLVM_CONFIG").unwrap_or_else(|_| "llvm-config".to_owned());
     let want_static = matches!(
         env::var("ARTHA_LLVM_STATIC").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    );
+    let static_sys_libs = matches!(
+        env::var("ARTHA_LLVM_STATIC_SYSTEM_LIBS").as_deref(),
         Ok("1") | Ok("true") | Ok("yes")
     );
 
@@ -58,7 +63,27 @@ fn main() {
             env::var("ARTHA_STATIC_LIBSTDCPP").as_deref(),
             Ok("1") | Ok("true") | Ok("yes")
         );
+        let search_dirs = [
+            lib_dir.as_str(),
+            "/usr/lib/x86_64-linux-gnu",
+            "/lib/x86_64-linux-gnu",
+            "/usr/lib",
+            "/lib",
+        ];
+        let is_glibc = |name: &str| {
+            matches!(
+                name,
+                "c" | "m" | "dl" | "pthread" | "rt" | "util" | "anl" | "resolv"
+            )
+        };
+        let has_static_archive = |name: &str| -> bool {
+            let fname = format!("lib{name}.a");
+            search_dirs
+                .iter()
+                .any(|d| std::path::Path::new(d).join(&fname).is_file())
+        };
         let mut saw_stdcpp = false;
+        let mut extra_static_deps: Vec<&str> = Vec::new();
         for tok in sys_libs.split_whitespace() {
             if let Some(dir) = tok.strip_prefix("-L") {
                 println!("cargo:rustc-link-search=native={dir}");
@@ -69,6 +94,12 @@ fn main() {
                         println!("cargo:rustc-link-lib=static=stdc++");
                     } else {
                         println!("cargo:rustc-link-lib=dylib=stdc++");
+                    }
+                } else if static_sys_libs && !is_glibc(name) && has_static_archive(name) {
+                    println!("cargo:rustc-link-lib=static={name}");
+                    if name == "xml2" {
+                        // Static libxml2 on Debian/Ubuntu depends on icu, lzma, z.
+                        extra_static_deps.extend(["icuuc", "icudata", "lzma", "z"]);
                     }
                 } else {
                     println!("cargo:rustc-link-lib={name}");
@@ -87,6 +118,11 @@ fn main() {
                     }
                     println!("cargo:rustc-link-lib=static={stem}");
                 }
+            }
+        }
+        for dep in extra_static_deps {
+            if has_static_archive(dep) {
+                println!("cargo:rustc-link-lib=static={dep}");
             }
         }
         if !saw_stdcpp {
