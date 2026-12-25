@@ -328,13 +328,24 @@ impl<'a> Mono<'a> {
         }
     }
 
+    fn type_uses_env(&self, tid: TypeAstId, env: &HashMap<Symbol, CanonTy>) -> bool {
+        if env.is_empty() {
+            return false;
+        }
+        match &self.src.types[tid.0 as usize].kind {
+            TypeAstKind::Named(sym) => env.contains_key(sym),
+            TypeAstKind::GenericApp { args, .. } => args.iter().any(|&a| self.type_uses_env(a, env)),
+            TypeAstKind::Array { elem, .. }
+            | TypeAstKind::GrowArray { elem }
+            | TypeAstKind::Slice { elem, .. }
+            | TypeAstKind::RawPtr { inner: elem, .. } => self.type_uses_env(*elem, env),
+            TypeAstKind::Unit | TypeAstKind::Never | TypeAstKind::Error => false,
+        }
+    }
+
     fn rewrite_type(&mut self, tid: TypeAstId, env: &HashMap<Symbol, CanonTy>, depth: u32) -> TypeAstId {
         let orig_span = self.src.types[tid.0 as usize].span;
-        let is_subst = matches!(
-            self.src.types[tid.0 as usize].kind,
-            TypeAstKind::Named(sym) if env.contains_key(&sym)
-        );
-        let span = if is_subst {
+        let span = if self.type_uses_env(tid, env) {
             self.inst_span.unwrap_or(orig_span)
         } else {
             orig_span
@@ -398,7 +409,6 @@ impl<'a> Mono<'a> {
                 .iter()
                 .map(|fd| self.rewrite_fn(fd, fd.name, &sub_env, depth + 1))
                 .collect();
-            self.inst_span = prev_inst_span;
             self.out.structs.push(StructDecl {
                 is_pub: sd.is_pub,
                 repr: sd.repr,
@@ -410,6 +420,7 @@ impl<'a> Mono<'a> {
                 span: sd.span,
             });
             self.instantiate_impls(name, mangled, args, depth + 1);
+            self.inst_span = prev_inst_span;
             if self.interner.get(name) == "$Grow" {
                 for helper in ["$empty", "$length", "$get", "$set", "$push"] {
                     if let Some(hsym) = self.interner.lookup(helper) {
@@ -454,7 +465,6 @@ impl<'a> Mono<'a> {
                     span: v.span,
                 })
                 .collect();
-            self.inst_span = prev_inst_span;
             self.out.enums.push(EnumDecl {
                 is_pub: ed.is_pub,
                 name: mangled,
@@ -463,6 +473,7 @@ impl<'a> Mono<'a> {
                 span: ed.span,
             });
             self.instantiate_impls(name, mangled, args, depth + 1);
+            self.inst_span = prev_inst_span;
             if self.interner.get(name) == "$Grow" {
                 for helper in ["$empty", "$length", "$get", "$set", "$push"] {
                     if let Some(hsym) = self.interner.lookup(helper) {
@@ -560,7 +571,9 @@ impl<'a> Mono<'a> {
         for (&tp, ca) in fd.type_params.iter().zip(args.iter()) {
             sub_env.insert(tp, ca.clone());
         }
+        let prev_inst_span = self.inst_span.replace(span);
         let concrete = self.rewrite_fn(&fd, mangled, &sub_env, depth + 1);
+        self.inst_span = prev_inst_span;
         self.out.fns.push(concrete);
         mangled
     }

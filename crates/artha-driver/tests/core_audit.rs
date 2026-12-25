@@ -198,6 +198,8 @@ fn char_and_float_formatting_and_strict_parsing() {
 #[test]
 fn const_folding_type_aliases_with_generics_and_interp_escapes() {
     let src = r#"import artha.core.option
+import artha.alloc.box
+import artha.alloc.vec
 
 type Score = i32
 const Score BONUS = 10
@@ -214,9 +216,12 @@ fn char echo_char(char c):
 
 fn int main():
     Option[Score] o = Option::[Score].Some(BONUS)
+    Box[Score] b = Box::[Score].new(26)
+    Vec[Score] v = Vec::[Score].new()
+    v.push(b.get())
     match(o):
-        case Option.Some(v):
-            output(v)
+        case Option.Some(x):
+            output(x, v.len)
         case Option.None:
             output(0)
     output(NEG_DIV, NEG_REM, NEG_SHR)
@@ -229,7 +234,7 @@ fn int main():
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "10\n-3 -1 -4\nfalse true true true\nA 10\nv=}\n"
+        "10 1\n-3 -1 -4\nfalse true true true\nA 10\nv=}\n"
     );
 }
 
