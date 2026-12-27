@@ -6,6 +6,7 @@
 
 pub mod layout;
 pub mod mono;
+mod modules;
 mod prelude;
 
 use artha_syntax::ast::*;
@@ -130,7 +131,6 @@ pub struct TypeInterner {
     map: HashMap<TypeKind, TypeId>,
     string: Option<TypeId>,
     grow_arrays: HashMap<TypeId, (TypeId, String)>,
-    type_aliases: HashMap<Symbol, (FileId, bool, TypeId)>,
 }
 
 impl TypeInterner {
@@ -159,7 +159,6 @@ impl TypeInterner {
             map: HashMap::new(),
             string: None,
             grow_arrays: HashMap::new(),
-            type_aliases: HashMap::new(),
         };
         let copy = TypeFlags(TypeFlags::IS_COPY);
         let zst_copy = TypeFlags(TypeFlags::IS_COPY | TypeFlags::IS_ZST);
@@ -623,20 +622,26 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
     let ast = &mono.ast;
     let enum_base_names = &mono.enum_base_names;
     let mut types = TypeInterner::new();
-    let mut struct_map: HashMap<Symbol, StructId> = HashMap::new();
+    let mut mod_env = modules::ModuleEnv::from_ast(ast);
     let mut structs: Vec<StructDef> = Vec::with_capacity(ast.structs.len());
 
-    // Pass 1a: register struct & enum names (forward references allowed).
-    let mut enum_map: HashMap<Symbol, EnumId> = HashMap::new();
+    // Pass 1a: register struct & enum names isolated per defining module (FileId).
     let mut enums: Vec<EnumDef> = Vec::with_capacity(ast.enums.len());
     for (idx, ed) in ast.enums.iter().enumerate() {
         let eid = EnumId(idx as u32);
-        if enum_map.contains_key(&ed.name) || struct_map.contains_key(&ed.name) {
+        let key = (ed.span.file, ed.name);
+        if mod_env.local_enums.contains_key(&key) || mod_env.local_structs.contains_key(&key) {
             diags.error("E0428", format!("duplicate type definition '{}'", interner.get(ed.name)), ed.span);
             continue;
         }
         let ty_id = types.intern(TypeKind::Enum(eid));
-        enum_map.insert(ed.name, eid);
+        mod_env.local_enums.insert(key, eid);
+        if ed.is_pub {
+            mod_env.pub_enums.insert(key, eid);
+        }
+        if mono.mono_types.contains(&ed.name) {
+            mod_env.mono_enums.insert(ed.name, eid);
+        }
         enums.push(EnumDef {
             id: eid,
             is_pub: ed.is_pub,
@@ -653,7 +658,8 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
     let mut prelude_files: HashSet<FileId> = HashSet::new();
     for (idx, sd) in ast.structs.iter().enumerate() {
         let sid = StructId(idx as u32);
-        if struct_map.contains_key(&sd.name) || enum_map.contains_key(&sd.name) {
+        let key = (sd.span.file, sd.name);
+        if mod_env.local_structs.contains_key(&key) || mod_env.local_enums.contains_key(&key) {
             diags.error("E0428", format!("duplicate struct definition '{}'", interner.get(sd.name)), sd.span);
             continue;
         }
@@ -662,10 +668,18 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
         if sname == "$Str" {
             types.string = Some(ty_id);
             prelude_files.insert(sd.span.file);
+            mod_env.add_prelude_file(sd.span.file);
         } else if sname.starts_with("$Grow__") {
             prelude_files.insert(sd.span.file);
+            mod_env.add_prelude_file(sd.span.file);
         }
-        struct_map.insert(sd.name, sid);
+        mod_env.local_structs.insert(key, sid);
+        if sd.is_pub {
+            mod_env.pub_structs.insert(key, sid);
+        }
+        if mono.mono_types.contains(&sd.name) {
+            mod_env.mono_structs.insert(sd.name, sid);
+        }
         structs.push(StructDef {
             id: sid,
             is_pub: sd.is_pub,
@@ -680,35 +694,39 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
         });
     }
 
-    // Pass 1a.5: resolve `type Name = Target` aliases (supporting chains, detecting cycles E0391).
-    let alias_decls: HashMap<Symbol, &TypeAliasDecl> = ast.type_aliases.iter().map(|ta| (ta.name, ta)).collect();
-    let mut alias_color: HashMap<Symbol, u8> = HashMap::new();
+    // Pass 1a.5: resolve `type Name = Target` aliases per module (supporting chains, detecting cycles E0391).
+    let alias_decls: HashMap<(FileId, Symbol), &TypeAliasDecl> = ast
+        .type_aliases
+        .iter()
+        .map(|ta| ((ta.span.file, ta.name), ta))
+        .collect();
+    let mut alias_color: HashMap<(FileId, Symbol), u8> = HashMap::new();
     for ta in &ast.type_aliases {
-        if alias_color.get(&ta.name).copied().unwrap_or(0) == 0 {
+        let key = (ta.span.file, ta.name);
+        if alias_color.get(&key).copied().unwrap_or(0) == 0 {
             resolve_type_alias_rec(
+                ta.span.file,
                 ta.name,
                 ast,
                 &alias_decls,
                 &mut alias_color,
                 interner,
                 &mut types,
-                &struct_map,
-                &enum_map,
+                &mut mod_env,
                 diags,
             );
         }
     }
 
-    // Pass 1a.6: evaluate top-level `const` declarations.
-    let mut top_consts: HashMap<Symbol, (FileId, bool, TypeId, ConstVal)> = HashMap::new();
+    // Pass 1a.6: evaluate top-level `const` declarations isolated per module.
     for cd in &ast.consts {
         let mut cty = cd.ty.map(|tid| {
-            resolve_type_ast(ast, tid, interner, &mut types, &struct_map, &enum_map, diags)
+            resolve_type_ast(ast, tid, interner, &mut types, &mod_env, diags)
         });
         if let (Some(base), Some(ov)) = (cty, cd.width_override) {
             cty = Some(apply_width_override(&types, interner, diags, base, ov, cd.span));
         }
-        if let Some((vty, cval)) = eval_const_expr(ast, cd.init, cty, &types, &top_consts, interner, diags) {
+        if let Some((vty, cval)) = eval_const_expr(ast, cd.init, cty, &types, &mod_env, interner, diags) {
             let final_ty = cty.unwrap_or(vty);
             if final_ty != vty && final_ty != TypeInterner::ERROR && vty != TypeInterner::ERROR {
                 diags.error(
@@ -717,7 +735,15 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
                     cd.span,
                 );
             }
-            top_consts.insert(cd.name, (cd.span.file, cd.is_pub, final_ty, cval));
+            let key = (cd.span.file, cd.name);
+            if mod_env.local_consts.contains_key(&key) {
+                diags.error("E0428", format!("duplicate const definition '{}'", interner.get(cd.name)), cd.span);
+            } else {
+                mod_env.local_consts.insert(key, (final_ty, cval.clone()));
+                if cd.is_pub {
+                    mod_env.pub_consts.insert(key, (final_ty, cval));
+                }
+            }
         } else {
             diags.error(
                 "E0080",
@@ -736,7 +762,7 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
 
     // Pass 1b: resolve struct fields & enum variant payloads (enforcing ADR-006 E0410!).
     for (idx, sd) in ast.structs.iter().enumerate() {
-        let Some(&sid) = struct_map.get(&sd.name) else { continue };
+        let Some(&sid) = mod_env.local_structs.get(&(sd.span.file, sd.name)) else { continue };
         if sid.0 as usize != idx { continue; }
         for &iface in &sd.interfaces {
             diags.error(
@@ -755,7 +781,7 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
                 diags.error("E0124", format!("duplicate field '{}' in struct '{}'", interner.get(fd.name), interner.get(sd.name)), fd.span);
                 continue;
             }
-            let mut fty = resolve_type_ast(ast, fd.ty, interner, &mut types, &struct_map, &enum_map, diags);
+            let mut fty = resolve_type_ast(ast, fd.ty, interner, &mut types, &mod_env, diags);
             if let Some(ov) = fd.width_override {
                 fty = apply_width_override(&types, interner, diags, fty, ov, fd.span);
             }
@@ -780,7 +806,7 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
     }
 
     for (idx, ed) in ast.enums.iter().enumerate() {
-        let Some(&eid) = enum_map.get(&ed.name) else { continue };
+        let Some(&eid) = mod_env.local_enums.get(&(ed.span.file, ed.name)) else { continue };
         if eid.0 as usize != idx { continue; }
         let mut seen = HashSet::new();
         let mut variants = Vec::with_capacity(ed.variants.len());
@@ -791,7 +817,7 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
             }
             let mut vfields = Vec::with_capacity(vd.fields.len());
             for &ft in &vd.fields {
-                let fty = resolve_type_ast(ast, ft, interner, &mut types, &struct_map, &enum_map, diags);
+                let fty = resolve_type_ast(ast, ft, interner, &mut types, &mod_env, diags);
                 if types.flags(fty).has(TypeFlags::IS_NON_ESCAPING) {
                     diags.error(
                         "E0410",
@@ -823,8 +849,6 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
     let mut layouts = LayoutCache::new();
 
     // Pass 1d: collect free functions, extern "C" signatures, and `impl` methods (including `Drop`).
-    let mut fn_map: HashMap<Symbol, FnSig> = HashMap::new();
-    let mut extern_files: HashMap<Symbol, HashSet<FileId>> = HashMap::new();
     let mut struct_methods: HashMap<(StructId, Symbol), FnSig> = HashMap::new();
     let mut enum_methods: HashMap<(EnumId, Symbol), FnSig> = HashMap::new();
     let mut entry_fn = None;
@@ -838,23 +862,28 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
                 ParamPass::Inout => ParamMode::Inout,
                 ParamPass::Sink => ParamMode::Sink,
             };
-            let ty = resolve_type_ast(ast, p.ty, interner, &mut types, &struct_map, &enum_map, diags);
+            let ty = resolve_type_ast(ast, p.ty, interner, &mut types, &mod_env, diags);
             params.push((mode, ty));
         }
         let ret = match decl.ret {
-            Some(r) => resolve_type_ast(ast, r, interner, &mut types, &struct_map, &enum_map, diags),
+            Some(r) => resolve_type_ast(ast, r, interner, &mut types, &mod_env, diags),
             None => TypeInterner::UNIT,
         };
-        if let Some(existing) = fn_map.get(&decl.name) {
-            if existing.is_extern_c && decl.is_extern_c && existing.params == params && existing.ret == ret {
-                extern_files.entry(decl.name).or_default().insert(decl.span.file);
+        if decl.is_extern_c {
+            if let Some(existing) = mod_env.extern_fns.get(&decl.name) {
+                if existing.params == params && existing.ret == ret {
+                    mod_env.extern_files.entry(decl.name).or_default().insert(decl.span.file);
+                    continue;
+                }
+                diags.error("E0428", format!("conflicting extern \"C\" declaration '{}'", interner.get(decl.name)), decl.span);
                 continue;
             }
+            mod_env.extern_files.entry(decl.name).or_default().insert(decl.span.file);
+        }
+        let key = (decl.span.file, decl.name);
+        if mod_env.local_fns.contains_key(&key) {
             diags.error("E0428", format!("duplicate function definition '{}'", interner.get(decl.name)), decl.span);
             continue;
-        }
-        if decl.is_extern_c {
-            extern_files.entry(decl.name).or_default().insert(decl.span.file);
         }
         let id = FuncId(all_decls.len() as u32);
         if decl.is_extern_c || decl.no_mangle {
@@ -866,23 +895,33 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
         let fname = interner.get(decl.name).to_owned();
         if fname == "$input" {
             prelude_files.insert(decl.span.file);
+            mod_env.add_prelude_file(decl.span.file);
         }
         if fname == "main" {
             entry_fn = Some(id);
         }
-        fn_map.insert(decl.name, FnSig { id, is_pub: decl.is_pub, file: decl.span.file, is_extern_c: decl.is_extern_c, params, ret });
+        let sig = FnSig { id, is_pub: decl.is_pub, file: decl.span.file, is_extern_c: decl.is_extern_c, params, ret };
+        mod_env.local_fns.insert(key, sig.clone());
+        if decl.is_pub {
+            mod_env.pub_fns.insert(key, sig.clone());
+        }
+        if decl.is_extern_c {
+            mod_env.extern_fns.insert(decl.name, sig);
+        }
         all_decls.push((fname, decl, None));
     }
 
     for imp in &ast.impls {
         let tname = interner.get(imp.target);
-        let (sid_opt, eid_opt, target_ty) = if let Some(&sid) = struct_map.get(&imp.target) {
-            (Some(sid), None, structs[sid.0 as usize].ty_id)
-        } else if let Some(&eid) = enum_map.get(&imp.target) {
-            (None, Some(eid), enums[eid.0 as usize].ty_id)
-        } else {
-            diags.error("E0412", format!("cannot `impl` unknown type '{tname}'"), imp.span);
-            continue;
+        let (sid_opt, eid_opt, target_ty) = match mod_env.lookup_struct(imp.span.file, imp.target) {
+            modules::Lookup::Found(sid) => (Some(sid), None, structs[sid.0 as usize].ty_id),
+            _ => match mod_env.lookup_enum(imp.span.file, imp.target) {
+                modules::Lookup::Found(eid) => (None, Some(eid), enums[eid.0 as usize].ty_id),
+                _ => {
+                    diags.error("E0412", format!("cannot `impl` unknown type '{tname}'"), imp.span);
+                    continue;
+                }
+            },
         };
         for mdecl in &imp.methods {
             let mname = interner.get(mdecl.name);
@@ -895,11 +934,11 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
                     ParamPass::Inout => ParamMode::Inout,
                     ParamPass::Sink => ParamMode::Sink,
                 };
-                let ty = resolve_type_ast(ast, p.ty, interner, &mut types, &struct_map, &enum_map, diags);
+                let ty = resolve_type_ast(ast, p.ty, interner, &mut types, &mod_env, diags);
                 params.push((mode, ty));
             }
             let ret = match mdecl.ret {
-                Some(r) => resolve_type_ast(ast, r, interner, &mut types, &struct_map, &enum_map, diags),
+                Some(r) => resolve_type_ast(ast, r, interner, &mut types, &mod_env, diags),
                 None => TypeInterner::UNIT,
             };
             if mname == "drop" {
@@ -936,7 +975,7 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
     // ADR-017 §10: methods declared directly inside `struct Name:` (not only via a
     // separate `impl Name:` block). Same signature-collection logic as above.
     for sd in &ast.structs {
-        let Some(&sid) = struct_map.get(&sd.name) else { continue };
+        let Some(&sid) = mod_env.local_structs.get(&(sd.span.file, sd.name)) else { continue };
         let tname = interner.get(sd.name);
         let target_ty = structs[sid.0 as usize].ty_id;
         for mdecl in &sd.methods {
@@ -950,11 +989,11 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
                     ParamPass::Inout => ParamMode::Inout,
                     ParamPass::Sink => ParamMode::Sink,
                 };
-                let ty = resolve_type_ast(ast, p.ty, interner, &mut types, &struct_map, &enum_map, diags);
+                let ty = resolve_type_ast(ast, p.ty, interner, &mut types, &mod_env, diags);
                 params.push((mode, ty));
             }
             let ret = match mdecl.ret {
-                Some(r) => resolve_type_ast(ast, r, interner, &mut types, &struct_map, &enum_map, diags),
+                Some(r) => resolve_type_ast(ast, r, interner, &mut types, &mod_env, diags),
                 None => TypeInterner::UNIT,
             };
             if mname == "drop" {
@@ -1057,12 +1096,30 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
     // now generate automatic element drop glue in `artha-ir`. Fixed arrays of
     // owning elements remain gated at construction sites (E0099).
 
-    // Pass 2: topological return-type inference + typecheck + HIR lower + MVS checks.
-    let mut module_aliases: HashMap<(FileId, Symbol), FileId> = HashMap::new();
-    for &(src_file, alias_sym, target_file) in &ast.module_aliases {
-        module_aliases.insert((src_file, alias_sym), target_file);
+    // Validate selective imports eagerly (`E0603` private / `E0432` unresolved).
+    mod_env.validate_selective_imports(ast, interner, diags);
+
+    // Deterministically mangle LLVM symbol names when multiple modules define
+    // non-extern, non-no_mangle, non-main functions or methods sharing the same name.
+    {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for (fname, decl, _) in &all_decls {
+            if !decl.is_extern_c && !decl.no_mangle && fname != "main" {
+                *counts.entry(fname.clone()).or_insert(0) += 1;
+            }
+        }
+        for (fname, decl, _) in &mut all_decls {
+            if !decl.is_extern_c
+                && !decl.no_mangle
+                && fname != "main"
+                && counts.get(fname).copied().unwrap_or(0) > 1
+            {
+                *fname = format!("__artha_m{}_{}", decl.span.file.0, fname);
+            }
+        }
     }
 
+    // Pass 2: topological return-type inference + typecheck + HIR lower + MVS checks.
     let n_fns = all_decls.len();
     let mut needs_ret_infer = vec![false; n_fns];
     let mut call_adj: Vec<Vec<usize>> = vec![Vec::new(); n_fns];
@@ -1078,7 +1135,7 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
             let mut callees = Vec::new();
             collect_block_calls(ast, bid, &mut callees);
             for csym in callees {
-                if let Some(sig) = fn_map.get(&csym) {
+                if let modules::Lookup::Found(sig) = mod_env.lookup_fn(decl.span.file, csym) {
                     call_adj[idx].push(sig.id.0 as usize);
                 }
             }
@@ -1136,7 +1193,7 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
                 _ => None,
             }
         } else {
-            fn_map.get(&decl.name).cloned()
+            mod_env.local_fns.get(&(decl.span.file, decl.name)).cloned()
         };
         let Some(mut sig) = sig else { continue; };
         let infer_ret = needs_ret_infer[idx];
@@ -1146,19 +1203,14 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
             types: &mut types,
             structs: &structs,
             enums: &enums,
-            struct_map: &struct_map,
-            enum_map: &enum_map,
+            mod_env: &mod_env,
             enum_base_names,
-            top_consts: &top_consts,
-            module_aliases: &module_aliases,
-            fns: &fn_map,
             struct_methods: &struct_methods,
             enum_methods: &enum_methods,
             layouts: &mut layouts,
             diags,
             file: decl.span.file,
             prelude_files: &prelude_files,
-            extern_files: &extern_files,
             ret_ty: sig.ret,
             infer_ret,
             inferred_ret: None,
@@ -1234,8 +1286,16 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
                     }
                     _ => {}
                 }
-            } else if let Some(entry) = fn_map.get_mut(&decl.name) {
-                entry.ret = sig.ret;
+            } else {
+                let key = (decl.span.file, decl.name);
+                if let Some(entry) = mod_env.local_fns.get_mut(&key) {
+                    entry.ret = sig.ret;
+                }
+                if decl.is_pub {
+                    if let Some(entry) = mod_env.pub_fns.get_mut(&key) {
+                        entry.ret = sig.ret;
+                    }
+                }
             }
         }
 
@@ -1427,8 +1487,7 @@ fn resolve_type_ast(
     id: TypeAstId,
     interner: &Interner,
     types: &mut TypeInterner,
-    struct_map: &HashMap<Symbol, StructId>,
-    enum_map: &HashMap<Symbol, EnumId>,
+    mod_env: &modules::ModuleEnv,
     diags: &mut DiagSink,
 ) -> TypeId {
     let t = &ast.types[id.0 as usize];
@@ -1439,27 +1498,54 @@ fn resolve_type_ast(
         TypeAstKind::Named(sym) => {
             let name = interner.get(sym);
             if let Some(ty) = types.by_name(name) {
-                ty
-            } else if let Some(&(def_file, is_pub, ty)) = types.type_aliases.get(&sym) {
-                if def_file != t.span.file && !is_pub {
+                return ty;
+            }
+            match mod_env.lookup_alias(t.span.file, sym) {
+                modules::Lookup::Found(ty) => return ty,
+                modules::Lookup::Private(_) => {
                     diags.error("E0603", format!("type alias '{name}' is private"), t.span);
+                    return TypeInterner::ERROR;
                 }
-                ty
-            } else if let Some(&sid) = struct_map.get(&sym) {
-                types.intern(TypeKind::Struct(sid))
-            } else if let Some(&eid) = enum_map.get(&sym) {
-                types.intern(TypeKind::Enum(eid))
-            } else {
-                diags.error("E0412", format!("unknown type '{name}'"), t.span);
-                TypeInterner::ERROR
+                modules::Lookup::Ambiguous(_) => {
+                    diags.error("E0659", format!("ambiguous type alias '{name}': imported from multiple modules"), t.span);
+                    return TypeInterner::ERROR;
+                }
+                modules::Lookup::Missing => {}
+            }
+            match mod_env.lookup_struct(t.span.file, sym) {
+                modules::Lookup::Found(sid) => return types.intern(TypeKind::Struct(sid)),
+                modules::Lookup::Private(_) => {
+                    diags.error("E0603", format!("struct '{name}' is private"), t.span);
+                    return TypeInterner::ERROR;
+                }
+                modules::Lookup::Ambiguous(_) => {
+                    diags.error("E0659", format!("ambiguous struct '{name}': imported from multiple modules"), t.span);
+                    return TypeInterner::ERROR;
+                }
+                modules::Lookup::Missing => {}
+            }
+            match mod_env.lookup_enum(t.span.file, sym) {
+                modules::Lookup::Found(eid) => types.intern(TypeKind::Enum(eid)),
+                modules::Lookup::Private(_) => {
+                    diags.error("E0603", format!("enum '{name}' is private"), t.span);
+                    TypeInterner::ERROR
+                }
+                modules::Lookup::Ambiguous(_) => {
+                    diags.error("E0659", format!("ambiguous enum '{name}': imported from multiple modules"), t.span);
+                    TypeInterner::ERROR
+                }
+                modules::Lookup::Missing => {
+                    diags.error("E0412", format!("unknown type '{name}'"), t.span);
+                    TypeInterner::ERROR
+                }
             }
         }
         TypeAstKind::RawPtr { mutable, inner } => {
-            let inner_ty = resolve_type_ast(ast, inner, interner, types, struct_map, enum_map, diags);
+            let inner_ty = resolve_type_ast(ast, inner, interner, types, mod_env, diags);
             types.intern(TypeKind::RawPtr { mutable, inner: inner_ty })
         }
         TypeAstKind::Array { elem, len } => {
-            let elem_ty = resolve_type_ast(ast, elem, interner, types, struct_map, enum_map, diags);
+            let elem_ty = resolve_type_ast(ast, elem, interner, types, mod_env, diags);
             if types.flags(elem_ty).has(TypeFlags::IS_NON_ESCAPING) {
                 diags.error(
                     "E0410",
@@ -1470,11 +1556,11 @@ fn resolve_type_ast(
             types.intern(TypeKind::Array { elem: elem_ty, len })
         }
         TypeAstKind::Slice { elem, mutable } => {
-            let elem_ty = resolve_type_ast(ast, elem, interner, types, struct_map, enum_map, diags);
+            let elem_ty = resolve_type_ast(ast, elem, interner, types, mod_env, diags);
             types.intern(TypeKind::Slice { elem: elem_ty, mutable })
         }
         TypeAstKind::GrowArray { elem } => {
-            let _ = resolve_type_ast(ast, elem, interner, types, struct_map, enum_map, diags);
+            let _ = resolve_type_ast(ast, elem, interner, types, mod_env, diags);
             diags.error("E0412", "growable array type was not monomorphized", t.span);
             TypeInterner::ERROR
         }
@@ -1559,19 +1645,14 @@ struct FnChecker<'a> {
     types: &'a mut TypeInterner,
     structs: &'a [StructDef],
     enums: &'a [EnumDef],
-    struct_map: &'a HashMap<Symbol, StructId>,
-    enum_map: &'a HashMap<Symbol, EnumId>,
+    mod_env: &'a modules::ModuleEnv,
     enum_base_names: &'a HashMap<Symbol, Symbol>,
-    top_consts: &'a HashMap<Symbol, (FileId, bool, TypeId, ConstVal)>,
-    module_aliases: &'a HashMap<(FileId, Symbol), FileId>,
-    fns: &'a HashMap<Symbol, FnSig>,
     struct_methods: &'a HashMap<(StructId, Symbol), FnSig>,
     enum_methods: &'a HashMap<(EnumId, Symbol), FnSig>,
     layouts: &'a mut LayoutCache,
     diags: &'a mut DiagSink,
     file: FileId,
     prelude_files: &'a HashSet<FileId>,
-    extern_files: &'a HashMap<Symbol, HashSet<FileId>>,
     ret_ty: TypeId,
     infer_ret: bool,
     inferred_ret: Option<TypeId>,
@@ -1634,7 +1715,7 @@ impl<'a> FnChecker<'a> {
                 StmtKind::VarDecl { is_const, ty, name, width_override, init } => {
                     let mutable = !*is_const;
                     let mut ann_ty = ty.map(|tid| {
-                        resolve_type_ast(self.ast, tid, self.interner, self.types, self.struct_map, self.enum_map, self.diags)
+                        resolve_type_ast(self.ast, tid, self.interner, self.types, self.mod_env, self.diags)
                     });
                     if let (Some(base), Some(ov)) = (ann_ty, width_override) {
                         ann_ty = Some(apply_width_override(self.types, self.interner, self.diags, base, *ov, st.span));
@@ -1897,7 +1978,7 @@ impl<'a> FnChecker<'a> {
                 }
                 StmtKind::Const { name, ty, init } => {
                     let ann_ty = ty.map(|tid| {
-                        resolve_type_ast(self.ast, tid, self.interner, self.types, self.struct_map, self.enum_map, self.diags)
+                        resolve_type_ast(self.ast, tid, self.interner, self.types, self.mod_env, self.diags)
                     });
                     let init_hir = self.check_expr(*init, ann_ty);
                     let final_ty = ann_ty.unwrap_or(init_hir.ty);
@@ -1929,7 +2010,7 @@ impl<'a> FnChecker<'a> {
                         && (ty.is_some() || self.lookup_local(*target).is_none())
                     {
                         let ann_ty = ty.map(|tid| {
-                            resolve_type_ast(self.ast, tid, self.interner, self.types, self.struct_map, self.enum_map, self.diags)
+                            resolve_type_ast(self.ast, tid, self.interner, self.types, self.mod_env, self.diags)
                         });
                         let init_hir = self.check_expr(*value, ann_ty);
                         let final_ty = ann_ty.unwrap_or(init_hir.ty);
@@ -2631,10 +2712,16 @@ impl<'a> FnChecker<'a> {
                         span: sp,
                     };
                 }
-                if let Some(&(def_file, is_pub, cty, ref cval)) = self.top_consts.get(sym) {
-                    let cname = self.interner.get(*sym).to_owned();
-                    self.check_visible(is_pub, def_file, "const", &cname, sp);
-                    return const_val_to_hir(cval, cty, sp);
+                match self.mod_env.lookup_const(self.file, *sym) {
+                    modules::Lookup::Found((cty, cval)) => {
+                        return const_val_to_hir(&cval, cty, sp);
+                    }
+                    res @ (modules::Lookup::Private(_) | modules::Lookup::Ambiguous(_)) => {
+                        let cname = self.interner.get(*sym).to_owned();
+                        modules::report_lookup_err(self.diags, "const", &cname, sp, &res);
+                        return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                    }
+                    modules::Lookup::Missing => {}
                 }
                 self.diags.error(
                     "E0425",
@@ -2656,17 +2743,28 @@ impl<'a> FnChecker<'a> {
                 HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp }
             }
             ExprKind::StructLit { name, fields, .. } => {
-                let Some(&sid) = self.struct_map.get(name) else {
-                    self.diags.error(
-                        "E0422",
-                        format!("unknown struct '{}'", self.interner.get(*name)),
-                        sp,
-                    );
-                    return HirExpr {
-                        kind: HirExprKind::Error,
-                        ty: TypeInterner::ERROR,
-                        span: sp,
-                    };
+                let sid = match self.mod_env.lookup_struct(self.file, *name) {
+                    modules::Lookup::Found(sid) => sid,
+                    modules::Lookup::Private(_) => {
+                        self.diags.error("E0603", format!("struct '{}' is private", self.interner.get(*name)), sp);
+                        return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                    }
+                    modules::Lookup::Ambiguous(_) => {
+                        self.diags.error("E0659", format!("ambiguous struct '{}': imported from multiple modules", self.interner.get(*name)), sp);
+                        return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                    }
+                    modules::Lookup::Missing => {
+                        self.diags.error(
+                            "E0422",
+                            format!("unknown struct '{}'", self.interner.get(*name)),
+                            sp,
+                        );
+                        return HirExpr {
+                            kind: HirExprKind::Error,
+                            ty: TypeInterner::ERROR,
+                            span: sp,
+                        };
+                    }
                 };
                 self.check_expr_struct_lit_fields(sid, fields, sp)
             }
@@ -2674,22 +2772,26 @@ impl<'a> FnChecker<'a> {
                 // Unit enum variant syntax: `Enum.Variant`
                 if let ExprKind::Ident(ename) = self.ast.exprs[base.0 as usize].kind {
                     if self.lookup_local(ename).is_none() {
-                        if let Some(&target_file) = self.module_aliases.get(&(self.file, ename)) {
-                            if let Some(&(def_file, is_pub, cty, ref cval)) = self.top_consts.get(field) {
-                                if def_file == target_file {
-                                    let cname = self.interner.get(*field).to_owned();
-                                    self.check_visible(is_pub, def_file, "const", &cname, sp);
-                                    return const_val_to_hir(cval, cty, sp);
+                        if let Some(&target_file) = self.mod_env.aliases.get(&(self.file, ename)) {
+                            let cname = self.interner.get(*field).to_owned();
+                            match self.mod_env.lookup_alias_const(target_file, *field) {
+                                modules::Lookup::Found((cty, cval)) => {
+                                    return const_val_to_hir(&cval, cty, sp);
+                                }
+                                modules::Lookup::Private(_) => {
+                                    self.diags.error("E0603", format!("const '{cname}' is private"), sp);
+                                }
+                                _ => {
+                                    self.diags.error(
+                                        "E0425",
+                                        format!("cannot find '{cname}' in module '{}'", self.interner.get(ename)),
+                                        sp,
+                                    );
                                 }
                             }
-                            self.diags.error(
-                                "E0425",
-                                format!("cannot find '{}' in module '{}'", self.interner.get(*field), self.interner.get(ename)),
-                                sp,
-                            );
                             return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
                         }
-                        if let Some(&eid) = self.enum_map.get(&ename) {
+                        if let modules::Lookup::Found(eid) = self.mod_env.lookup_enum(self.file, ename) {
                             let edef = &self.enums[eid.0 as usize];
                             let (e_pub, e_file, e_name) = (edef.is_pub, edef.file, edef.name_str.clone());
                             if let Some((vidx, vd)) = edef.variants.iter().enumerate().find(|(_, v)| v.name == *field) {
@@ -2942,7 +3044,7 @@ impl<'a> FnChecker<'a> {
             }
             ExprKind::Cast { expr, ty } => {
                 let inner = self.check_expr(*expr, None);
-                let to = resolve_type_ast(self.ast, *ty, self.interner, self.types, self.struct_map, self.enum_map, self.diags);
+                let to = resolve_type_ast(self.ast, *ty, self.interner, self.types, self.mod_env, self.diags);
                 let from_ptr = matches!(self.types.kind(inner.ty), TypeKind::RawPtr { .. });
                 let to_ptr = matches!(self.types.kind(to), TypeKind::RawPtr { .. });
                 let ok = inner.ty == to
@@ -3099,11 +3201,10 @@ impl<'a> FnChecker<'a> {
                 // Static associated function, module alias call (`m.fn(...)`), or payload enum variant.
                 if let ExprKind::Ident(tname) = self.ast.exprs[receiver.0 as usize].kind {
                     if self.lookup_local(tname).is_none() {
-                        if let Some(&target_file) = self.module_aliases.get(&(self.file, tname)) {
+                        if let Some(&target_file) = self.mod_env.aliases.get(&(self.file, tname)) {
                             let mname = self.interner.get(*method).to_owned();
-                            if let Some(sig) = self.fns.get(method).cloned() {
-                                if sig.file == target_file {
-                                    self.check_visible(sig.is_pub, sig.file, "function", &mname, sp);
+                            match self.mod_env.lookup_alias_fn(target_file, *method) {
+                                modules::Lookup::Found(sig) => {
                                     if sig.is_extern_c && !self.in_unsafe {
                                         self.diags.error(
                                             "E0133",
@@ -3113,15 +3214,20 @@ impl<'a> FnChecker<'a> {
                                     }
                                     return self.check_call_with_sig(&sig, args, None, sp, &mname);
                                 }
+                                modules::Lookup::Private(_) => {
+                                    self.diags.error("E0603", format!("function '{mname}' is private"), sp);
+                                }
+                                _ => {
+                                    self.diags.error(
+                                        "E0425",
+                                        format!("cannot find function '{mname}' in module '{}'", self.interner.get(tname)),
+                                        sp,
+                                    );
+                                }
                             }
-                            self.diags.error(
-                                "E0425",
-                                format!("cannot find function '{mname}' in module '{}'", self.interner.get(tname)),
-                                sp,
-                            );
                             return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
                         }
-                        if let Some(&eid) = self.enum_map.get(&tname) {
+                        if let modules::Lookup::Found(eid) = self.mod_env.lookup_enum(self.file, tname) {
                             let edef = &self.enums[eid.0 as usize];
                             let mname = self.interner.get(*method);
                             if let Some((vidx, vd)) = edef.variants.iter().enumerate().find(|(_, v)| v.name_str == mname) {
@@ -3176,7 +3282,7 @@ impl<'a> FnChecker<'a> {
                                 self.check_visible(sig.is_pub, sig.file, "method", mname, sp);
                                 return self.check_call_with_sig(&sig, args, None, sp, &format!("{}.{}", edef.name_str, mname));
                             }
-                        } else if let Some(&sid) = self.struct_map.get(&tname) {
+                        } else if let modules::Lookup::Found(sid) = self.mod_env.lookup_struct(self.file, tname) {
                             if let Some(sig) = self.struct_methods.get(&(sid, *method)).cloned() {
                                 let mn = self.interner.get(*method).to_owned();
                                 self.check_visible(sig.is_pub, sig.file, "method", &mn, sp);
@@ -3416,7 +3522,8 @@ impl<'a> FnChecker<'a> {
             }
             ExprKind::Call { callee, type_args, args } => {
                 let cname = self.interner.get(*callee);
-                if (cname == "needs_drop" || cname == "is_copy") && !self.fns.contains_key(callee) {
+                let has_local_or_imported_fn = self.mod_env.has_fn(self.file, *callee);
+                if (cname == "needs_drop" || cname == "is_copy") && !has_local_or_imported_fn {
                     if type_args.len() != 1 || !args.is_empty() {
                         self.diags.error(
                             "E0107",
@@ -3425,7 +3532,7 @@ impl<'a> FnChecker<'a> {
                         );
                         return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
                     }
-                    let q_ty = resolve_type_ast(self.ast, type_args[0], self.interner, self.types, self.struct_map, self.enum_map, self.diags);
+                    let q_ty = resolve_type_ast(self.ast, type_args[0], self.interner, self.types, self.mod_env, self.diags);
                     let flag = if cname == "needs_drop" { TypeFlags::NEEDS_DROP } else { TypeFlags::IS_COPY };
                     return HirExpr {
                         kind: HirExprKind::BoolLit(self.types.flags(q_ty).has(flag)),
@@ -3433,7 +3540,7 @@ impl<'a> FnChecker<'a> {
                         span: sp,
                     };
                 }
-                if (cname == "drop_in_place" || cname == "ptr_read") && !self.fns.contains_key(callee) {
+                if (cname == "drop_in_place" || cname == "ptr_read") && !has_local_or_imported_fn {
                     if !self.in_unsafe {
                         self.diags.error("E0133", format!("call to `{cname}` requires `unsafe` block"), sp);
                     }
@@ -3445,7 +3552,7 @@ impl<'a> FnChecker<'a> {
                         );
                         return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
                     }
-                    let q_ty = resolve_type_ast(self.ast, type_args[0], self.interner, self.types, self.struct_map, self.enum_map, self.diags);
+                    let q_ty = resolve_type_ast(self.ast, type_args[0], self.interner, self.types, self.mod_env, self.diags);
                     let ptr_e = self.check_expr(args[0].expr, None);
                     match self.types.kind(ptr_e.ty).clone() {
                         TypeKind::RawPtr { mutable, inner } if inner == q_ty => {
@@ -3475,7 +3582,7 @@ impl<'a> FnChecker<'a> {
                         span: sp,
                     };
                 }
-                if (cname == "size_of" || cname == "align_of") && !self.fns.contains_key(callee) {
+                if (cname == "size_of" || cname == "align_of") && !has_local_or_imported_fn {
                     if type_args.len() != 1 || !args.is_empty() {
                         self.diags.error(
                             "E0107",
@@ -3484,25 +3591,25 @@ impl<'a> FnChecker<'a> {
                         );
                         return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
                     }
-                    let q_ty = resolve_type_ast(self.ast, type_args[0], self.interner, self.types, self.struct_map, self.enum_map, self.diags);
+                    let q_ty = resolve_type_ast(self.ast, type_args[0], self.interner, self.types, self.mod_env, self.diags);
                     let lay = self.layouts.layout_of_all(q_ty, self.types, self.structs, self.enums);
                     let val = if cname == "size_of" { lay.size } else { lay.align };
                     return HirExpr { kind: HirExprKind::IntLit(val as u128), ty: TypeInterner::USIZE, span: sp };
                 }
-                if matches!(cname, "input" | "output") && !self.fns.contains_key(callee) {
+                if matches!(cname, "input" | "output") && !has_local_or_imported_fn {
                     if !type_args.is_empty() {
                         self.diags.error("E0107", format!("{cname} does not take type arguments"), sp);
                     }
                     return if cname == "input" { self.input(args, sp) } else { self.output(args, sp) };
                 }
-                if !self.fns.contains_key(callee) && type_args.is_empty() {
+                if !has_local_or_imported_fn && type_args.is_empty() {
                     if let Some(target_ty) = self.types.by_name(cname) {
                         if target_ty != TypeInterner::UNIT {
                             return self.checked_convert(target_ty, cname, args, sp);
                         }
                     }
                 }
-                if (cname == "addr_of" || cname == "addr_of_mut") && !self.fns.contains_key(callee) {
+                if (cname == "addr_of" || cname == "addr_of_mut") && !has_local_or_imported_fn {
                     let want_mut = cname == "addr_of_mut";
                     if args.len() != 1 {
                         self.diags.error("E0061", format!("`{cname}` expects 1 argument, found {}", args.len()), sp);
@@ -3528,22 +3635,22 @@ impl<'a> FnChecker<'a> {
                 }
                 // `Name()` (no fields named) for a struct whose fields all have
                 // defaults is sugar for `Name(...)` with every field defaulted.
-                if args.is_empty() && !self.fns.contains_key(callee) {
-                    if let Some(&sid) = self.struct_map.get(callee) {
+                if args.is_empty() && !has_local_or_imported_fn {
+                    if let modules::Lookup::Found(sid) = self.mod_env.lookup_struct(self.file, *callee) {
                         return self.check_expr_struct_lit_fields(sid, &[], sp);
                     }
                 }
-                let Some(sig) = self.fns.get(callee).cloned() else {
-                    self.diags.error(
-                        "E0425",
-                        format!("cannot find function '{}'", self.interner.get(*callee)),
-                        sp,
-                    );
-                    return HirExpr {
-                        kind: HirExprKind::Error,
-                        ty: TypeInterner::ERROR,
-                        span: sp,
-                    };
+                let sig = match self.mod_env.lookup_fn(self.file, *callee) {
+                    modules::Lookup::Found(sig) => sig,
+                    res => {
+                        let label = self.interner.get(*callee).to_owned();
+                        modules::report_lookup_err(self.diags, "function", &label, sp, &res);
+                        return HirExpr {
+                            kind: HirExprKind::Error,
+                            ty: TypeInterner::ERROR,
+                            span: sp,
+                        };
+                    }
                 };
                 if sig.is_extern_c && !self.in_unsafe {
                     self.diags.error(
@@ -3556,11 +3663,6 @@ impl<'a> FnChecker<'a> {
                     );
                 }
                 let label = self.interner.get(*callee).to_owned();
-                let extern_ok = sig.is_extern_c
-                    && self.extern_files.get(callee).is_some_and(|fs| fs.contains(&self.file));
-                if !extern_ok {
-                    self.check_visible(sig.is_pub, sig.file, "function", &label, sp);
-                }
                 self.check_call_with_sig(&sig, args, None, sp, &label)
             }
             ExprKind::Match { scrutinee, arms } => {
@@ -4642,42 +4744,47 @@ fn int_fits_neg_type(val: u128, kind: &TypeKind) -> bool {
 }
 
 fn resolve_type_alias_rec(
+    file: FileId,
     name: Symbol,
     ast: &Ast,
-    decls: &HashMap<Symbol, &TypeAliasDecl>,
-    color: &mut HashMap<Symbol, u8>,
+    decls: &HashMap<(FileId, Symbol), &TypeAliasDecl>,
+    color: &mut HashMap<(FileId, Symbol), u8>,
     interner: &Interner,
     types: &mut TypeInterner,
-    struct_map: &HashMap<Symbol, StructId>,
-    enum_map: &HashMap<Symbol, EnumId>,
+    mod_env: &mut modules::ModuleEnv,
     diags: &mut DiagSink,
 ) -> TypeId {
-    match color.get(&name).copied().unwrap_or(0) {
+    let key = (file, name);
+    match color.get(&key).copied().unwrap_or(0) {
         1 => {
-            if let Some(ta) = decls.get(&name) {
+            if let Some(ta) = decls.get(&key) {
                 diags.error("E0391", format!("cyclic type alias '{}'", interner.get(name)), ta.span);
             }
             return TypeInterner::ERROR;
         }
         2 => {
-            return types.type_aliases.get(&name).map(|&(_, _, t)| t).unwrap_or(TypeInterner::ERROR);
+            return mod_env.local_aliases.get(&key).copied().unwrap_or(TypeInterner::ERROR);
         }
         _ => {}
     }
-    let Some(ta) = decls.get(&name) else {
+    let Some(ta) = decls.get(&key).copied() else {
         return TypeInterner::ERROR;
     };
-    color.insert(name, 1);
+    color.insert(key, 1);
     if let TypeAstKind::Named(target_sym) = ast.types[ta.ty.0 as usize].kind {
-        if decls.contains_key(&target_sym) && color.get(&target_sym).copied().unwrap_or(0) != 2 {
+        let tkey = (file, target_sym);
+        if decls.contains_key(&tkey) && color.get(&tkey).copied().unwrap_or(0) != 2 {
             let _ = resolve_type_alias_rec(
-                target_sym, ast, decls, color, interner, types, struct_map, enum_map, diags,
+                file, target_sym, ast, decls, color, interner, types, mod_env, diags,
             );
         }
     }
-    let resolved = resolve_type_ast(ast, ta.ty, interner, types, struct_map, enum_map, diags);
-    color.insert(name, 2);
-    types.type_aliases.insert(name, (ta.span.file, ta.is_pub, resolved));
+    let resolved = resolve_type_ast(ast, ta.ty, interner, types, mod_env, diags);
+    color.insert(key, 2);
+    mod_env.local_aliases.insert(key, resolved);
+    if ta.is_pub {
+        mod_env.pub_aliases.insert(key, resolved);
+    }
     resolved
 }
 
@@ -4686,7 +4793,7 @@ fn eval_const_expr(
     eid: ExprId,
     expected: Option<TypeId>,
     types: &TypeInterner,
-    consts: &HashMap<Symbol, (FileId, bool, TypeId, ConstVal)>,
+    mod_env: &modules::ModuleEnv,
     interner: &Interner,
     diags: &mut DiagSink,
 ) -> Option<(TypeId, ConstVal)> {
@@ -4714,7 +4821,10 @@ fn eval_const_expr(
         ExprKind::BoolLit(b) => Some((TypeInterner::BOOL, ConstVal::Bool(*b))),
         ExprKind::CharLit(c) => Some((TypeInterner::CHAR, ConstVal::Char(*c))),
         ExprKind::Ident(sym) => {
-            consts.get(sym).map(|&(_, _, ty, ref val)| (ty, val.clone()))
+            match mod_env.lookup_const(e.span.file, *sym) {
+                modules::Lookup::Found((ty, val)) => Some((ty, val)),
+                _ => None,
+            }
         }
         ExprKind::Unary { op: UnaryOp::Neg, expr } => {
             if let ExprKind::IntLit(val, suf) = ast.exprs[expr.0 as usize].kind {
@@ -4728,7 +4838,7 @@ fn eval_const_expr(
                 }
                 return Some((ty, ConstVal::Int(0u128.wrapping_sub(val))));
             }
-            let (ty, val) = eval_const_expr(ast, *expr, expected, types, consts, interner, diags)?;
+            let (ty, val) = eval_const_expr(ast, *expr, expected, types, mod_env, interner, diags)?;
             match val {
                 ConstVal::Float(f) => Some((ty, ConstVal::Float(-f))),
                 ConstVal::Int(i) => Some((ty, ConstVal::Int(0u128.wrapping_sub(i)))),
@@ -4736,20 +4846,20 @@ fn eval_const_expr(
             }
         }
         ExprKind::Unary { op: UnaryOp::Not, expr } => {
-            let (ty, val) = eval_const_expr(ast, *expr, expected, types, consts, interner, diags)?;
+            let (ty, val) = eval_const_expr(ast, *expr, expected, types, mod_env, interner, diags)?;
             match val {
                 ConstVal::Bool(b) => Some((ty, ConstVal::Bool(!b))),
                 _ => None,
             }
         }
         ExprKind::Binary { op, lhs, rhs } => {
-            let (lty, lval) = eval_const_expr(ast, *lhs, expected, types, consts, interner, diags)?;
+            let (lty, lval) = eval_const_expr(ast, *lhs, expected, types, mod_env, interner, diags)?;
             let r_hint = if matches!(op, BinOp::And | BinOp::Or) {
                 Some(TypeInterner::BOOL)
             } else {
                 Some(lty)
             };
-            let (_rty, rval) = eval_const_expr(ast, *rhs, r_hint, types, consts, interner, diags)?;
+            let (_rty, rval) = eval_const_expr(ast, *rhs, r_hint, types, mod_env, interner, diags)?;
             let kind = types.kind(lty);
             let bits: u32 = match kind {
                 TypeKind::I8 | TypeKind::U8 => 8,

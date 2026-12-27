@@ -3,7 +3,10 @@ use super::*;
 
 impl FnChecker<'_> {
     pub(super) fn builtin(&mut self, name: &str, args: Vec<HirExpr>, span: Span) -> HirExpr {
-        let Some(sig) = self.interner.lookup(name).and_then(|s| self.fns.get(&s)) else {
+        let Some(sig) = self.interner.lookup(name).and_then(|s| match self.mod_env.lookup_fn(self.file, s) {
+            modules::Lookup::Found(sig) => Some(sig),
+            _ => None,
+        }) else {
             self.diags
                 .error("E0425", format!("missing prelude function '{name}'"), span);
             return HirExpr {

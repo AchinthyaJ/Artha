@@ -67,11 +67,13 @@ pub fn compile_file_with_sanitize(
     let mut diags = DiagSink::new();
     let mut interner = Interner::new();
     let mut visited = std::collections::HashSet::new();
+    let mut file_ids = std::collections::HashMap::new();
     let stdlib_roots = discover_stdlib_roots();
     let mut ast = load_module_graph(
         &opts.input,
         &stdlib_roots,
         &mut visited,
+        &mut file_ids,
         &mut sources,
         &mut interner,
         &mut diags,
@@ -279,6 +281,7 @@ fn load_module_graph(
     path: &Path,
     stdlib_roots: &[PathBuf],
     visited: &mut std::collections::HashSet<PathBuf>,
+    file_ids: &mut std::collections::HashMap<PathBuf, artha_syntax::FileId>,
     sources: &mut SourceMap,
     interner: &mut Interner,
     diags: &mut DiagSink,
@@ -286,11 +289,17 @@ fn load_module_graph(
     verbose: bool,
 ) -> Result<artha_syntax::ast::Ast, String> {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if !visited.insert(canon) {
+    if !visited.insert(canon.clone()) {
         return Ok(artha_syntax::ast::Ast::default());
     }
 
-    let file_id = timings.measure("1_source_load", || sources.load_file(path))?;
+    let file_id = if let Some(&existing) = file_ids.get(&canon) {
+        existing
+    } else {
+        let id = timings.measure("1_source_load", || sources.load_file(&canon))?;
+        file_ids.insert(canon.clone(), id);
+        id
+    };
     let source = sources.file(file_id).source.clone();
     timings.counters.source_bytes += source.len();
 
@@ -306,21 +315,31 @@ fn load_module_graph(
         return Err(diags.render_with_opts(sources, verbose, false));
     }
 
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let base_dir = canon.parent().unwrap_or_else(|| Path::new("."));
     let imports = std::mem::take(&mut ast.imports);
     let mut merged = artha_syntax::ast::Ast::default();
     for imp in imports {
         let parts: Vec<String> = imp.path.iter().map(|&s| interner.get(s).to_owned()).collect();
         match resolve_import_path(base_dir, stdlib_roots, &parts) {
             Some(imp_path) => {
-                let imp_file_id = sources.load_file(&imp_path)?;
+                let imp_canon = std::fs::canonicalize(&imp_path).unwrap_or_else(|_| imp_path.clone());
+                let imp_file_id = if let Some(&existing) = file_ids.get(&imp_canon) {
+                    existing
+                } else {
+                    let id = timings.measure("1_source_load", || sources.load_file(&imp_canon))?;
+                    file_ids.insert(imp_canon.clone(), id);
+                    id
+                };
                 if let Some(alias_sym) = imp.alias {
                     merged.module_aliases.push((file_id, alias_sym, imp_file_id));
+                } else {
+                    merged.module_imports.push((file_id, imp_file_id, imp.items, imp.span));
                 }
                 let sub = load_module_graph(
-                    &imp_path,
+                    &imp_canon,
                     stdlib_roots,
                     visited,
+                    file_ids,
                     sources,
                     interner,
                     diags,

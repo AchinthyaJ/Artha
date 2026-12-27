@@ -358,13 +358,39 @@ impl<'a> Parser<'a> {
                             break;
                         }
                     }
-                    let alias = if self.eat(TokenKind::KwAs) {
-                        self.expect(TokenKind::Ident, "alias name")
-                            .map(|(aidx, _)| self.interner.intern(self.text(aidx)))
-                    } else {
-                        None
-                    };
-                    self.ast.imports.push(ImportDecl { path, alias, span: sp });
+                    let mut alias = None;
+                    let mut items = None;
+                    if self.eat(TokenKind::KwAs) {
+                        alias = self
+                            .expect(TokenKind::Ident, "alias name")
+                            .map(|(aidx, _)| self.interner.intern(self.text(aidx)));
+                    } else if self.eat(TokenKind::LParen) {
+                        let mut list = Vec::new();
+                        if self.peek() != TokenKind::RParen {
+                            loop {
+                                let Some((i_idx, _)) = self.expect(TokenKind::Ident, "imported item name") else {
+                                    break;
+                                };
+                                let orig = self.interner.intern(self.text(i_idx));
+                                let local = if self.eat(TokenKind::KwAs) {
+                                    self.expect(TokenKind::Ident, "item alias")
+                                        .map(|(aidx, _)| self.interner.intern(self.text(aidx)))
+                                } else {
+                                    None
+                                };
+                                list.push((orig, local));
+                                if !self.eat(TokenKind::Comma) {
+                                    break;
+                                }
+                                if self.peek() == TokenKind::RParen {
+                                    break;
+                                }
+                            }
+                        }
+                        self.expect(TokenKind::RParen, "')'");
+                        items = Some(list);
+                    }
+                    self.ast.imports.push(ImportDecl { path, alias, items, span: sp });
                 }
                 self.expect_end_of_line();
             }

@@ -18,6 +18,7 @@ pub const MAX_MONO_DEPTH: u32 = 128;
 pub struct MonoResult {
     pub ast: Ast,
     pub enum_base_names: HashMap<Symbol, Symbol>,
+    pub mono_types: HashSet<Symbol>,
     pub raw_requests: u64,
     pub unique_insts: u64,
 }
@@ -111,6 +112,7 @@ pub fn monomorphize(src: &Ast, interner: &mut Interner, diags: &mut DiagSink) ->
         let mut out = Ast {
             imports: Vec::new(),
             module_aliases: src.module_aliases.clone(),
+            module_imports: src.module_imports.clone(),
             type_aliases: src.type_aliases.clone(),
             consts: src.consts.clone(),
             structs: src.structs.clone(),
@@ -126,6 +128,7 @@ pub fn monomorphize(src: &Ast, interner: &mut Interner, diags: &mut DiagSink) ->
         return MonoResult {
             ast: out,
             enum_base_names: HashMap::new(),
+            mono_types: HashSet::new(),
             raw_requests: 0,
             unique_insts: 0,
         };
@@ -145,6 +148,7 @@ pub fn monomorphize(src: &Ast, interner: &mut Interner, diags: &mut DiagSink) ->
         enum_base_names: HashMap::new(),
         locals: Vec::new(),
         inst_span: None,
+        param_span_stack: Vec::new(),
         raw_requests: 0,
         unique_insts: 0,
     };
@@ -248,9 +252,12 @@ pub fn monomorphize(src: &Ast, interner: &mut Interner, diags: &mut DiagSink) ->
     }
 
     m.out.module_aliases = src.module_aliases.clone();
+    m.out.module_imports = src.module_imports.clone();
+    let mono_types = m.inst_types;
     MonoResult {
         ast: m.out,
         enum_base_names: m.enum_base_names,
+        mono_types,
         raw_requests: m.raw_requests,
         unique_insts: m.unique_insts,
     }
@@ -270,6 +277,7 @@ struct Mono<'a> {
     enum_base_names: HashMap<Symbol, Symbol>,
     locals: Vec<HashMap<Symbol, CanonTy>>,
     inst_span: Option<Span>,
+    param_span_stack: Vec<HashMap<Symbol, Span>>,
     raw_requests: u64,
     unique_insts: u64,
 }
@@ -344,8 +352,50 @@ impl<'a> Mono<'a> {
     }
 
     fn rewrite_type(&mut self, tid: TypeAstId, env: &HashMap<Symbol, CanonTy>, depth: u32) -> TypeAstId {
-        let orig_span = self.src.types[tid.0 as usize].span;
-        let span = if self.type_uses_env(tid, env) {
+        let node = self.src.types[tid.0 as usize].clone();
+        let orig_span = node.span;
+        if let TypeAstKind::GenericApp { name, args } = node.kind {
+            let cargs: Vec<CanonTy> = args.iter().map(|&a| self.to_canon(a, env)).collect();
+            let arg_spans: Vec<Span> = args
+                .iter()
+                .map(|&a| {
+                    let a_node = &self.src.types[a.0 as usize];
+                    if let TypeAstKind::Named(tp) = a_node.kind {
+                        if env.contains_key(&tp) {
+                            return self
+                                .param_span_stack
+                                .last()
+                                .and_then(|m| m.get(&tp).copied())
+                                .or(self.inst_span)
+                                .unwrap_or(a_node.span);
+                        }
+                    }
+                    if self.type_uses_env(a, env) {
+                        self.inst_span.unwrap_or(a_node.span)
+                    } else {
+                        a_node.span
+                    }
+                })
+                .collect();
+            let req_span = if args.iter().any(|&a| self.type_uses_env(a, env)) {
+                self.inst_span.unwrap_or(orig_span)
+            } else {
+                orig_span
+            };
+            let mangled = self.request_type_with_spans(name, &cargs, &arg_spans, req_span, depth);
+            return self.out.add_type(TypeAstKind::Named(mangled), orig_span);
+        }
+        let span = if let TypeAstKind::Named(tp) = node.kind {
+            if env.contains_key(&tp) {
+                self.param_span_stack
+                    .last()
+                    .and_then(|m| m.get(&tp).copied())
+                    .or(self.inst_span)
+                    .unwrap_or(orig_span)
+            } else {
+                orig_span
+            }
+        } else if self.type_uses_env(tid, env) {
             self.inst_span.unwrap_or(orig_span)
         } else {
             orig_span
@@ -355,6 +405,17 @@ impl<'a> Mono<'a> {
     }
 
     fn request_type(&mut self, name: Symbol, args: &[CanonTy], span: Span, depth: u32) -> Symbol {
+        self.request_type_with_spans(name, args, &[], span, depth)
+    }
+
+    fn request_type_with_spans(
+        &mut self,
+        name: Symbol,
+        args: &[CanonTy],
+        arg_spans: &[Span],
+        span: Span,
+        depth: u32,
+    ) -> Symbol {
         self.raw_requests += 1;
         let mname_str = CanonTy::Generic(name, args.to_vec()).mangle(self.interner);
         let mangled = self.interner.intern(&mname_str);
@@ -388,10 +449,15 @@ impl<'a> Mono<'a> {
             self.inst_types.insert(mangled);
             self.unique_insts += 1;
             let mut sub_env = HashMap::new();
-            for (&tp, ca) in sd.type_params.iter().zip(args.iter()) {
+            let mut sub_spans = HashMap::new();
+            for (i, (&tp, ca)) in sd.type_params.iter().zip(args.iter()).enumerate() {
                 sub_env.insert(tp, ca.clone());
+                if let Some(&sp) = arg_spans.get(i) {
+                    sub_spans.insert(tp, sp);
+                }
             }
             let prev_inst_span = self.inst_span.replace(span);
+            self.param_span_stack.push(sub_spans);
             let fields = sd
                 .fields
                 .iter()
@@ -426,6 +492,7 @@ impl<'a> Mono<'a> {
                 span: sd.span,
             });
             self.instantiate_impls(name, mangled, args, depth + 1);
+            self.param_span_stack.pop();
             self.inst_span = prev_inst_span;
             if self.interner.get(name) == "$Grow" {
                 for helper in ["$empty", "$length", "$get", "$set", "$push"] {
@@ -458,10 +525,15 @@ impl<'a> Mono<'a> {
             self.unique_insts += 1;
             self.enum_base_names.insert(mangled, name);
             let mut sub_env = HashMap::new();
-            for (&tp, ca) in ed.type_params.iter().zip(args.iter()) {
+            let mut sub_spans = HashMap::new();
+            for (i, (&tp, ca)) in ed.type_params.iter().zip(args.iter()).enumerate() {
                 sub_env.insert(tp, ca.clone());
+                if let Some(&sp) = arg_spans.get(i) {
+                    sub_spans.insert(tp, sp);
+                }
             }
             let prev_inst_span = self.inst_span.replace(span);
+            self.param_span_stack.push(sub_spans);
             let variants = ed
                 .variants
                 .iter()
@@ -479,6 +551,7 @@ impl<'a> Mono<'a> {
                 span: ed.span,
             });
             self.instantiate_impls(name, mangled, args, depth + 1);
+            self.param_span_stack.pop();
             self.inst_span = prev_inst_span;
             if self.interner.get(name) == "$Grow" {
                 for helper in ["$empty", "$length", "$get", "$set", "$push"] {

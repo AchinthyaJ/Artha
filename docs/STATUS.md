@@ -6,6 +6,18 @@
 
 Previously reported baseline numbers from `v0.2.0` (`32f42b3`) remain documented in the sections below. Note: Aurora Phase 0 audit files and ArthaGFX example repositories are not accessible in this environment; compatibility checks against them are pending.
 
+## Phase G verified fixes (`foundation/v0.3`)
+
+Verified by [phase_g_modules.rs](../crates/artha-driver/tests/phase_g_modules.rs) (3 multi-file suites) and all 64 workspace tests:
+
+- **`FileId`-scoped module symbol tables:** Replaced flat global `HashMap<Symbol, ...>` tables in `artha-sema` with `ModuleEnv` (`local_*`, `pub_*`, `bare_imports`, `selective_imports`, `aliases`, `mono_structs`/`mono_enums`, `extern_fns`). Independent modules may now define identical private function, struct, enum, const, and type-alias names without `E0428` collisions; colliding LLVM symbol names are deterministically mangled as `__artha_m<file_id>_<name>`.
+- **Already-visited module `FileId` bug fix:** `load_module_graph` in `artha-driver` now caches canonical path -> `FileId` across diamond/circular/aliased imports instead of allocating duplicate `FileId`s on revisit.
+- **Selective imports & aliases:** Added `import mod (foo, bar as baz)` syntax in `artha-syntax` with eager validation (`E0603` private item, `E0432` missing item). Module aliases (`import mod as m`) isolate `m.fn(...)` and `m.CONST` cleanly without leaking type aliases unqualified into the importer.
+- **Ambiguity rejection:** Bare imports exporting the same `pub` symbol now fail with `E0659` instead of `E0428` at declaration time.
+- **Per-argument `mono.rs` spans:** `request_type_with_spans` preserves defining-module spans for concrete library arguments (e.g., `AllocError` inside `Result[Self, AllocError]`) while preserving caller spans for substituted generic parameters.
+
+---
+
 ## Phase A verified fixes (`foundation/v0.3`)
 
 Verified by [phase_a_safety.rs](../crates/artha-driver/tests/phase_a_safety.rs) (8 tests, including ASan+LSan execution and `LD_PRELOAD` OOM injection):

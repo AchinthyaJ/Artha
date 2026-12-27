@@ -183,6 +183,7 @@ fn int hidden():
     fs::write(
         &main_p,
         r#"import mathlib as m
+import mathlib (Score)
 
 type LocalId = u16
 const int OFFSET = 7

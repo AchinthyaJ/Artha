@@ -407,6 +407,8 @@ pub enum ExprKind {
 pub struct ImportDecl {
     pub path: Vec<Symbol>,
     pub alias: Option<Symbol>,
+    /// Optional selective import list: `(original_name, optional_local_alias)`.
+    pub items: Option<Vec<(Symbol, Option<Symbol>)>>,
     pub span: Span,
 }
 
@@ -414,6 +416,9 @@ pub struct ImportDecl {
 pub struct Ast {
     pub imports: Vec<ImportDecl>,
     pub module_aliases: Vec<(FileId, Symbol, FileId)>,
+    /// `(importer_file, target_file, selective_items)` — recorded for every import edge,
+    /// including already-visited diamond/circular imports.
+    pub module_imports: Vec<(FileId, FileId, Option<Vec<(Symbol, Option<Symbol>)>>, Span)>,
     pub type_aliases: Vec<TypeAliasDecl>,
     pub consts: Vec<ConstDecl>,
     pub structs: Vec<StructDecl>,
@@ -477,6 +482,7 @@ impl Ast {
         let mt = |id: TypeAstId| TypeAstId(id.0 + to);
 
         self.module_aliases.extend(other.module_aliases);
+        self.module_imports.extend(other.module_imports);
 
         for mut sd in other.structs {
             for f in &mut sd.fields {
