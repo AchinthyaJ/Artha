@@ -1,0 +1,198 @@
+// Pure-Artha, locale-independent, overflow-checked parsing returning Result[T, ParseError].
+// Untrusted input never aborts the process.
+
+import artha.core.option
+
+pub enum ParseError:
+    Empty
+    InvalidSyntax
+    Overflow
+    Underflow
+
+pub fn str parse_error_message(ParseError e):
+    match(e):
+        case ParseError.Empty:
+            return "input is empty"
+        case ParseError.InvalidSyntax:
+            return "invalid numeric or boolean syntax"
+        case ParseError.Overflow:
+            return "value exceeds maximum representable bound"
+        case ParseError.Underflow:
+            return "value is below minimum representable bound"
+    return "parse error"
+
+pub fn Result[i64, ParseError] parse_i64(str s):
+    Slice[u8] bs = s.as_slice()
+    if(bs.length == 0usize):
+        return Result::[i64, ParseError].Err(ParseError.Empty)
+    usize i = 0usize
+    bool neg = false
+    u8 first = bs[0usize]
+    if(first == 45u8):
+        neg = true
+        i = 1usize
+    elif(first == 43u8):
+        i = 1usize
+    if(i >= bs.length):
+        return Result::[i64, ParseError].Err(ParseError.InvalidSyntax)
+    u64 limit = 9223372036854775807u64
+    if(neg):
+        limit = 9223372036854775808u64
+    u64 acc = 0u64
+    while(i < bs.length):
+        u8 ch = bs[i]
+        if(ch < 48u8 or ch > 57u8):
+            return Result::[i64, ParseError].Err(ParseError.InvalidSyntax)
+        u64 d = (ch - 48u8) as u64
+        if(acc > (limit - d) / 10u64):
+            if(neg):
+                return Result::[i64, ParseError].Err(ParseError.Underflow)
+            return Result::[i64, ParseError].Err(ParseError.Overflow)
+        acc = acc * 10u64 + d
+        i += 1usize
+    if(neg):
+        return Result::[i64, ParseError].Ok((0u64.wrapping_sub(acc)) as i64)
+    return Result::[i64, ParseError].Ok(acc as i64)
+
+pub fn Result[i32, ParseError] parse_i32(str s):
+    i64 v = try parse_i64(s)
+    if(v > 2147483647i64):
+        return Result::[i32, ParseError].Err(ParseError.Overflow)
+    if(v < -2147483648i64):
+        return Result::[i32, ParseError].Err(ParseError.Underflow)
+    return Result::[i32, ParseError].Ok(v as i32)
+
+pub fn Result[u64, ParseError] parse_u64(str s):
+    Slice[u8] bs = s.as_slice()
+    if(bs.length == 0usize):
+        return Result::[u64, ParseError].Err(ParseError.Empty)
+    usize i = 0usize
+    u8 first = bs[0usize]
+    if(first == 43u8):
+        i = 1usize
+    if(i >= bs.length):
+        return Result::[u64, ParseError].Err(ParseError.InvalidSyntax)
+    u64 limit = 18446744073709551615u64
+    u64 acc = 0u64
+    while(i < bs.length):
+        u8 ch = bs[i]
+        if(ch < 48u8 or ch > 57u8):
+            return Result::[u64, ParseError].Err(ParseError.InvalidSyntax)
+        u64 d = (ch - 48u8) as u64
+        if(acc > (limit - d) / 10u64):
+            return Result::[u64, ParseError].Err(ParseError.Overflow)
+        acc = acc * 10u64 + d
+        i += 1usize
+    return Result::[u64, ParseError].Ok(acc)
+
+pub fn Result[u32, ParseError] parse_u32(str s):
+    u64 v = try parse_u64(s)
+    if(v > 4294967295u64):
+        return Result::[u32, ParseError].Err(ParseError.Overflow)
+    return Result::[u32, ParseError].Ok(v as u32)
+
+pub fn Result[bool, ParseError] parse_bool(str s):
+    Slice[u8] bs = s.as_slice()
+    if(bs.length == 0usize):
+        return Result::[bool, ParseError].Err(ParseError.Empty)
+    if(bs.length == 4usize and bs[0usize] == 116u8 and bs[1usize] == 114u8 and bs[2usize] == 117u8 and bs[3usize] == 101u8):
+        return Result::[bool, ParseError].Ok(true)
+    if(bs.length == 5usize and bs[0usize] == 102u8 and bs[1usize] == 97u8 and bs[2usize] == 108u8 and bs[3usize] == 115u8 and bs[4usize] == 101u8):
+        return Result::[bool, ParseError].Ok(false)
+    return Result::[bool, ParseError].Err(ParseError.InvalidSyntax)
+
+// Pure-Artha locale-independent finite decimal f64 parser.
+// Rejects whitespace, empty input, NaN/Inf tokens, hex floats, and overflow.
+pub fn Result[f64, ParseError] parse_f64(str s):
+    Slice[u8] bs = s.as_slice()
+    if(bs.length == 0usize):
+        return Result::[f64, ParseError].Err(ParseError.Empty)
+    usize i = 0usize
+    bool neg = false
+    u8 first = bs[0usize]
+    if(first == 45u8):
+        neg = true
+        i = 1usize
+    elif(first == 43u8):
+        i = 1usize
+    if(i >= bs.length):
+        return Result::[f64, ParseError].Err(ParseError.InvalidSyntax)
+
+    f64 val = 0.0
+    int digits = 0
+    while(i < bs.length):
+        u8 ch = bs[i]
+        if(ch >= 48u8 and ch <= 57u8):
+            val = val * 10.0 + ((ch - 48u8) as f64)
+            digits += 1
+            i += 1usize
+        else:
+            break
+
+    if(i < bs.length and bs[i] == 46u8):
+        i += 1usize
+        f64 frac_scale = 0.1
+        int frac_digits = 0
+        while(i < bs.length):
+            u8 ch = bs[i]
+            if(ch >= 48u8 and ch <= 57u8):
+                val = val + ((ch - 48u8) as f64) * frac_scale
+                frac_scale = frac_scale * 0.1
+                digits += 1
+                frac_digits += 1
+                i += 1usize
+            else:
+                break
+        if(frac_digits == 0 and digits == 0):
+            return Result::[f64, ParseError].Err(ParseError.InvalidSyntax)
+
+    if(digits == 0):
+        return Result::[f64, ParseError].Err(ParseError.InvalidSyntax)
+
+    int exp = 0
+    if(i < bs.length and (bs[i] == 101u8 or bs[i] == 69u8)):
+        i += 1usize
+        bool exp_neg = false
+        if(i < bs.length):
+            if(bs[i] == 45u8):
+                exp_neg = true
+                i += 1usize
+            elif(bs[i] == 43u8):
+                i += 1usize
+        int exp_digits = 0
+        while(i < bs.length):
+            u8 ch = bs[i]
+            if(ch >= 48u8 and ch <= 57u8):
+                if(exp < 10000):
+                    exp = exp * 10 + ((ch - 48u8) as int)
+                exp_digits += 1
+                i += 1usize
+            else:
+                break
+        if(exp_digits == 0):
+            return Result::[f64, ParseError].Err(ParseError.InvalidSyntax)
+        if(exp_neg):
+            exp = -exp
+
+    if(i != bs.length):
+        return Result::[f64, ParseError].Err(ParseError.InvalidSyntax)
+
+    if(exp > 0):
+        int k = 0
+        while(k < exp):
+            val = val * 10.0
+            if(val - val != 0.0):
+                return Result::[f64, ParseError].Err(ParseError.Overflow)
+            k += 1
+    elif(exp < 0):
+        int k = 0
+        int limit = -exp
+        while(k < limit):
+            val = val / 10.0
+            k += 1
+
+    if(val - val != 0.0):
+        return Result::[f64, ParseError].Err(ParseError.Overflow)
+    if(neg):
+        val = -val
+    return Result::[f64, ParseError].Ok(val)

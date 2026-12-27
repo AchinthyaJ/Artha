@@ -2897,6 +2897,221 @@ impl<'a> FnChecker<'a> {
                     }
                 }
             }
+            ExprKind::Try(inner_eid) => {
+                let scrut = self.check_expr(*inner_eid, None);
+                if scrut.ty == TypeInterner::ERROR {
+                    return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                }
+                let (in_eid, ret_eid) = match (self.types.kind(scrut.ty).clone(), self.types.kind(self.ret_ty).clone()) {
+                    (TypeKind::Enum(ie), TypeKind::Enum(re)) => (ie, re),
+                    (TypeKind::Enum(_), _) => {
+                        self.diags.rich(
+                            "E0308",
+                            "`try` requires enclosing function to return `Result` or `Option`",
+                            format!("This function returns {}, which cannot propagate errors from {}.", self.types.display(self.ret_ty), self.types.display(scrut.ty)),
+                            Some("Change the function return type to `Result[T, E]` or `Option[T]`.".to_owned()),
+                            sp,
+                        );
+                        return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                    }
+                    _ => {
+                        self.diags.rich(
+                            "E0308",
+                            "`try` expects a `Result` or `Option` expression",
+                            format!("Found {}, which cannot be propagated with `try`.", self.types.display(scrut.ty)),
+                            Some("Only `Result[T, E]` and `Option[T]` values support prefix `try`.".to_owned()),
+                            sp,
+                        );
+                        return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                    }
+                };
+                let in_name = self.enums[in_eid.0 as usize].name;
+                let ret_name = self.enums[ret_eid.0 as usize].name;
+                let in_base = self.enum_base_names.get(&in_name).map(|s| self.interner.get(*s)).unwrap_or("");
+                let ret_base = self.enum_base_names.get(&ret_name).map(|s| self.interner.get(*s)).unwrap_or("");
+
+                if in_base == "Result" && ret_base == "Result" {
+                    let in_vs = self.enums[in_eid.0 as usize].variants.clone();
+                    let ret_vs = self.enums[ret_eid.0 as usize].variants.clone();
+                    let (Some((ok_vi, ok_vd)), Some((err_vi, err_vd))) = (
+                        in_vs.iter().enumerate().find(|(_, v)| v.name_str == "Ok"),
+                        in_vs.iter().enumerate().find(|(_, v)| v.name_str == "Err"),
+                    ) else {
+                        self.diags.error("E0308", "`try` on Result missing Ok/Err variants", sp);
+                        return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                    };
+                    let Some((ret_err_vi, ret_err_vd)) = ret_vs.iter().enumerate().find(|(_, v)| v.name_str == "Err") else {
+                        self.diags.error("E0308", "enclosing Result return type missing Err variant", sp);
+                        return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                    };
+                    let ok_ty = ok_vd.fields.first().copied().unwrap_or(TypeInterner::UNIT);
+                    let in_err_ty = err_vd.fields.first().copied().unwrap_or(TypeInterner::UNIT);
+                    let ret_err_ty = ret_err_vd.fields.first().copied().unwrap_or(TypeInterner::UNIT);
+                    if in_err_ty != ret_err_ty {
+                        self.diags.rich(
+                            "E0308",
+                            "Mismatched error type in `try`",
+                            format!(
+                                "`try` produces error type {}, but enclosing function returns error type {}.",
+                                self.types.display(in_err_ty),
+                                self.types.display(ret_err_ty),
+                            ),
+                            Some("Match on the `Result` and convert the error explicitly.".to_owned()),
+                            sp,
+                        );
+                        return HirExpr { kind: HirExprKind::Error, ty: ok_ty, span: sp };
+                    }
+                    let ok_lid = self.add_local(self.temp_name, ok_ty, true, false, sp);
+                    let err_lid = self.add_local(self.temp_name, in_err_ty, true, false, sp);
+                    let ok_arm = HirMatchArm {
+                        pat: HirPattern::Variant {
+                            enum_id: in_eid,
+                            variant_idx: ok_vi as u32,
+                            bindings: vec![Some(ok_lid)],
+                        },
+                        body: HirBlock {
+                            stmts: Vec::new(),
+                            tail: Some(Box::new(HirExpr {
+                                kind: HirExprKind::Unary {
+                                    op: UnaryOp::Move,
+                                    expr: Box::new(HirExpr {
+                                        kind: HirExprKind::Local(ok_lid),
+                                        ty: ok_ty,
+                                        span: sp,
+                                    }),
+                                },
+                                ty: ok_ty,
+                                span: sp,
+                            })),
+                            ty: ok_ty,
+                        },
+                    };
+                    let err_val = HirExpr {
+                        kind: HirExprKind::Unary {
+                            op: UnaryOp::Move,
+                            expr: Box::new(HirExpr {
+                                kind: HirExprKind::Local(err_lid),
+                                ty: in_err_ty,
+                                span: sp,
+                            }),
+                        },
+                        ty: in_err_ty,
+                        span: sp,
+                    };
+                    let ret_err_lit = HirExpr {
+                        kind: HirExprKind::EnumLit {
+                            enum_id: ret_eid,
+                            variant_idx: ret_err_vi as u32,
+                            fields: vec![err_val],
+                        },
+                        ty: self.ret_ty,
+                        span: sp,
+                    };
+                    let err_arm = HirMatchArm {
+                        pat: HirPattern::Variant {
+                            enum_id: in_eid,
+                            variant_idx: err_vi as u32,
+                            bindings: vec![Some(err_lid)],
+                        },
+                        body: HirBlock {
+                            stmts: vec![HirStmt::Return(Some(ret_err_lit), sp)],
+                            tail: None,
+                            ty: TypeInterner::NEVER,
+                        },
+                    };
+                    HirExpr {
+                        kind: HirExprKind::Match {
+                            scrutinee: Box::new(scrut),
+                            arms: vec![ok_arm, err_arm],
+                        },
+                        ty: ok_ty,
+                        span: sp,
+                    }
+                } else if in_base == "Option" && ret_base == "Option" {
+                    let in_vs = self.enums[in_eid.0 as usize].variants.clone();
+                    let ret_vs = self.enums[ret_eid.0 as usize].variants.clone();
+                    let (Some((some_vi, some_vd)), Some((none_vi, _))) = (
+                        in_vs.iter().enumerate().find(|(_, v)| v.name_str == "Some"),
+                        in_vs.iter().enumerate().find(|(_, v)| v.name_str == "None"),
+                    ) else {
+                        self.diags.error("E0308", "`try` on Option missing Some/None variants", sp);
+                        return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                    };
+                    let Some((ret_none_vi, _)) = ret_vs.iter().enumerate().find(|(_, v)| v.name_str == "None") else {
+                        self.diags.error("E0308", "enclosing Option return type missing None variant", sp);
+                        return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                    };
+                    let some_ty = some_vd.fields.first().copied().unwrap_or(TypeInterner::UNIT);
+                    let some_lid = self.add_local(self.temp_name, some_ty, true, false, sp);
+                    let some_arm = HirMatchArm {
+                        pat: HirPattern::Variant {
+                            enum_id: in_eid,
+                            variant_idx: some_vi as u32,
+                            bindings: vec![Some(some_lid)],
+                        },
+                        body: HirBlock {
+                            stmts: Vec::new(),
+                            tail: Some(Box::new(HirExpr {
+                                kind: HirExprKind::Unary {
+                                    op: UnaryOp::Move,
+                                    expr: Box::new(HirExpr {
+                                        kind: HirExprKind::Local(some_lid),
+                                        ty: some_ty,
+                                        span: sp,
+                                    }),
+                                },
+                                ty: some_ty,
+                                span: sp,
+                            })),
+                            ty: some_ty,
+                        },
+                    };
+                    let none_arm = HirMatchArm {
+                        pat: HirPattern::Variant {
+                            enum_id: in_eid,
+                            variant_idx: none_vi as u32,
+                            bindings: Vec::new(),
+                        },
+                        body: HirBlock {
+                            stmts: vec![HirStmt::Return(
+                                Some(HirExpr {
+                                    kind: HirExprKind::EnumLit {
+                                        enum_id: ret_eid,
+                                        variant_idx: ret_none_vi as u32,
+                                        fields: Vec::new(),
+                                    },
+                                    ty: self.ret_ty,
+                                    span: sp,
+                                }),
+                                sp,
+                            )],
+                            tail: None,
+                            ty: TypeInterner::NEVER,
+                        },
+                    };
+                    HirExpr {
+                        kind: HirExprKind::Match {
+                            scrutinee: Box::new(scrut),
+                            arms: vec![some_arm, none_arm],
+                        },
+                        ty: some_ty,
+                        span: sp,
+                    }
+                } else {
+                    self.diags.rich(
+                        "E0308",
+                        "Incompatible `try` and return types",
+                        format!(
+                            "Cannot propagate {} in a function returning {}.",
+                            self.types.display(scrut.ty),
+                            self.types.display(self.ret_ty),
+                        ),
+                        Some("Use `Result` inside `Result`-returning functions and `Option` inside `Option`-returning functions.".to_owned()),
+                        sp,
+                    );
+                    HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp }
+                }
+            }
             ExprKind::Unary { op, expr } => {
                 // Fold negated integer literals so `i8::MIN`/`i16::MIN`/`i32::MIN`/`i64::MIN` are accepted.
                 if *op == UnaryOp::Neg {
@@ -5137,7 +5352,10 @@ fn collect_expr_calls(ast: &Ast, eid: ExprId, out: &mut Vec<Symbol>) {
         ExprKind::StructLit { fields, .. } => {
             for f in fields { collect_expr_calls(ast, f.expr, out); }
         }
-        ExprKind::Field { base, .. } | ExprKind::Unary { expr: base, .. } | ExprKind::Cast { expr: base, .. } => {
+        ExprKind::Field { base, .. }
+        | ExprKind::Unary { expr: base, .. }
+        | ExprKind::Try(base)
+        | ExprKind::Cast { expr: base, .. } => {
             collect_expr_calls(ast, *base, out);
         }
         ExprKind::ArrayLit(els) => {

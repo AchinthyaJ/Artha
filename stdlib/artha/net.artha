@@ -21,6 +21,22 @@ pub enum NetError:
     AcceptFailed
     IoFailed
 
+pub fn str net_error_message(NetError e):
+    match(e):
+        case NetError.SocketFailed:
+            return "failed to create socket"
+        case NetError.BindFailed:
+            return "failed to bind socket address"
+        case NetError.ListenFailed:
+            return "failed to listen on socket"
+        case NetError.ConnectFailed:
+            return "failed to connect to remote host"
+        case NetError.AcceptFailed:
+            return "failed to accept incoming connection"
+        case NetError.IoFailed:
+            return "socket read/write operation failed"
+    return "network error"
+
 #[repr(C)]
 struct SockAddrIn:
     u16 sin_family

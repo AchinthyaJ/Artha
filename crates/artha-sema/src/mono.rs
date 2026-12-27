@@ -732,6 +732,7 @@ impl<'a> Mono<'a> {
             }
             ExprKind::Unary { op: UnaryOp::Not, .. } => Some(CanonTy::Named(self.interner.intern("bool"))),
             ExprKind::Unary { expr, .. } => self.infer_expr_canon(expr, env),
+            ExprKind::Try(inner) => self.infer_expr_canon(inner, env),
             ExprKind::Binary { op, lhs, .. } => match op {
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or => {
                     Some(CanonTy::Named(self.interner.intern("bool")))
@@ -994,6 +995,7 @@ impl<'a> Mono<'a> {
                 op,
                 expr: self.rewrite_expr(expr, env, depth),
             },
+            ExprKind::Try(expr) => ExprKind::Try(self.rewrite_expr(expr, env, depth)),
             ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
                 op,
                 lhs: self.rewrite_expr(lhs, env, depth),

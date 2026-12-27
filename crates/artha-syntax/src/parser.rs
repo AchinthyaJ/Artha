@@ -1763,15 +1763,8 @@ impl<'a> Parser<'a> {
             }
             TokenKind::KwTry => {
                 self.bump();
-                self.diags.rich(
-                    "E0099",
-                    "`try` error propagation not yet implemented",
-                    "The `try` operator is scheduled for Phase C alongside full `Result` support.",
-                    None,
-                    sp,
-                );
-                let _ = self.parse_expr(0);
-                self.ast.add_expr(ExprKind::Error, sp)
+                let inner = self.parse_expr(21);
+                self.ast.add_expr(ExprKind::Try(inner), sp)
             }
             other => {
                 self.diags.error("E0019", format!("expected expression, found {other:?}"), sp);

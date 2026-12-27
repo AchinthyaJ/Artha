@@ -6,6 +6,17 @@
 
 Previously reported baseline numbers from `v0.2.0` (`32f42b3`) remain documented in the sections below. Note: Aurora Phase 0 audit files and ArthaGFX example repositories are not accessible in this environment; compatibility checks against them are pending.
 
+## Phase D verified fixes (`foundation/v0.3`)
+
+Verified by [phase_d_errors.rs](../crates/artha-driver/tests/phase_d_errors.rs) (3 suites) and all 67 workspace tests:
+
+- **Prefix `try expr` error propagation:** Parsed as prefix unary (`parse_expr(21)`) and lowered in `artha-sema` to exhaustive `HirExprKind::Match` with early `return` for both `Result[T, E]` (enforcing matching error types) and `Option[T]`. Rejects invalid operands, mismatched error types, and non-`Result`/non-`Option` return types with plain-English `E0308` diagnostics. Preserves reverse-order `Drop` cleanup on early return.
+- **Value-producing `match` bug fix:** `artha-ir` previously discarded arm tail values and emitted `ConstUnit` for `HirExprKind::Match`. Fixed to store arm values into a result local before arm-scope drops and load it at `end_bb`.
+- **Checked, locale-independent parsing (`stdlib/artha/parse.artha`):** Added `ParseError` (`Empty`, `InvalidSyntax`, `Overflow`, `Underflow`), `parse_error_message`, `parse_i64`, `parse_i32`, `parse_u64`, `parse_u32`, `parse_bool`, and pure-Artha finite decimal `parse_f64` (zero `strtod`, rejects `nan`/`inf`/`0x`/whitespace/overflow without aborting).
+- **Contextual error helpers:** Added `io_error_message` (`artha.fs`) and `net_error_message` (`artha.net`).
+
+---
+
 ## Phase G verified fixes (`foundation/v0.3`)
 
 Verified by [phase_g_modules.rs](../crates/artha-driver/tests/phase_g_modules.rs) (3 multi-file suites) and all 64 workspace tests:

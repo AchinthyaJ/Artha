@@ -1036,6 +1036,19 @@ impl<'a> FnLower<'a> {
             HirExprKind::Match { scrutinee, arms } => {
                 let sv = self.lower_expr(scrutinee);
                 let sty = scrutinee.ty;
+                let produces_val = !matches!(
+                    self.types.kind(e.ty),
+                    TypeKind::Unit | TypeKind::Never | TypeKind::Error
+                );
+                let res_local = produces_val.then(|| {
+                    let lid = LocalId(self.f.locals.len() as u32);
+                    self.f.locals.push(AirLocal {
+                        id: lid,
+                        ty: e.ty,
+                        is_inout_ptr: false,
+                    });
+                    lid
+                });
                 let end_bb = self.new_block();
                 let mut any_open = false;
                 for arm in arms {
@@ -1090,8 +1103,11 @@ impl<'a> FnLower<'a> {
                             }
                         }
                     }
-                    let _ = self.lower_block(&arm.body);
+                    let arm_val = self.lower_block(&arm.body);
                     if !self.is_terminated(self.cur_bb) {
+                        if let (Some(rl), Some(av)) = (res_local, arm_val) {
+                            self.emit(InstKind::StoreLocal(rl, av), TypeInterner::UNIT);
+                        }
                         self.emit_drops_down_to(arm_scope_depth, true);
                         any_open = true;
                         self.set_term(self.cur_bb, Terminator::Jump(end_bb));
@@ -1105,8 +1121,12 @@ impl<'a> FnLower<'a> {
                 self.cur_bb = end_bb;
                 if !any_open {
                     self.set_term(end_bb, Terminator::Unreachable);
+                    self.emit(InstKind::ConstUnit, TypeInterner::UNIT)
+                } else if let Some(rl) = res_local {
+                    self.emit(InstKind::LoadLocal(rl), e.ty)
+                } else {
+                    self.emit(InstKind::ConstUnit, TypeInterner::UNIT)
                 }
-                self.emit(InstKind::ConstUnit, TypeInterner::UNIT)
             }
             HirExprKind::Print { args, newline } => {
                 let vals: Vec<ValueId> = args.iter().map(|a| self.lower_expr(a)).collect();

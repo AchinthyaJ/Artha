@@ -399,6 +399,7 @@ pub enum ExprKind {
     Unsafe {
         body: BlockId,
     },
+    Try(ExprId),
     Block(BlockId),
     Error,
 }
@@ -608,7 +609,7 @@ impl Ast {
                     *receiver = me(*receiver);
                     for a in args { a.expr = me(a.expr); }
                 }
-                ExprKind::Unary { expr, .. } => *expr = me(*expr),
+                ExprKind::Unary { expr, .. } | ExprKind::Try(expr) => *expr = me(*expr),
                 ExprKind::Binary { lhs, rhs, .. } => {
                     *lhs = me(*lhs);
                     *rhs = me(*rhs);

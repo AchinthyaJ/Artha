@@ -17,6 +17,16 @@ pub enum IoError:
     OpenFailed
     IoFailed
 
+pub fn str io_error_message(IoError e):
+    match(e):
+        case IoError.InvalidPath:
+            return "invalid path (empty, too long, or contains embedded NUL)"
+        case IoError.OpenFailed:
+            return "failed to open file"
+        case IoError.IoFailed:
+            return "input/output operation failed"
+    return "io error"
+
 fn *mut u8 to_cstr_checked(str path):
     Slice[u8] s = path.as_slice()
     if(s.length >= 9223372036854775807usize):
