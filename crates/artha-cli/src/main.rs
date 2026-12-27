@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 
 use artha_driver::timings::Timings;
-use artha_driver::{CompileOptions, OptLevel};
+use artha_driver::{CompileOptions, OptLevel, SanitizeFlags};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -11,7 +11,7 @@ fn main() {
         println!(
             "arthac 0.2.0 (LLVM 23.1.5 C API backend)\n\
              Usage: arthac <file.artha> [-o <out>] [--opt=dev|lean|o2|o3] [--target-cpu=<cpu>]\n\
-                           [--cgu=<n>] [--verify-ir] [--emit-air] [--emit-llvm] [--timings] [--timings-json] [--run] [--verbose-errors]\n\
+                           [--sanitize=address|undefined|thread] [--cgu=<n>] [--verify-ir] [--emit-air] [--emit-llvm] [--timings] [--timings-json] [--run] [--verbose-errors]\n\
                     arthac --smoke-llvm [--timings|--timings-json]\n\
                     arthac --version"
         );
@@ -31,6 +31,7 @@ fn main() {
     let mut run_after = false;
     let mut smoke_llvm = false;
     let mut verbose_errors = false;
+    let mut sanitize = SanitizeFlags::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -71,6 +72,19 @@ fn main() {
             }
             s if s.starts_with("--target-cpu=") => {
                 target_cpu = s["--target-cpu=".len()..].to_owned();
+            }
+            s if s.starts_with("--sanitize=") => {
+                for item in s["--sanitize=".len()..].split(',') {
+                    match item.trim() {
+                        "address" | "asan" => sanitize.address = true,
+                        "undefined" | "ubsan" => sanitize.undefined = true,
+                        "thread" | "tsan" => sanitize.thread = true,
+                        other => {
+                            eprintln!("error: unknown --sanitize value '{other}' (expected address, undefined, or thread)");
+                            std::process::exit(2);
+                        }
+                    }
+                }
             }
             s if s.starts_with("--cgu=") => {
                 match s["--cgu=".len()..].parse::<usize>() {
@@ -130,7 +144,7 @@ fn main() {
         verbose_errors,
     };
 
-    match artha_driver::compile_file(&opts, &mut timings) {
+    match artha_driver::compile_file_with_sanitize(&opts, sanitize, &mut timings) {
         Ok(res) => {
             if let Some(air) = res.air_text {
                 eprintln!("=== AIR ===\n{air}");

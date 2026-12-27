@@ -165,6 +165,8 @@ fn rewrite_inst_operands(kind: &mut InstKind, subst: &[Option<ValueId>]) {
         | InstKind::SlicePtr(v)
         | InstKind::ExtractEnumTag { val: v, .. }
         | InstKind::ExtractEnumField { val: v, .. }
+        | InstKind::EnumTagAtPtr { ptr: v, .. }
+        | InstKind::EnumFieldAddr { ptr: v, .. }
         | InstKind::Neg(v)
         | InstKind::Not(v)
         | InstKind::FNeg(v)
@@ -244,6 +246,8 @@ fn count_inst_uses(kind: &InstKind, uses: &mut [u32]) {
         | InstKind::SlicePtr(v)
         | InstKind::ExtractEnumTag { val: v, .. }
         | InstKind::ExtractEnumField { val: v, .. }
+        | InstKind::EnumTagAtPtr { ptr: v, .. }
+        | InstKind::EnumFieldAddr { ptr: v, .. }
         | InstKind::Neg(v)
         | InstKind::Not(v)
         | InstKind::FNeg(v)

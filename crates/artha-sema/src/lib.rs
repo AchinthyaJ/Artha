@@ -480,6 +480,14 @@ pub enum HirExprKind {
         ptr: Box<HirExpr>,
         elem: TypeId,
     },
+    PtrRead {
+        ptr: Box<HirExpr>,
+        elem: TypeId,
+    },
+    DropInPlace {
+        ptr: Box<HirExpr>,
+        elem: TypeId,
+    },
     PtrStore {
         ptr: Box<HirExpr>,
         elem: TypeId,
@@ -1045,35 +1053,9 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
             }
         }
     }
-    // Reject non-trivial drops inside containers not yet lowered by drop glue (fail loudly, never leak!).
-    for (&gty, (elem_ty, _)) in &types.grow_arrays {
-        if types.flags(*elem_ty).has(TypeFlags::NEEDS_DROP) {
-            let span = match types.kind(gty) {
-                TypeKind::Struct(sid) => structs[sid.0 as usize].span,
-                _ => Span::default(),
-            };
-            diags.error(
-                "E0099",
-                format!("growable array {}[] of owning elements requires element drop support", types.display(*elem_ty)),
-                span,
-            );
-        }
-    }
-    for e in &enums {
-        if e.drop_fn.is_none() {
-            for v in &e.variants {
-                for &fty in &v.fields {
-                    if types.flags(fty).has(TypeFlags::NEEDS_DROP) {
-                        diags.error(
-                            "E0099",
-                            format!("enum '{}' contains Drop field {} without custom `fn drop(inout self)`", e.name_str, types.display(fty)),
-                            v.span,
-                        );
-                    }
-                }
-            }
-        }
-    }
+    // Containers with Drop elements (`__Grow[T]`, `enum`, `Vec[T]`, `Box[T]`)
+    // now generate automatic element drop glue in `artha-ir`. Fixed arrays of
+    // owning elements remain gated at construction sites (E0099).
 
     // Pass 2: topological return-type inference + typecheck + HIR lower + MVS checks.
     let mut module_aliases: HashMap<(FileId, Symbol), FileId> = HashMap::new();
@@ -1143,6 +1125,7 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
     }
 
     let mut hir_fns_opt: Vec<Option<HirFn>> = vec![None; n_fns];
+    let mut deferred_copy_errs: Vec<Vec<(&'static str, String, Span)>> = vec![Vec::new(); n_fns];
     for idx in topo_order {
         let (mangled_name, decl, impl_self_ty) = &all_decls[idx];
         let id = FuncId(idx as u32);
@@ -1188,6 +1171,8 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
             loop_breaks: Vec::new(),
             temp_name,
             params: &sig.params,
+            is_mono_instance: decl.is_mono_instance,
+            deferred_errors: Vec::new(),
         };
         let mut hir_params = Vec::with_capacity(decl.params.len());
         for (p, (mode, ty)) in decl.params.iter().zip(sig.params.iter()) {
@@ -1233,6 +1218,7 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
         });
 
         let checker_locals = checker.locals;
+        deferred_copy_errs[idx] = checker.deferred_errors;
         if infer_ret {
             if let Some(sty) = *impl_self_ty {
                 match types.kind(sty) {
@@ -1268,6 +1254,55 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
         });
     }
     let hir_fns: Vec<HirFn> = hir_fns_opt.into_iter().flatten().collect();
+
+    // Emit deferred diagnostics for instantiated generic methods that are actually reachable.
+    if deferred_copy_errs.iter().any(|v| !v.is_empty()) {
+        let mut id_to_pos: HashMap<FuncId, usize> = HashMap::new();
+        for (pos, f) in hir_fns.iter().enumerate() {
+            id_to_pos.insert(f.id, pos);
+        }
+        let mut work: Vec<FuncId> = Vec::new();
+        let mut reachable: HashSet<FuncId> = HashSet::new();
+        for f in &hir_fns {
+            let idx = f.id.0 as usize;
+            let is_root = !all_decls[idx].1.is_mono_instance;
+            if is_root && reachable.insert(f.id) {
+                work.push(f.id);
+            }
+        }
+        for s in &structs {
+            if let Some(df) = s.drop_fn {
+                if reachable.insert(df) {
+                    work.push(df);
+                }
+            }
+        }
+        for e in &enums {
+            if let Some(df) = e.drop_fn {
+                if reachable.insert(df) {
+                    work.push(df);
+                }
+            }
+        }
+        while let Some(fid) = work.pop() {
+            if let Some(&pos) = id_to_pos.get(&fid) {
+                if let Some(ref b) = hir_fns[pos].body {
+                    let mut callees = Vec::new();
+                    collect_hir_block_calls(b, &mut callees);
+                    for c in callees {
+                        if reachable.insert(c) {
+                            work.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        for fid in reachable {
+            for (code, msg, sp) in std::mem::take(&mut deferred_copy_errs[fid.0 as usize]) {
+                diags.error(code, msg, sp);
+            }
+        }
+    }
 
     HirProgram {
         structs,
@@ -1549,6 +1584,8 @@ struct FnChecker<'a> {
     loop_breaks: Vec<Vec<HashSet<LocalId>>>,
     temp_name: Symbol,
     params: &'a [(ParamMode, TypeId)],
+    is_mono_instance: bool,
+    deferred_errors: Vec<(&'static str, String, Span)>,
 }
 
 impl<'a> FnChecker<'a> {
@@ -2212,6 +2249,9 @@ impl<'a> FnChecker<'a> {
                     let final_val = match op {
                         AssignOp::Assign => {
                             self.expect_ty(elem, rhs_hir.ty, rhs_hir.span);
+                            if !matches!(rhs_hir.kind, HirExprKind::Unary { op: UnaryOp::Move, .. }) {
+                                self.check_move_transfer(&rhs_hir, "pointer assignment");
+                            }
                             rhs_hir
                         }
                         _ => {
@@ -2346,7 +2386,7 @@ impl<'a> FnChecker<'a> {
     }
 
     fn check_type_visible(&mut self, ty: TypeId, sp: Span) {
-        if Some(ty) == self.types.string || self.types.is_grow(ty) {
+        if self.is_mono_instance || Some(ty) == self.types.string || self.types.is_grow(ty) {
             return;
         }
         match self.types.kind(ty).clone() {
@@ -2843,14 +2883,27 @@ impl<'a> FnChecker<'a> {
                             );
                         }
                         match self.types.kind(inner.ty).clone() {
-                            TypeKind::RawPtr { inner: elem, .. } => HirExpr {
-                                kind: HirExprKind::PtrDeref {
-                                    ptr: Box::new(inner),
-                                    elem,
-                                },
-                                ty: elem,
-                                span: sp,
-                            },
+                            TypeKind::RawPtr { inner: elem, .. } => {
+                                if !self.types.flags(elem).has(TypeFlags::IS_COPY) && elem != TypeInterner::ERROR {
+                                    let msg = format!(
+                                        "cannot implicitly copy non-Copy value of type {} through raw pointer dereference; use unsafe `ptr_read::[T](ptr)` to transfer ownership",
+                                        self.types.display(elem)
+                                    );
+                                    if self.is_mono_instance {
+                                        self.deferred_errors.push(("E0401", msg, sp));
+                                    } else {
+                                        self.diags.error("E0401", msg, sp);
+                                    }
+                                }
+                                HirExpr {
+                                    kind: HirExprKind::PtrDeref {
+                                        ptr: Box::new(inner),
+                                        elem,
+                                    },
+                                    ty: elem,
+                                    span: sp,
+                                }
+                            }
                             _ => {
                                 if inner.ty != TypeInterner::ERROR {
                                     self.diags.error(
@@ -3086,8 +3139,28 @@ impl<'a> FnChecker<'a> {
                                     let fty = vd.fields.get(i).copied().unwrap_or(TypeInterner::ERROR);
                                     let he = self.check_expr(a.expr, Some(fty));
                                     self.expect_ty(fty, he.ty, a.span);
-                                    self.check_move_transfer(&he, "enum payload");
-                                    hfields.push(he);
+                                    let is_explicit_move = a.is_move
+                                        || matches!(he.kind, HirExprKind::Unary { op: UnaryOp::Move, .. });
+                                    if !is_explicit_move {
+                                        self.check_move_transfer(&he, "enum payload");
+                                    }
+                                    let final_he = if a.is_move
+                                        && !matches!(he.kind, HirExprKind::Unary { op: UnaryOp::Move, .. })
+                                    {
+                                        self.record_move(&he);
+                                        let hty = he.ty;
+                                        HirExpr {
+                                            kind: HirExprKind::Unary {
+                                                op: UnaryOp::Move,
+                                                expr: Box::new(he),
+                                            },
+                                            ty: hty,
+                                            span: a.span,
+                                        }
+                                    } else {
+                                        he
+                                    };
+                                    hfields.push(final_he);
                                 }
                                 return HirExpr {
                                     kind: HirExprKind::EnumLit {
@@ -3343,6 +3416,65 @@ impl<'a> FnChecker<'a> {
             }
             ExprKind::Call { callee, type_args, args } => {
                 let cname = self.interner.get(*callee);
+                if (cname == "needs_drop" || cname == "is_copy") && !self.fns.contains_key(callee) {
+                    if type_args.len() != 1 || !args.is_empty() {
+                        self.diags.error(
+                            "E0107",
+                            format!("`{cname}` expects 1 type arg (`{cname}::[T]()`) and 0 value args"),
+                            sp,
+                        );
+                        return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                    }
+                    let q_ty = resolve_type_ast(self.ast, type_args[0], self.interner, self.types, self.struct_map, self.enum_map, self.diags);
+                    let flag = if cname == "needs_drop" { TypeFlags::NEEDS_DROP } else { TypeFlags::IS_COPY };
+                    return HirExpr {
+                        kind: HirExprKind::BoolLit(self.types.flags(q_ty).has(flag)),
+                        ty: TypeInterner::BOOL,
+                        span: sp,
+                    };
+                }
+                if (cname == "drop_in_place" || cname == "ptr_read") && !self.fns.contains_key(callee) {
+                    if !self.in_unsafe {
+                        self.diags.error("E0133", format!("call to `{cname}` requires `unsafe` block"), sp);
+                    }
+                    if type_args.len() != 1 || args.len() != 1 {
+                        self.diags.error(
+                            "E0107",
+                            format!("`{cname}` expects 1 type arg (`{cname}::[T](ptr)`) and 1 pointer argument"),
+                            sp,
+                        );
+                        return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                    }
+                    let q_ty = resolve_type_ast(self.ast, type_args[0], self.interner, self.types, self.struct_map, self.enum_map, self.diags);
+                    let ptr_e = self.check_expr(args[0].expr, None);
+                    match self.types.kind(ptr_e.ty).clone() {
+                        TypeKind::RawPtr { mutable, inner } if inner == q_ty => {
+                            if cname == "drop_in_place" && !mutable {
+                                self.diags.error("E0384", "`drop_in_place` requires a mutable `*mut T` pointer", sp);
+                            }
+                        }
+                        _ if ptr_e.ty != TypeInterner::ERROR => {
+                            self.diags.error(
+                                "E0308",
+                                format!("`{cname}` expects pointer to {}, found {}", self.types.display(q_ty), self.types.display(ptr_e.ty)),
+                                ptr_e.span,
+                            );
+                        }
+                        _ => {}
+                    }
+                    if cname == "drop_in_place" {
+                        return HirExpr {
+                            kind: HirExprKind::DropInPlace { ptr: Box::new(ptr_e), elem: q_ty },
+                            ty: TypeInterner::UNIT,
+                            span: sp,
+                        };
+                    }
+                    return HirExpr {
+                        kind: HirExprKind::PtrRead { ptr: Box::new(ptr_e), elem: q_ty },
+                        ty: q_ty,
+                        span: sp,
+                    };
+                }
                 if (cname == "size_of" || cname == "align_of") && !self.fns.contains_key(callee) {
                     if type_args.len() != 1 || !args.is_empty() {
                         self.diags.error(
@@ -4324,7 +4456,9 @@ impl<'a> FnChecker<'a> {
                 .copied()
                 .unwrap_or((ParamMode::Let, TypeInterner::ERROR));
             self.expect_ty(expected_ty, r_expr.ty, r_expr.span);
-            if expected_mode == ParamMode::Sink {
+            if expected_mode == ParamMode::Sink
+                && !matches!(r_expr.kind, HirExprKind::Unary { op: UnaryOp::Move, .. })
+            {
                 self.check_move_transfer(&r_expr, "method receiver");
             }
             if let HirExprKind::Local(lid) = r_expr.kind {
@@ -4932,5 +5066,116 @@ fn collect_expr_calls(ast: &Ast, eid: ExprId, out: &mut Vec<Symbol>) {
             }
         }
         _ => {}
+    }
+}
+
+fn collect_hir_stmt_calls(s: &HirStmt, out: &mut Vec<FuncId>) {
+    match s {
+        HirStmt::Let { init, .. } => collect_hir_expr_calls(init, out),
+        HirStmt::Assign { index, value, .. } => {
+            if let Some(ix) = index {
+                collect_hir_expr_calls(ix, out);
+            }
+            collect_hir_expr_calls(value, out);
+        }
+        HirStmt::Expr(e) => collect_hir_expr_calls(e, out),
+        HirStmt::Return(Some(e), _) => collect_hir_expr_calls(e, out),
+        HirStmt::Return(None, _) | HirStmt::Break(_) | HirStmt::Continue(_) => {}
+    }
+}
+
+fn collect_hir_block_calls(b: &HirBlock, out: &mut Vec<FuncId>) {
+    for s in &b.stmts {
+        collect_hir_stmt_calls(s, out);
+    }
+    if let Some(ref t) = b.tail {
+        collect_hir_expr_calls(t, out);
+    }
+}
+
+fn collect_hir_expr_calls(e: &HirExpr, out: &mut Vec<FuncId>) {
+    match &e.kind {
+        HirExprKind::Call { callee, args } => {
+            out.push(*callee);
+            for a in args {
+                collect_hir_expr_calls(&a.expr, out);
+            }
+        }
+        HirExprKind::StructLit { fields, .. } => {
+            for f in fields {
+                collect_hir_expr_calls(f, out);
+            }
+        }
+        HirExprKind::ArrayLit { elems: els, .. } | HirExprKind::EnumLit { fields: els, .. } => {
+            for x in els {
+                collect_hir_expr_calls(x, out);
+            }
+        }
+        HirExprKind::Print { args, .. } => {
+            for x in args {
+                collect_hir_expr_calls(x, out);
+            }
+        }
+        HirExprKind::Field { base, .. }
+        | HirExprKind::SliceFromStr { str_expr: base, .. }
+        | HirExprKind::PtrDeref { ptr: base, .. }
+        | HirExprKind::PtrRead { ptr: base, .. }
+        | HirExprKind::DropInPlace { ptr: base, .. }
+        | HirExprKind::PtrIsNull { ptr: base }
+        | HirExprKind::Unary { expr: base, .. }
+        | HirExprKind::Cast { expr: base, .. }
+        | HirExprKind::SliceLen { slice: base }
+        | HirExprKind::SlicePtr { slice: base } => {
+            collect_hir_expr_calls(base, out);
+        }
+        HirExprKind::Index { base, index, .. }
+        | HirExprKind::SliceIndex { slice: base, index, .. }
+        | HirExprKind::PtrStore { ptr: base, value: index, .. }
+        | HirExprKind::PtrAdd { ptr: base, offset: index, .. }
+        | HirExprKind::Binary { lhs: base, rhs: index, .. }
+        | HirExprKind::WrappingBinary { lhs: base, rhs: index, .. } => {
+            collect_hir_expr_calls(base, out);
+            collect_hir_expr_calls(index, out);
+        }
+        HirExprKind::SliceStore { index, value, .. } => {
+            collect_hir_expr_calls(index, out);
+            collect_hir_expr_calls(value, out);
+        }
+        HirExprKind::If { cond, then_block, else_block } => {
+            collect_hir_expr_calls(cond, out);
+            collect_hir_block_calls(then_block, out);
+            if let Some(ref eb) = else_block {
+                collect_hir_block_calls(eb, out);
+            }
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            collect_hir_expr_calls(scrutinee, out);
+            for a in arms {
+                collect_hir_block_calls(&a.body, out);
+            }
+        }
+        HirExprKind::While { cond, body } => {
+            collect_hir_expr_calls(cond, out);
+            collect_hir_block_calls(body, out);
+        }
+        HirExprKind::ForLoop { cond, step, body } => {
+            collect_hir_expr_calls(cond, out);
+            collect_hir_stmt_calls(step, out);
+            collect_hir_block_calls(body, out);
+        }
+        HirExprKind::Loop { body } | HirExprKind::Unsafe { body } | HirExprKind::Block(body) => {
+            collect_hir_block_calls(body, out);
+        }
+        HirExprKind::IntLit(_)
+        | HirExprKind::FloatLit(_)
+        | HirExprKind::BoolLit(_)
+        | HirExprKind::CharLit(_)
+        | HirExprKind::UnitLit
+        | HirExprKind::StrLit(_)
+        | HirExprKind::Local(_)
+        | HirExprKind::AddrOf { .. }
+        | HirExprKind::SliceFromArray { .. }
+        | HirExprKind::SliceFromGrow { .. }
+        | HirExprKind::Error => {}
     }
 }

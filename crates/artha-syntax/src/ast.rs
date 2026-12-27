@@ -201,6 +201,7 @@ pub struct FnDecl {
     pub params: Vec<ParamAst>,
     pub ret: Option<TypeAstId>,
     pub body: Option<BlockId>,
+    pub is_mono_instance: bool,
     pub span: Span,
 }
 

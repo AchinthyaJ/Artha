@@ -8,46 +8,77 @@ struct __Grow[T]:
     usize __len
     usize __cap
 
-    pub fn add(inout self, T value):
-        // SAFETY: the array uniquely owns its allocation. Limit length to
-        // i32::MAX so loop indices and byte sizes fit on x86-64.
+    pub fn add(inout self, sink T value):
+        usize elem_sz = size_of::[T]()
+        // SAFETY: the array uniquely owns its allocation. Bound both element
+        // count (i32::MAX) and total allocation bytes (isize::MAX).
         unsafe:
             if(self.__len == 2147483647usize):
                 abort()
+            if(elem_sz == 0usize):
+                self.__data = align_of::[T]() as *mut T
+                self.__cap = 2147483647usize
+                *(self.__data.add(self.__len)) = move value
+                self.__len += 1usize
+                return
             if(self.__len == self.__cap):
+                usize max_cap = 9223372036854775807usize / elem_sz
+                if(self.__len >= max_cap):
+                    abort()
                 usize cap = 4usize
                 if(self.__cap != 0usize):
-                    cap = self.__cap * 2usize
-                ptr = realloc(self.__data as *mut u8, cap * size_of::[T]())
+                    if(self.__cap > max_cap / 2usize):
+                        cap = max_cap
+                    else:
+                        cap = self.__cap * 2usize
+                if(cap > max_cap):
+                    cap = max_cap
+                *mut u8 ptr = realloc(self.__data as *mut u8, cap * elem_sz)
                 if(ptr.is_null()):
                     abort()
                 self.__data = ptr as *mut T
                 self.__cap = cap
-            *(self.__data.add(self.__len)) = value
+            *(self.__data.add(self.__len)) = move value
         self.__len += 1usize
 
-    pub fn T remove(inout self, int idx):
-        // SAFETY: bounds checked before shifting initialized elements left.
+    pub fn T remove(inout self, i64 idx):
+        // SAFETY: bounds checked before moving initialized elements left.
         unsafe:
-            if(idx < 0 or (idx as usize) >= self.__len):
+            if(idx < 0i64 or (idx as usize) >= self.__len):
                 abort()
-            T removed = *(self.__data.add(idx as usize))
-            usize i = (idx as usize) + 1usize
+            usize uidx = idx as usize
+            T removed = ptr_read::[T](self.__data.add(uidx) as *const T)
+            usize i = uidx + 1usize
             while(i < self.__len):
-                *(self.__data.add(i - 1usize)) = *(self.__data.add(i))
+                T elem = ptr_read::[T](self.__data.add(i) as *const T)
+                *(self.__data.add(i - 1usize)) = move elem
                 i += 1usize
             self.__len -= 1usize
-            return removed
+            return move removed
 
     pub fn clear(inout self):
-        self.__len = 0usize
+        if(needs_drop::[T]()):
+            while(self.__len > 0usize):
+                self.__len -= 1usize
+                unsafe:
+                    drop_in_place::[T](self.__data.add(self.__len))
+        else:
+            self.__len = 0usize
 
     pub fn drop(inout self):
-        // SAFETY: free accepts null and this is the unique owner.
-        unsafe:
-            free(self.__data as *mut u8)
+        if(needs_drop::[T]()):
+            while(self.__len > 0usize):
+                self.__len -= 1usize
+                unsafe:
+                    drop_in_place::[T](self.__data.add(self.__len))
+        // SAFETY: free accepts null; never free ZST sentinel.
+        if(size_of::[T]() > 0usize and not self.__data.is_null()):
+            unsafe:
+                free(self.__data as *mut u8)
 
 fn __Grow[T] __empty[T]():
+    if(size_of::[T]() == 0usize):
+        return __Grow::[T](__data: align_of::[T]() as *mut T, __len: 0usize, __cap: 2147483647usize)
     return __Grow::[T](__data: 0 as *mut T, __len: 0usize, __cap: 0usize)
 
 fn int __length[T](__Grow[T] xs):
@@ -60,12 +91,15 @@ fn T __get[T](__Grow[T] xs, i64 i):
             abort()
         return *(xs.__data.add(i as usize))
 
-fn __set[T](inout __Grow[T] xs, i64 i, T val):
-    // SAFETY: both bounds are checked before writing initialized storage.
+fn __set[T](inout __Grow[T] xs, i64 i, sink T val):
+    // SAFETY: both bounds are checked; drop old element before overwriting.
     unsafe:
         if(i < 0i64 or (i as usize) >= xs.__len):
             abort()
-        *(xs.__data.add(i as usize)) = val
+        *mut T slot = xs.__data.add(i as usize)
+        if(needs_drop::[T]()):
+            drop_in_place::[T](slot)
+        *slot = move val
 
-fn __push[T](inout __Grow[T] xs, T value):
-    xs.add(value)
+fn __push[T](inout __Grow[T] xs, sink T value):
+    xs.add(move value)

@@ -9,6 +9,7 @@ extern "C":
     fn *mut u8 fopen(*const u8 pathname, *const u8 mode)
     fn usize fwrite(*const u8 ptr, usize size, usize nmemb, *mut u8 stream)
     fn usize fread(*mut u8 ptr, usize size, usize nmemb, *mut u8 stream)
+    fn int ferror(*mut u8 stream)
     fn int fclose(*mut u8 stream)
 
 pub enum IoError:
@@ -18,6 +19,8 @@ pub enum IoError:
 
 fn *mut u8 to_cstr_checked(str path):
     Slice[u8] s = path.as_slice()
+    if(s.length >= 9223372036854775807usize):
+        return 0 as *mut u8
     unsafe:
         *mut u8 buf = malloc(s.length + 1usize)
         if(buf.is_null()):
@@ -81,7 +84,8 @@ pub fn Result[usize, IoError] read_into(str path, inout u8[] out):
                 out.add(chunk[i as int])
                 i += 1usize
             total += n
+        int ferr = ferror(f)
         int crc = fclose(f)
-        if(crc != 0):
+        if(ferr != 0 or crc != 0):
             return Result::[usize, IoError].Err(IoError.IoFailed)
         return Result::[usize, IoError].Ok(total)

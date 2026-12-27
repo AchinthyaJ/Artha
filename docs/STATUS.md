@@ -1,5 +1,30 @@
 # Artha implementation status
 
+**December 27, 2026 · `arthac 0.2.0` (`foundation/v0.3`) · x86-64 Linux**
+
+**Phase A (Memory Safety & Resource Management) is verified on `foundation/v0.3` with 61 workspace tests (0 failed, 0 ignored), direct Artha-code ASan/UBSan/TSan support (`--sanitize=address|undefined|thread`), automatic enum payload drop glue, reverse-order struct field drop, ZST safety, checked allocation (`try_new`/`try_with_capacity`/`try_reserve`/`try_push`), non-`Copy` ownership-transferring `Vec[T]`/`Box[T]`/`__Grow[T]`, `LD_PRELOAD` OOM injection tests, and `MSG_NOSIGNAL`/RAII socket wrappers.**
+
+Previously reported baseline numbers from `v0.2.0` (`32f42b3`) remain documented in the sections below. Note: Aurora Phase 0 audit files and ArthaGFX example repositories are not accessible in this environment; compatibility checks against them are pending.
+
+## Phase A verified fixes (`foundation/v0.3`)
+
+Verified by [phase_a_safety.rs](../crates/artha-driver/tests/phase_a_safety.rs) (8 tests, including ASan+LSan execution and `LD_PRELOAD` OOM injection):
+
+- **Checked allocation & OOM recovery:** `Vec[T]` (`try_with_capacity`, `try_reserve`, `try_push`), `Box[T]` (`try_new`), `__Grow[T]`, `prelude/str.artha`, and `fs.artha` guard byte-size calculations against `isize::MAX` overflow and check `malloc`/`realloc` for `NULL` without overwriting live pointers on failure.
+- **Non-`Copy` / `Drop` collections:** Added `drop_in_place::[T]`, `ptr_read::[T]`, `needs_drop::[T]`, and `is_copy::[T]`. `Vec[T]`, `Box[T]`, and `__Grow[T]` safely support `Drop` elements (`push`, `pop`, `remove`, `swap_remove`, `set`, `swap`, `clear`, `into_inner`, reverse-order `drop`). Raw-pointer dereference `*p` requires `Copy` (`E0401`, deferred on `is_mono_instance` methods until reachable). Fixed `Option`/`Result` variant construction ignoring `a.is_move` and `check_call_with_sig` ignoring `UnaryOp::Move` on `sink self` receivers.
+- **Automatic destruction fixes:** `artha-ir` now drops struct fields in reverse declaration order (`MEMORY_MODEL.md §2.7`), generates automatic enum payload drop glue (removing the `E0099` blocker on `Option[Drop]`/`Result[Drop, E]`), registers deferred-init `Drop` locals so they drop on exit, and drops `match` arm `Drop` bindings at arm scope exit.
+- **Enum ABI & ZST safety:** `sysv.rs` and `artha-cg-llvm` pass `enums` into `layout_of_all` and classify enums inside structs consistently with `LayoutCache`. ZST struct/array fields map to `[0 x i8]` in LLVM IR with null-value guards on stores/loads/GEPs.
+- **OS resource safety:** `artha.net` checks `setsockopt` return values, passes `MSG_NOSIGNAL` (`0x4000`) to `send` to avoid `SIGPIPE` process kills, and adds RAII `TcpListener`/`TcpStream` structs with `Drop`. `artha.fs` checks `ferror(f)` in `read_into`.
+- **Direct Artha sanitizer support (`--sanitize=address|undefined|thread`):**
+  - `address`: attaches `sanitize_address` and runs LLVM 23 `asan` pass **before** optimization passes, linking with `clang -fsanitize=address`. Verified to catch Artha heap-buffer-overflow.
+  - `undefined`: forces `OverflowMode::Trap` across all opt levels (`dev`/`lean`/`o2`/`o3`) and links with `clang -fsanitize=undefined`. Verified to trap `i32` overflow at `-O2`.
+  - `thread`: attaches `sanitize_thread` and runs `tsan-module`, linking with `clang -fsanitize=thread`. Verified on smoke test; full data-race stress testing awaits Phase H concurrency.
+  - `address` + `thread` is rejected loudly (incompatible shadow memory). `msan` is unsupported on this LLVM 23 Linux host (`opt -passes=msan` aborts with `unsupported operating system`).
+
+---
+
+## Previous `v0.2.0` (`artha.core`) summary
+
 **December 24, 2026 · `arthac 0.2.0` · x86-64 Linux**
 
 **`artha.core` passed a full language/compiler audit and the workspace now passes 53 tests (0 failed, 0 ignored).** The compiler builds offline with zero external Cargo dependencies, passes AIR and LLVM verification across all four optimization modes, and runs the complete [player example](../tests/run/player.artha). The previously reported definite-initialization and counted-loop `continue` bugs are fixed, along with 18 additional soundness, precedence/edge-case, parsing, formatting, and diagnostic defects uncovered during the Dec 24 audit.

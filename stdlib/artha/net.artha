@@ -37,13 +37,58 @@ fn SockAddrIn make_loopback_addr(u16 port):
         sin_zero: [0u8; 8]
     )
 
+pub struct TcpListener:
+    int fd
+
+    pub fn Result[TcpStream, NetError] accept(self):
+        match(tcp_accept(self.fd)):
+            case Result.Ok(cfd):
+                return Result::[TcpStream, NetError].Ok(TcpStream(fd: cfd))
+            case Result.Err(e):
+                return Result::[TcpStream, NetError].Err(e)
+
+    pub fn close_now(inout self):
+        if(self.fd >= 0):
+            unsafe:
+                close(self.fd)
+            self.fd = -1
+
+    fn drop(inout self):
+        if(self.fd >= 0):
+            unsafe:
+                close(self.fd)
+            self.fd = -1
+
+pub struct TcpStream:
+    int fd
+
+    pub fn Result[usize, NetError] write_all(self, Slice[u8] data):
+        return tcp_write_all(self.fd, data)
+
+    pub fn Result[usize, NetError] read_some(self, MutSlice[u8] buf):
+        return tcp_read_some(self.fd, buf)
+
+    pub fn close_now(inout self):
+        if(self.fd >= 0):
+            unsafe:
+                close(self.fd)
+            self.fd = -1
+
+    fn drop(inout self):
+        if(self.fd >= 0):
+            unsafe:
+                close(self.fd)
+            self.fd = -1
+
 pub fn Result[int, NetError] tcp_listen_loopback(u16 port):
     unsafe:
         int fd = socket(2, 1, 0)
         if(fd < 0):
             return Result::[int, NetError].Err(NetError.SocketFailed)
         int one = 1
-        setsockopt(fd, 1, 2, addr_of(one) as *const u8, 4u32)
+        if(setsockopt(fd, 1, 2, addr_of(one) as *const u8, 4u32) != 0):
+            close(fd)
+            return Result::[int, NetError].Err(NetError.BindFailed)
         SockAddrIn sa = make_loopback_addr(port)
         if(bind(fd, addr_of(sa) as *const u8, 16u32) != 0):
             close(fd)
@@ -52,6 +97,20 @@ pub fn Result[int, NetError] tcp_listen_loopback(u16 port):
             close(fd)
             return Result::[int, NetError].Err(NetError.ListenFailed)
         return Result::[int, NetError].Ok(fd)
+
+pub fn Result[TcpListener, NetError] tcp_listener_loopback(u16 port):
+    match(tcp_listen_loopback(port)):
+        case Result.Ok(fd):
+            return Result::[TcpListener, NetError].Ok(TcpListener(fd: fd))
+        case Result.Err(e):
+            return Result::[TcpListener, NetError].Err(e)
+
+pub fn Result[TcpStream, NetError] tcp_stream_connect_loopback(u16 port):
+    match(tcp_connect_loopback(port)):
+        case Result.Ok(fd):
+            return Result::[TcpStream, NetError].Ok(TcpStream(fd: fd))
+        case Result.Err(e):
+            return Result::[TcpStream, NetError].Err(e)
 
 pub fn Result[int, NetError] tcp_accept(int listener_fd):
     unsafe:
@@ -76,7 +135,8 @@ pub fn Result[usize, NetError] tcp_write_all(int fd, Slice[u8] data):
         usize sent = 0usize
         while(sent < data.length):
             *const u8 p = data.as_ptr().add(sent)
-            isize n = send(fd, p, data.length - sent, 0)
+            // MSG_NOSIGNAL (0x4000 = 16384 on Linux): return EPIPE instead of killing process.
+            isize n = send(fd, p, data.length - sent, 16384)
             if(n <= 0isize):
                 return Result::[usize, NetError].Err(NetError.IoFailed)
             sent += n as usize

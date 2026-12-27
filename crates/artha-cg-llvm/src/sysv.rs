@@ -72,10 +72,11 @@ fn classify_fields(
     base_offset: u64,
     types: &TypeInterner,
     structs: &[StructDef],
+    enums: &[artha_sema::EnumDef],
     layouts: &mut LayoutCache,
     slots: &mut [Eightbyte; 2],
 ) {
-    let lay = layouts.layout_of(ty, types, structs);
+    let lay = layouts.layout_of_all(ty, types, structs, enums);
     match types.kind(ty).clone() {
         TypeKind::Unit | TypeKind::Never => {}
         TypeKind::Struct(sid) => {
@@ -86,9 +87,33 @@ fn classify_fields(
                     base_offset + lay.field_offsets[fi],
                     types,
                     structs,
+                    enums,
                     layouts,
                     slots,
                 );
+            }
+        }
+        TypeKind::Enum(_) => {
+            if lay.size == 0 {
+                return;
+            }
+            // Enum layout in LLVM matches `{ [n_chunks x chunk_ty] }` (integer chunks),
+            // so classify each occupied eightbyte as Integer.
+            let mut off = 0u64;
+            while off < lay.size {
+                let abs_off = base_offset + off;
+                let idx = (abs_off / 8) as usize;
+                if idx >= 2 {
+                    slots[0].class = RegClass::Memory;
+                    return;
+                }
+                let step = (8 - (abs_off % 8)).min(lay.size - off);
+                let end_in_slot = ((abs_off % 8) + step) as u8;
+                slots[idx].class = merge_class(slots[idx].class, RegClass::Integer);
+                if end_in_slot > slots[idx].size {
+                    slots[idx].size = end_in_slot;
+                }
+                off += step;
             }
         }
         TypeKind::Slice { .. } => {
@@ -96,9 +121,9 @@ fn classify_fields(
             slots[1] = Eightbyte { class: RegClass::Integer, size: 8, has_f64: false, f32_count: 0 };
         }
         TypeKind::Array { elem, len } => {
-            let el = layouts.layout_of(elem, types, structs);
+            let el = layouts.layout_of_all(elem, types, structs, enums);
             for i in 0..len {
-                classify_fields(elem, base_offset + i * el.size, types, structs, layouts, slots);
+                classify_fields(elem, base_offset + i * el.size, types, structs, enums, layouts, slots);
             }
         }
         other => {
@@ -135,18 +160,45 @@ pub fn classify_type(
     ty: TypeId,
     types: &TypeInterner,
     structs: &[StructDef],
+    enums: &[artha_sema::EnumDef],
     layouts: &mut LayoutCache,
     is_return: bool,
 ) -> PassAbi {
     match types.kind(ty) {
         TypeKind::Unit | TypeKind::Never => PassAbi::Ignore,
-        TypeKind::Enum(_) => PassAbi::Direct(DirectKind::Scalar),
+        TypeKind::Enum(_) => {
+            let lay = layouts.layout_of_all(ty, types, structs, enums);
+            if lay.enum_payload_size == 0 {
+                return PassAbi::Direct(DirectKind::Scalar);
+            }
+            if lay.size > 16 {
+                return if is_return {
+                    PassAbi::IndirectSret
+                } else {
+                    PassAbi::IndirectByVal
+                };
+            }
+            let mut slots = [Eightbyte::default(); 2];
+            classify_fields(ty, 0, types, structs, enums, layouts, &mut slots);
+            if slots[0].class == RegClass::Memory || slots[1].class == RegClass::Memory {
+                return if is_return {
+                    PassAbi::IndirectSret
+                } else {
+                    PassAbi::IndirectByVal
+                };
+            }
+            if slots[1].class == RegClass::NoClass {
+                PassAbi::Direct(DirectKind::One(slots[0]))
+            } else {
+                PassAbi::Direct(DirectKind::Two(slots[0], slots[1]))
+            }
+        }
         TypeKind::Slice { .. } => PassAbi::Direct(DirectKind::Two(
             Eightbyte { class: RegClass::Integer, size: 8, has_f64: false, f32_count: 0 },
             Eightbyte { class: RegClass::Integer, size: 8, has_f64: false, f32_count: 0 },
         )),
         TypeKind::Struct(_) => {
-            let lay = layouts.layout_of(ty, types, structs);
+            let lay = layouts.layout_of_all(ty, types, structs, enums);
             if lay.size == 0 {
                 return PassAbi::Ignore;
             }
@@ -158,7 +210,7 @@ pub fn classify_type(
                 };
             }
             let mut slots = [Eightbyte::default(); 2];
-            classify_fields(ty, 0, types, structs, layouts, &mut slots);
+            classify_fields(ty, 0, types, structs, enums, layouts, &mut slots);
             if slots[0].class == RegClass::Memory || slots[1].class == RegClass::Memory {
                 return if is_return {
                     PassAbi::IndirectSret
@@ -189,26 +241,31 @@ pub fn classify_fn(
     ret_ty: TypeId,
     types: &TypeInterner,
     structs: &[StructDef],
+    enums: &[artha_sema::EnumDef],
     layouts: &mut LayoutCache,
 ) -> FnAbi {
-    let ret = classify_type(ret_ty, types, structs, layouts, true);
+    let ret = classify_type(ret_ty, types, structs, enums, layouts, true);
     let mut rem_int: i32 = if ret == PassAbi::IndirectSret { 5 } else { 6 };
     let mut rem_sse: i32 = 8;
     let mut args = Vec::with_capacity(param_tys.len());
 
     for &(ty, is_inout) in param_tys {
         if is_inout {
-            rem_int -= 1;
+            if rem_int > 0 {
+                rem_int -= 1;
+            }
             args.push(PassAbi::Direct(DirectKind::Scalar));
             continue;
         }
-        let mut abi = classify_type(ty, types, structs, layouts, false);
+        let mut abi = classify_type(ty, types, structs, enums, layouts, false);
         match &abi {
             PassAbi::Ignore | PassAbi::IndirectByVal | PassAbi::IndirectSret => {}
             PassAbi::Direct(DirectKind::Scalar) => {
                 if matches!(types.kind(ty), TypeKind::F32 | TypeKind::F64) {
-                    rem_sse -= 1;
-                } else {
+                    if rem_sse > 0 {
+                        rem_sse -= 1;
+                    }
+                } else if rem_int > 0 {
                     rem_int -= 1;
                 }
             }
@@ -289,12 +346,12 @@ mod tests {
         let structs = vec![s_mixed8.clone(), s_ff8.clone(), s_fd16.clone(), s_big24.clone()];
 
         // { i32, f32 } -> merged INTEGER eightbyte
-        match classify_type(s_mixed8.ty_id, &types, &structs, &mut layouts, true) {
+        match classify_type(s_mixed8.ty_id, &types, &structs, &[], &mut layouts, true) {
             PassAbi::Direct(DirectKind::One(eb)) => assert_eq!(eb.class, RegClass::Integer),
             other => panic!("unexpected {other:?}"),
         }
         // { f32, f32 } -> SSE with 2 f32s (<2 x float>)
-        match classify_type(s_ff8.ty_id, &types, &structs, &mut layouts, true) {
+        match classify_type(s_ff8.ty_id, &types, &structs, &[], &mut layouts, true) {
             PassAbi::Direct(DirectKind::One(eb)) => {
                 assert_eq!(eb.class, RegClass::Sse);
                 assert_eq!(eb.f32_count, 2);
@@ -302,7 +359,7 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         // { f64, i32, i32 } -> SSE + INTEGER
-        match classify_type(s_fd16.ty_id, &types, &structs, &mut layouts, true) {
+        match classify_type(s_fd16.ty_id, &types, &structs, &[], &mut layouts, true) {
             PassAbi::Direct(DirectKind::Two(e0, e1)) => {
                 assert_eq!(e0.class, RegClass::Sse);
                 assert_eq!(e1.class, RegClass::Integer);
@@ -310,8 +367,8 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         // 24-byte struct -> sret / byval
-        assert_eq!(classify_type(s_big24.ty_id, &types, &structs, &mut layouts, true), PassAbi::IndirectSret);
-        assert_eq!(classify_type(s_big24.ty_id, &types, &structs, &mut layouts, false), PassAbi::IndirectByVal);
+        assert_eq!(classify_type(s_big24.ty_id, &types, &structs, &[], &mut layouts, true), PassAbi::IndirectSret);
+        assert_eq!(classify_type(s_big24.ty_id, &types, &structs, &[], &mut layouts, false), PassAbi::IndirectByVal);
         assert_eq!(layouts.layout_of(s_big24.ty_id, &types, &structs).size, 24);
     }
 }

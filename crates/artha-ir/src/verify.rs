@@ -98,7 +98,12 @@ pub fn verify_function(f: &AirFunction, types: &TypeInterner) -> Result<(), Vec<
                         err(&mut errs, format!("v{} slices invalid local {}", vid.0, local.0));
                     }
                 }
-                InstKind::SliceLen(s) | InstKind::SlicePtr(s) | InstKind::ExtractEnumTag { val: s, .. } | InstKind::ExtractEnumField { val: s, .. } => {
+                InstKind::SliceLen(s)
+                | InstKind::SlicePtr(s)
+                | InstKind::ExtractEnumTag { val: s, .. }
+                | InstKind::ExtractEnumField { val: s, .. }
+                | InstKind::EnumTagAtPtr { ptr: s, .. }
+                | InstKind::EnumFieldAddr { ptr: s, .. } => {
                     check_val(&mut errs, *s);
                 }
                 InstKind::SliceFromPtrLen { ptr, len } => {

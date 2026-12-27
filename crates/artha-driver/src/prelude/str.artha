@@ -45,6 +45,8 @@ fn __write(__Str text):
 fn __Str __str_from_bytes(*const u8 src, usize len):
     usize header = size_of::[usize]()
     unsafe:
+        if(len > 9223372036854775807usize - header - 1usize):
+            abort()
         *mut u8 buf = malloc(header + len + 1usize)
         if(buf.is_null()):
             abort()
@@ -324,6 +326,8 @@ fn f64 __parse_f64(__Str s):
         u8 first = *(s.__bytes.add(0usize))
         // Reject leading whitespace (strtod skips it silently).
         if(first == 32u8 or first == 9u8 or first == 10u8 or first == 13u8 or first == 11u8 or first == 12u8):
+            abort()
+        if(s.__len >= 9223372036854775807usize):
             abort()
         *mut u8 cbuf = malloc(s.__len + 1usize)
         if(cbuf.is_null()):

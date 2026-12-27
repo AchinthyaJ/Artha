@@ -63,6 +63,12 @@ Note: `panic=abort` tests assert nonzero abort exit code via subprocess (`@mode:
 
 ## 4. Sanitizers & Minimum Dec 29 Validation Gate
 
+- **Direct Artha codegen sanitizers (`IMPLEMENTED` on `foundation/v0.3`):**
+  - `--sanitize=address`: attaches `sanitize_address`, runs LLVM 23 `asan` pass **before** optimizations, links with `clang -fsanitize=address` (includes LSan).
+  - `--sanitize=undefined`: forces `OverflowMode::Trap` across all opt levels and links with `clang -fsanitize=undefined`.
+  - `--sanitize=thread`: attaches `sanitize_thread`, runs LLVM 23 `tsan-module` pass **before** optimizations, links with `clang -fsanitize=thread`.
+  - **Compatible combination:** `--sanitize=address,undefined`.
+  - **Unsupported / rejected:** `--sanitize=address,thread` (incompatible shadow memory — rejected loudly); MSan (`opt -passes=msan` aborts with `unsupported operating system` on this LLVM 23 Linux host).
 - Host `unsafe` modules (`artha-cg-llvm/src/sys.rs`, arena internals, `mmap`): test under Valgrind/ASan/UBSan or Miri where applicable.
 - C-FFI ABI test binaries: compile C side with `clang -fsanitize=address,undefined` to catch stack misalignment or overrun bugs.
 - **Dec 29 gate:** Zero lexer/parser panics; UI tests for `ADR-006`/`ADR-007` core rules (explicit `move`, `inout` exclusivity, non-escaping `Slice`/`Str`, `if`/`elif`/`else` chaining, `::[T]`, `i32` default, optional cond parens, mandatory braces); `clang` ABI scalar + >16B struct test; 10+ differential tests vs `rustc`; 100% `verify_function` + `LLVMVerifyModule` pass rate.

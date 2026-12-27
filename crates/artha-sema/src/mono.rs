@@ -407,7 +407,13 @@ impl<'a> Mono<'a> {
             let methods = sd
                 .methods
                 .iter()
-                .map(|fd| self.rewrite_fn(fd, fd.name, &sub_env, depth + 1))
+                .map(|fd| {
+                    let mut m = self.rewrite_fn(fd, fd.name, &sub_env, depth + 1);
+                    if self.interner.get(fd.name) != "drop" {
+                        m.is_mono_instance = true;
+                    }
+                    m
+                })
                 .collect();
             self.out.structs.push(StructDecl {
                 is_pub: sd.is_pub,
@@ -512,7 +518,13 @@ impl<'a> Mono<'a> {
             let methods = imp
                 .methods
                 .iter()
-                .map(|fd| self.rewrite_fn(fd, fd.name, &sub_env, depth))
+                .map(|fd| {
+                    let mut m = self.rewrite_fn(fd, fd.name, &sub_env, depth);
+                    if self.interner.get(fd.name) != "drop" {
+                        m.is_mono_instance = true;
+                    }
+                    m
+                })
                 .collect();
             self.out.impls.push(ImplDecl {
                 type_params: Vec::new(),
@@ -526,7 +538,10 @@ impl<'a> Mono<'a> {
 
     fn request_fn(&mut self, name: Symbol, args: &[CanonTy], span: Span, depth: u32) -> Symbol {
         let raw_name = self.interner.get(name);
-        if raw_name == "size_of" || raw_name == "align_of" {
+        if matches!(
+            raw_name,
+            "size_of" | "align_of" | "needs_drop" | "is_copy" | "drop_in_place" | "ptr_read"
+        ) {
             return name;
         }
         self.raw_requests += 1;
@@ -726,6 +741,10 @@ impl<'a> Mono<'a> {
         let ret = fd.ret.map(|r| self.rewrite_type(r, env, depth));
         let body = fd.body.map(|b| self.rewrite_block(b, env, depth));
         self.locals.pop();
+        let mut is_mono_inst = fd.is_mono_instance;
+        if matches!(self.interner.get(fd.name), "$empty" | "$length" | "$get" | "$set" | "$push") {
+            is_mono_inst = true;
+        }
         FnDecl {
             is_pub: fd.is_pub,
             is_extern_c: fd.is_extern_c,
@@ -735,6 +754,7 @@ impl<'a> Mono<'a> {
             params,
             ret,
             body,
+            is_mono_instance: is_mono_inst,
             span: fd.span,
         }
     }
@@ -912,7 +932,10 @@ impl<'a> Mono<'a> {
             },
             ExprKind::Call { callee, type_args, args } => {
                 let raw_name = self.interner.get(callee).to_owned();
-                let is_layout_builtin = raw_name == "size_of" || raw_name == "align_of";
+                let is_layout_builtin = matches!(
+                    raw_name.as_str(),
+                    "size_of" | "align_of" | "needs_drop" | "is_copy" | "drop_in_place" | "ptr_read"
+                );
                 let (final_callee, final_targs) = if !type_args.is_empty() {
                     if is_layout_builtin {
                         let rewritten: Vec<TypeAstId> = type_args.iter().map(|&t| self.rewrite_type(t, env, depth)).collect();

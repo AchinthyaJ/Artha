@@ -1,28 +1,66 @@
 // Explicit heap-owning unique pointer (ADR-006, ADR-012).
+// Checked allocation with recoverable `try_new`, ZST safety, and full Drop glue.
+
+import artha.core.option
 
 extern "C":
     fn *mut u8 malloc(usize size)
     fn free(*mut u8 ptr)
+    fn abort()
 
 pub struct Box[T]:
     *mut T ptr
 
 impl[T] Box[T]:
-    pub fn Self new(T val):
-        sz = size_of::[T]()
+    pub fn Result[Self, AllocError] try_new(sink T val):
+        usize sz = size_of::[T]()
+        if(sz == 0usize):
+            // ZST: never call malloc(0); return aligned non-null sentinel.
+            *mut T sentinel = align_of::[T]() as *mut T
+            unsafe:
+                *sentinel = move val
+            return Result::[Self, AllocError].Ok(Self(ptr: sentinel))
         unsafe:
-            p = malloc(sz) as *mut T
-            *p = val
-            return Self(ptr: p)
+            *mut u8 raw = malloc(sz)
+            if(raw.is_null()):
+                return Result::[Self, AllocError].Err(AllocError.OutOfMemory)
+            *mut T p = raw as *mut T
+            *p = move val
+            return Result::[Self, AllocError].Ok(Self(ptr: p))
 
+    pub fn Self new(sink T val):
+        match(Self.try_new(move val)):
+            case Result.Ok(b):
+                return move b
+            case Result.Err(_):
+                unsafe:
+                    abort()
+        return Self(ptr: 0 as *mut T)
+
+    // Copy accessor: rejected at compile time (E0401) if called on non-Copy T.
     pub fn T get(self):
         unsafe:
             return *(self.ptr)
 
-    pub fn set(inout self, T val):
+    pub fn set(inout self, sink T val):
         unsafe:
-            *(self.ptr) = val
+            if(needs_drop::[T]()):
+                drop_in_place::[T](self.ptr)
+            *(self.ptr) = move val
+
+    pub fn T into_inner(sink self):
+        *mut T p = self.ptr
+        self.ptr = 0 as *mut T
+        unsafe:
+            T val = ptr_read::[T](p as *const T)
+            if(size_of::[T]() > 0usize and not p.is_null()):
+                free(p as *mut u8)
+            return move val
 
     fn drop(inout self):
-        unsafe:
-            free(self.ptr as *mut u8)
+        if(not self.ptr.is_null()):
+            unsafe:
+                if(needs_drop::[T]()):
+                    drop_in_place::[T](self.ptr)
+                if(size_of::[T]() > 0usize):
+                    free(self.ptr as *mut u8)

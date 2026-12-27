@@ -236,12 +236,13 @@ fn move_and_drop_negative_diagnostics() {
     .unwrap_err();
     assert!(e_alias.contains("E0412"), "expected E0412, got: {e_alias}");
 
-    // E0099: Drop field inside enum without custom drop rejected
-    let e_enum = compile_and_run(
+    // Automatic enum payload drop glue: Empty must not drop; Hold(Res) must drop payload.
+    let enum_drop = compile_and_run(
         "m_enum_drop",
-        &format!("{base}enum Wrap:\n    Empty\n    Hold(Res)\nfn int main():\n    return 0\n"),
+        &format!("{base}enum Wrap:\n    Empty\n    Hold(Res)\nfn int main():\n    Wrap e = Wrap.Empty\n    Wrap h = Wrap.Hold(Res(id: 77))\n    return 0\n"),
         OptLevel::Dev,
     )
-    .unwrap_err();
-    assert!(e_enum.contains("E0099"), "expected E0099, got: {e_enum}");
+    .expect("enum payload drop should now compile cleanly");
+    assert!(enum_drop.status.success(), "stderr={}", String::from_utf8_lossy(&enum_drop.stderr));
+    assert_eq!(String::from_utf8_lossy(&enum_drop.stdout), "77\n");
 }

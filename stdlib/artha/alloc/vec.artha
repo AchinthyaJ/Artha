@@ -1,10 +1,12 @@
-// Growable heap vector with deterministic Drop (ADR-006, ADR-012).
+// Growable heap vector with checked allocation, ZST safety, and deterministic
+// Drop for both Copy and non-Copy owning elements (ADR-006, ADR-012).
 
 import artha.core.option
 
 extern "C":
     fn *mut u8 realloc(*mut u8 ptr, usize size)
     fn free(*mut u8 ptr)
+    fn abort()
 
 pub struct Vec[T]:
     pub *mut T ptr
@@ -13,42 +15,176 @@ pub struct Vec[T]:
 
 impl[T] Vec[T]:
     pub fn Self new():
+        if(size_of::[T]() == 0usize):
+            return Self(ptr: align_of::[T]() as *mut T, len: 0usize, cap: 9223372036854775807usize)
         return Self(ptr: 0 as *mut T, len: 0usize, cap: 0usize)
 
-    pub fn Self with_capacity(usize cap):
+    pub fn Result[Self, AllocError] try_with_capacity(usize cap):
         if(cap == 0usize):
-            return Self.new()
-        bytes = cap * size_of::[T]()
+            return Result::[Self, AllocError].Ok(Self.new())
+        usize elem_sz = size_of::[T]()
+        if(elem_sz == 0usize):
+            return Result::[Self, AllocError].Ok(Self.new())
+        if(cap > 9223372036854775807usize / elem_sz):
+            return Result::[Self, AllocError].Err(AllocError.Overflow)
+        usize bytes = cap * elem_sz
         unsafe:
-            p = realloc(0 as *mut u8, bytes) as *mut T
-            return Self(ptr: p, len: 0usize, cap: cap)
+            *mut u8 raw = realloc(0 as *mut u8, bytes)
+            if(raw.is_null()):
+                return Result::[Self, AllocError].Err(AllocError.OutOfMemory)
+            return Result::[Self, AllocError].Ok(Self(ptr: raw as *mut T, len: 0usize, cap: cap))
 
-    pub fn push(inout self, T val):
-        if(self.len == self.cap):
-            new_cap = 4usize
-            if(self.cap > 0usize):
+    pub fn Self with_capacity(usize cap):
+        match(Self.try_with_capacity(cap)):
+            case Result.Ok(v):
+                return move v
+            case Result.Err(_):
+                unsafe:
+                    abort()
+        return Self.new()
+
+    pub fn bool is_empty(self):
+        return self.len == 0usize
+
+    pub fn Result[usize, AllocError] try_reserve(inout self, usize additional):
+        if(additional == 0usize):
+            return Result::[usize, AllocError].Ok(self.cap)
+        usize elem_sz = size_of::[T]()
+        if(elem_sz == 0usize):
+            if(self.len > 9223372036854775807usize - additional):
+                return Result::[usize, AllocError].Err(AllocError.Overflow)
+            return Result::[usize, AllocError].Ok(self.cap)
+        if(self.len > 9223372036854775807usize - additional):
+            return Result::[usize, AllocError].Err(AllocError.Overflow)
+        usize needed = self.len + additional
+        if(needed <= self.cap):
+            return Result::[usize, AllocError].Ok(self.cap)
+        usize max_cap = 9223372036854775807usize / elem_sz
+        if(needed > max_cap):
+            return Result::[usize, AllocError].Err(AllocError.Overflow)
+        usize new_cap = 4usize
+        if(self.cap > 0usize):
+            if(self.cap > max_cap / 2usize):
+                new_cap = max_cap
+            else:
                 new_cap = self.cap * 2usize
-            bytes = new_cap * size_of::[T]()
-            unsafe:
-                self.ptr = realloc(self.ptr as *mut u8, bytes) as *mut T
-            self.cap = new_cap
+        if(new_cap < needed):
+            new_cap = needed
+        usize bytes = new_cap * elem_sz
         unsafe:
-            *(self.ptr.add(self.len)) = val
-        self.len += 1usize
+            *mut u8 raw = realloc(self.ptr as *mut u8, bytes)
+            if(raw.is_null()):
+                // Keep self.ptr and self.cap intact on allocation failure.
+                return Result::[usize, AllocError].Err(AllocError.OutOfMemory)
+            self.ptr = raw as *mut T
+        self.cap = new_cap
+        return Result::[usize, AllocError].Ok(self.cap)
 
+    pub fn reserve(inout self, usize additional):
+        match(self.try_reserve(additional)):
+            case Result.Ok(_):
+                return
+            case Result.Err(_):
+                unsafe:
+                    abort()
+
+    pub fn Result[usize, AllocError] try_push(inout self, sink T val):
+        if(self.len == self.cap):
+            match(self.try_reserve(1usize)):
+                case Result.Ok(_):
+                    usize _ok = 0usize
+                case Result.Err(e):
+                    return Result::[usize, AllocError].Err(e)
+        unsafe:
+            *(self.ptr.add(self.len)) = move val
+        self.len += 1usize
+        return Result::[usize, AllocError].Ok(self.len)
+
+    pub fn push(inout self, sink T val):
+        match(self.try_push(move val)):
+            case Result.Ok(_):
+                return
+            case Result.Err(_):
+                unsafe:
+                    abort()
+
+    // Copy accessor: rejected at compile time (E0401) if called on non-Copy T.
     pub fn Option[T] get(self, usize idx):
         if(idx >= self.len):
             return Option::[T].None
         unsafe:
             return Option::[T].Some(*(self.ptr.add(idx)))
 
-    pub fn set(inout self, usize idx, T val):
+    pub fn set(inout self, usize idx, sink T val):
         if(idx >= self.len):
+            unsafe:
+                abort()
+        unsafe:
+            *mut T slot = self.ptr.add(idx)
+            if(needs_drop::[T]()):
+                drop_in_place::[T](slot)
+            *slot = move val
+
+    pub fn Option[T] pop(inout self):
+        if(self.len == 0usize):
+            return Option::[T].None
+        self.len -= 1usize
+        unsafe:
+            T val = ptr_read::[T](self.ptr.add(self.len) as *const T)
+            return Option::[T].Some(move val)
+
+    pub fn Option[T] swap_remove(inout self, usize idx):
+        if(idx >= self.len):
+            return Option::[T].None
+        usize last = self.len - 1usize
+        unsafe:
+            T removed = ptr_read::[T](self.ptr.add(idx) as *const T)
+            if(idx != last):
+                T tail = ptr_read::[T](self.ptr.add(last) as *const T)
+                *(self.ptr.add(idx)) = move tail
+            self.len = last
+            return Option::[T].Some(move removed)
+
+    pub fn Option[T] remove(inout self, usize idx):
+        if(idx >= self.len):
+            return Option::[T].None
+        unsafe:
+            T removed = ptr_read::[T](self.ptr.add(idx) as *const T)
+            usize i = idx + 1usize
+            while(i < self.len):
+                T elem = ptr_read::[T](self.ptr.add(i) as *const T)
+                *(self.ptr.add(i - 1usize)) = move elem
+                i += 1usize
+            self.len -= 1usize
+            return Option::[T].Some(move removed)
+
+    pub fn swap(inout self, usize i, usize j):
+        if(i >= self.len or j >= self.len):
+            unsafe:
+                abort()
+        if(i == j):
             return
         unsafe:
-            *(self.ptr.add(idx)) = val
+            T a = ptr_read::[T](self.ptr.add(i) as *const T)
+            T b = ptr_read::[T](self.ptr.add(j) as *const T)
+            *(self.ptr.add(i)) = move b
+            *(self.ptr.add(j)) = move a
+
+    pub fn clear(inout self):
+        if(needs_drop::[T]()):
+            while(self.len > 0usize):
+                self.len -= 1usize
+                unsafe:
+                    drop_in_place::[T](self.ptr.add(self.len))
+        else:
+            self.len = 0usize
 
     fn drop(inout self):
-        if(!self.ptr.is_null()):
+        if(needs_drop::[T]()):
+            while(self.len > 0usize):
+                self.len -= 1usize
+                unsafe:
+                    drop_in_place::[T](self.ptr.add(self.len))
+        if(size_of::[T]() > 0usize and not self.ptr.is_null()):
             unsafe:
                 free(self.ptr as *mut u8)

@@ -171,6 +171,16 @@ pub enum InstKind {
         variant_idx: u32,
         field_idx: usize,
     },
+    EnumTagAtPtr {
+        ptr: ValueId,
+        enum_id: EnumId,
+    },
+    EnumFieldAddr {
+        ptr: ValueId,
+        enum_id: EnumId,
+        variant_idx: u32,
+        field_idx: usize,
+    },
     Print {
         args: Vec<ValueId>,
         newline: bool,
@@ -357,9 +367,22 @@ pub trait CodegenBackend {
 }
 
 pub fn lower_hir(module_name: &str, hir: &HirProgram, opt: OptLevel) -> AirModule {
-    let overflow = match opt {
-        OptLevel::Dev => OverflowMode::Trap,
-        OptLevel::Lean | OptLevel::ReleaseO2 | OptLevel::ReleaseO3 => OverflowMode::Wrap,
+    lower_hir_with_overflow(module_name, hir, opt, false)
+}
+
+pub fn lower_hir_with_overflow(
+    module_name: &str,
+    hir: &HirProgram,
+    opt: OptLevel,
+    force_trap: bool,
+) -> AirModule {
+    let overflow = if force_trap {
+        OverflowMode::Trap
+    } else {
+        match opt {
+            OptLevel::Dev => OverflowMode::Trap,
+            OptLevel::Lean | OptLevel::ReleaseO2 | OptLevel::ReleaseO3 => OverflowMode::Wrap,
+        }
     };
 
     let mut fns = Vec::with_capacity(hir.fns.len());
@@ -437,6 +460,7 @@ fn lower_fn(hf: &HirFn, types: &TypeInterner, structs: &[StructDef], enums: &[En
             terminated: Vec::new(),
             loop_stack: Vec::new(),
             loop_scope_depth: Vec::new(),
+            drop_registered: vec![false; hf.locals.len()],
             drop_flags,
             drop_scope_stack: vec![Vec::new()],
         };
@@ -457,6 +481,7 @@ fn lower_fn(hf: &HirFn, types: &TypeInterner, structs: &[StructDef], enums: &[En
                     let tv = lb.emit(InstKind::ConstBool(true), TypeInterner::BOOL);
                     lb.emit(InstKind::StoreLocal(fid, tv), TypeInterner::UNIT);
                     lb.drop_scope_stack[0].push((p.local, p.ty, fid));
+                    lb.drop_registered[p.local.0 as usize] = true;
                 }
             }
         }
@@ -486,6 +511,7 @@ struct FnLower<'a> {
     terminated: Vec<bool>,
     loop_stack: Vec<(BlockId, BlockId)>,
     loop_scope_depth: Vec<usize>,
+    drop_registered: Vec<bool>,
     drop_flags: Vec<Option<LocalId>>,
     drop_scope_stack: Vec<Vec<(LocalId, TypeId, LocalId)>>,
 }
@@ -523,10 +549,12 @@ impl<'a> FnLower<'a> {
                 if let Some(df) = self.structs[sid.0 as usize].drop_fn {
                     self.emit(InstKind::Call(df, vec![ptr]), TypeInterner::UNIT);
                 }
+                // Drop fields in reverse declaration order (MEMORY_MODEL.md §2.7).
                 let fields: Vec<(usize, TypeId)> = self.structs[sid.0 as usize]
                     .fields
                     .iter()
                     .enumerate()
+                    .rev()
                     .filter(|(_, fd)| self.types.flags(fd.ty).has(TypeFlags::NEEDS_DROP))
                     .map(|(i, fd)| (i, fd.ty))
                     .collect();
@@ -538,6 +566,67 @@ impl<'a> FnLower<'a> {
             TypeKind::Enum(eid) => {
                 if let Some(df) = self.enums[eid.0 as usize].drop_fn {
                     self.emit(InstKind::Call(df, vec![ptr]), TypeInterner::UNIT);
+                }
+                // Automatic payload drop glue: inspect tag and drop active variant's
+                // owning fields in reverse declaration order.
+                let variants: Vec<(u32, Vec<(usize, TypeId)>)> = self.enums[eid.0 as usize]
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .map(|(vi, vd)| {
+                        let fs = vd
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .filter(|(_, &fty)| self.types.flags(fty).has(TypeFlags::NEEDS_DROP))
+                            .map(|(fi, &fty)| (fi, fty))
+                            .collect::<Vec<_>>();
+                        (vi as u32, fs)
+                    })
+                    .filter(|(_, fs)| !fs.is_empty())
+                    .collect();
+                if !variants.is_empty() {
+                    let tag = self.emit(
+                        InstKind::EnumTagAtPtr { ptr, enum_id: eid },
+                        TypeInterner::U32,
+                    );
+                    let end_bb = self.new_block();
+                    for (vi, fs) in variants {
+                        let drop_bb = self.new_block();
+                        let next_bb = self.new_block();
+                        let tv = self.emit(InstKind::ConstInt(vi as u64), TypeInterner::U32);
+                        let eq = self.emit(InstKind::ICmp(IntCmp::Eq, tag, tv), TypeInterner::BOOL);
+                        self.set_term(
+                            self.cur_bb,
+                            Terminator::Branch {
+                                cond: eq,
+                                then_bb: drop_bb,
+                                else_bb: next_bb,
+                            },
+                        );
+                        self.cur_bb = drop_bb;
+                        for (fi, fty) in fs {
+                            let fp = self.emit(
+                                InstKind::EnumFieldAddr {
+                                    ptr,
+                                    enum_id: eid,
+                                    variant_idx: vi,
+                                    field_idx: fi,
+                                },
+                                fty,
+                            );
+                            self.emit_drop_at_ptr(fp, fty);
+                        }
+                        if !self.is_terminated(self.cur_bb) {
+                            self.set_term(self.cur_bb, Terminator::Jump(end_bb));
+                        }
+                        self.cur_bb = next_bb;
+                    }
+                    if !self.is_terminated(self.cur_bb) {
+                        self.set_term(self.cur_bb, Terminator::Jump(end_bb));
+                    }
+                    self.cur_bb = end_bb;
                 }
             }
             _ => {}
@@ -585,8 +674,11 @@ impl<'a> FnLower<'a> {
                     if let Some(fid) = self.drop_flags.get(local.0 as usize).copied().flatten() {
                         let tv = self.emit(InstKind::ConstBool(true), TypeInterner::BOOL);
                         self.emit(InstKind::StoreLocal(fid, tv), TypeInterner::UNIT);
-                        let ty = self.f.locals[local.0 as usize].ty;
-                        self.drop_scope_stack.last_mut().unwrap().push((*local, ty, fid));
+                        if !self.drop_registered[local.0 as usize] {
+                            let ty = self.f.locals[local.0 as usize].ty;
+                            self.drop_scope_stack.last_mut().unwrap().push((*local, ty, fid));
+                            self.drop_registered[local.0 as usize] = true;
+                        }
                     }
                 }
             }
@@ -659,6 +751,12 @@ impl<'a> FnLower<'a> {
                         if let Some(fid) = self.drop_flags.get(local.0 as usize).copied().flatten() {
                             let tv = self.emit(InstKind::ConstBool(true), TypeInterner::BOOL);
                             self.emit(InstKind::StoreLocal(fid, tv), TypeInterner::UNIT);
+                            // Deferred-init `Drop` local: register so it drops on exit.
+                            if !self.drop_registered[local.0 as usize] {
+                                let ty = self.f.locals[local.0 as usize].ty;
+                                self.drop_scope_stack[0].push((*local, ty, fid));
+                                self.drop_registered[local.0 as usize] = true;
+                            }
                         }
                     } else {
                         if self.types.flags(value.ty).has(TypeFlags::NEEDS_DROP) {
@@ -890,9 +988,16 @@ impl<'a> FnLower<'a> {
                 self.cur_bb = ok_bb;
                 self.emit(InstKind::SliceStore { slice_local: *slice_local, elem_ty: *elem, index: idx_u64, value: vv }, TypeInterner::UNIT)
             }
-            HirExprKind::PtrDeref { ptr, elem } => {
+            HirExprKind::PtrDeref { ptr, elem } | HirExprKind::PtrRead { ptr, elem } => {
                 let pv = self.lower_expr(ptr);
                 self.emit(InstKind::LoadPtr(pv, *elem), *elem)
+            }
+            HirExprKind::DropInPlace { ptr, elem } => {
+                let pv = self.lower_expr(ptr);
+                if self.types.flags(*elem).has(TypeFlags::NEEDS_DROP) {
+                    self.emit_drop_at_ptr(pv, *elem);
+                }
+                self.emit(InstKind::ConstUnit, TypeInterner::UNIT)
             }
             HirExprKind::PtrStore { ptr, value, .. } => {
                 let pv = self.lower_expr(ptr);
@@ -958,6 +1063,8 @@ impl<'a> FnLower<'a> {
                         }
                     }
                     self.cur_bb = body_bb;
+                    let arm_scope_depth = self.drop_scope_stack.len();
+                    self.drop_scope_stack.push(Vec::new());
                     if let HirPattern::Variant { enum_id, variant_idx, bindings } = &arm.pat {
                         for (fi, bopt) in bindings.iter().enumerate() {
                             if let Some(lid) = bopt {
@@ -972,14 +1079,24 @@ impl<'a> FnLower<'a> {
                                     lty,
                                 );
                                 self.emit(InstKind::StoreLocal(*lid, fv), TypeInterner::UNIT);
+                                if let Some(fid) = self.drop_flags.get(lid.0 as usize).copied().flatten() {
+                                    let tv = self.emit(InstKind::ConstBool(true), TypeInterner::BOOL);
+                                    self.emit(InstKind::StoreLocal(fid, tv), TypeInterner::UNIT);
+                                    if !self.drop_registered[lid.0 as usize] {
+                                        self.drop_scope_stack.last_mut().unwrap().push((*lid, lty, fid));
+                                        self.drop_registered[lid.0 as usize] = true;
+                                    }
+                                }
                             }
                         }
                     }
                     let _ = self.lower_block(&arm.body);
                     if !self.is_terminated(self.cur_bb) {
+                        self.emit_drops_down_to(arm_scope_depth, true);
                         any_open = true;
                         self.set_term(self.cur_bb, Terminator::Jump(end_bb));
                     }
+                    self.drop_scope_stack.pop();
                     self.cur_bb = next_bb;
                 }
                 if !self.is_terminated(self.cur_bb) {

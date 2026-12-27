@@ -5,6 +5,7 @@
 
 pub mod timings;
 
+pub use artha_cg_llvm::SanitizeFlags;
 use artha_cg_llvm::LlvmBackend;
 pub use artha_ir::OptLevel;
 use artha_ir::TargetSpec;
@@ -48,6 +49,19 @@ pub fn run_llvm_smoke(timings: &mut Timings) -> Result<usize, String> {
 }
 
 pub fn compile_file(opts: &CompileOptions, timings: &mut Timings) -> Result<CompileResult, String> {
+    compile_file_with_sanitize(opts, SanitizeFlags::default(), timings)
+}
+
+pub fn compile_file_with_sanitize(
+    opts: &CompileOptions,
+    sanitize: SanitizeFlags,
+    timings: &mut Timings,
+) -> Result<CompileResult, String> {
+    if sanitize.address && sanitize.thread {
+        return Err(
+            "error: cannot combine --sanitize=address and --sanitize=thread (incompatible shadow memory)\n".to_owned(),
+        );
+    }
     // Stage 1-4: Load module graph (root + transitive `import`s), lex, and parse into merged AST
     let mut sources = SourceMap::new();
     let mut diags = DiagSink::new();
@@ -90,7 +104,9 @@ pub fn compile_file(opts: &CompileOptions, timings: &mut Timings) -> Result<Comp
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("module");
-    let air = timings.measure("9_air_lower", || artha_ir::lower_hir(mod_name, &hir, opts.opt));
+    let air = timings.measure("9_air_lower", || {
+        artha_ir::lower_hir_with_overflow(mod_name, &hir, opts.opt, sanitize.undefined)
+    });
     timings.counters.air_insts_pre = air.total_insts();
     timings.counters.air_insts_post = air.total_insts();
 
@@ -122,7 +138,7 @@ pub fn compile_file(opts: &CompileOptions, timings: &mut Timings) -> Result<Comp
     };
     let (obj_buffers, llvm_ir_text) = timings
         .measure("10_11_llvm_codegen", || {
-            backend.compile_unit_cgus(
+            backend.compile_unit_cgus_with_sanitize(
                 &air,
                 &hir.types,
                 &hir.structs,
@@ -132,6 +148,7 @@ pub fn compile_file(opts: &CompileOptions, timings: &mut Timings) -> Result<Comp
                 requested_cgu,
                 opts.verify_ir,
                 opts.emit_llvm,
+                sanitize,
             )
         })
         .map_err(|e| e.message)?;
@@ -155,7 +172,7 @@ pub fn compile_file(opts: &CompileOptions, timings: &mut Timings) -> Result<Comp
             .map_err(|e| format!("failed to write object '{}': {e}", p.display()))?;
         obj_paths.push(p);
     }
-    let link_res = timings.measure("12_link", || link_executable(&obj_paths, &opts.output));
+    let link_res = timings.measure("12_link", || link_executable(&obj_paths, &opts.output, sanitize));
     for p in &obj_paths {
         let _ = std::fs::remove_file(p);
     }
@@ -331,13 +348,27 @@ fn temp_obj_path(out: &Path, idx: usize) -> PathBuf {
     PathBuf::from(p)
 }
 
-fn link_executable(objs: &[PathBuf], out: &Path) -> Result<(), String> {
+fn link_executable(objs: &[PathBuf], out: &Path, sanitize: SanitizeFlags) -> Result<(), String> {
     let linkers = ["-fuse-ld=mold", "-fuse-ld=lld", ""];
+    let mut san_list: Vec<&str> = Vec::new();
+    if sanitize.address {
+        san_list.push("address");
+    }
+    if sanitize.undefined {
+        san_list.push("undefined");
+    }
+    if sanitize.thread {
+        san_list.push("thread");
+    }
+    let san_flag = (!san_list.is_empty()).then(|| format!("-fsanitize={}", san_list.join(",")));
     let mut last_err = String::new();
     for flag in linkers {
         let mut cmd = Command::new("clang");
         if !flag.is_empty() {
             cmd.arg(flag);
+        }
+        if let Some(ref sf) = san_flag {
+            cmd.arg(sf);
         }
         for obj in objs {
             cmd.arg(obj);

@@ -811,6 +811,7 @@ impl<'a> Parser<'a> {
             params,
             ret,
             body,
+            is_mono_instance: false,
             span: start,
         })
     }
