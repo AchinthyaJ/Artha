@@ -1,6 +1,6 @@
 # Development Roadmap (`ROADMAP.md`)
 
-> **December 23, 2026** · [Verified implementation status](STATUS.md) records the current working tree, test results and open defects. This roadmap preserves historical milestone scopes and test counts.
+> **December 23, 2026** · This roadmap preserves historical milestone scopes and test counts.
 > **Active migration** · `ACCEPTED` ADR-017 supersedes ADR-016 and ADR-007. The native build includes the `IMPLEMENTED` hosted subset from ADR-018. Use [SPEC.md](SPEC.md) for current syntax.
 
 > **Execution priorities:** Day-1 `--timings` profiling, **early vertical integration** (minimal native executable through all 12 stages before expanding language surface), bounded parser/resource limits, proven-only LLVM alias attributes, expanded SysV AMD64 bidirectional ABI testing, and **smaller correct implementation over unsound deadlines**.

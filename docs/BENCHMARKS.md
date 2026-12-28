@@ -1,7 +1,7 @@
 # Benchmarking Methodology (`BENCHMARKS.md`)
 
 > **Status:** **`ACCEPTED` (ADR-015)** dual-track methodology. `benchmarks/run.py`, `benchmarks/gen_multimod.py`, and workloads **B1** (`b1_nbody_primes`), **B2** (two generated sizes), **B6** (`b6_datastructs`), and **B9** (`b9_voxel_bench`) are **`IMPLEMENTED`**; B3, B4, B5, B7, B8 remain `PROPOSED`.
-> **`IMPLEMENTED` v0.2 migration** · The three kernels and both generated sizes now use type-first syntax. See the [local Artha and Rust measurements](RUST_COMPARISON.md) for results and limits.
+> **`IMPLEMENTED` v0.2 migration** · The three kernels and both generated sizes now use type-first syntax.
 > Cross-references: [PERFORMANCE.md](PERFORMANCE.md), [CODEGEN.md](CODEGEN.md), [TESTING.md](TESTING.md), [DECISIONS.md](DECISIONS.md).
 
 ---
