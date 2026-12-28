@@ -26,7 +26,7 @@ pub enum OptLevel {
     ReleaseO3,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum OverflowMode {
     Trap,
     Wrap,
@@ -66,7 +66,7 @@ pub struct AirLocal {
     pub is_inout_ptr: bool,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum IntCmp {
     Eq,
     Ne,
@@ -80,7 +80,7 @@ pub enum IntCmp {
     UGe,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FloatCmp {
     Eq,
     Ne,
@@ -90,7 +90,7 @@ pub enum FloatCmp {
     Ge,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum InstKind {
     ConstInt(u64),
     ConstFloat(u64),
@@ -395,7 +395,7 @@ pub fn lower_hir_with_overflow(
         entry_fn: hir.entry_fn,
     };
     if !matches!(opt, OptLevel::Dev) {
-        opt::optimize_module(&mut module);
+        opt::optimize_module(&mut module, &hir.types);
     }
     module
 }
