@@ -25,6 +25,65 @@ pub struct SanitizeFlags {
 
 pub struct LlvmBackend;
 
+/// Scalars that have the same C-ABI passing convention on every supported target.
+fn is_c_scalar(types: &TypeInterner, ty: TypeId) -> bool {
+    use TypeKind as K;
+    matches!(
+        types.kind(ty),
+        K::Unit
+            | K::Never
+            | K::Bool
+            | K::Char
+            | K::I8
+            | K::I16
+            | K::I32
+            | K::I64
+            | K::ISize
+            | K::U8
+            | K::U16
+            | K::U32
+            | K::U64
+            | K::USize
+            | K::F32
+            | K::F64
+            | K::RawPtr { .. }
+    )
+}
+
+/// The aggregate-by-value lowering in `sysv.rs` implements the SysV AMD64 C ABI only.
+/// Internal Artha-to-Artha calls are consistent within one module on any target, so they stay
+/// allowed. Only `extern "C"` signatures must match the platform ABI, so on other targets those
+/// are restricted to scalar parameters and returns until a per-platform ABI exists.
+/// Sanitizers are implemented only for the Linux target. Both are explicit errors.
+fn check_target_support(
+    unit: &AirModule,
+    types: &TypeInterner,
+    target: &TargetSpec,
+    sanitize: SanitizeFlags,
+) -> Result<(), CodegenError> {
+    if target.uses_sysv_amd64_abi() {
+        return Ok(());
+    }
+    if sanitize != SanitizeFlags::default() {
+        return Err(CodegenError::new(format!(
+            "--sanitize is only supported for x86_64-unknown-linux-gnu (requested target '{}')",
+            target.triple
+        )));
+    }
+    for f in unit.fns.iter().filter(|f| f.is_extern_c) {
+        let bad = f.params.iter().any(|p| !is_c_scalar(types, p.ty)) || !is_c_scalar(types, f.ret);
+        if bad {
+            return Err(CodegenError::new(format!(
+                "extern \"C\" function '{}' passes an aggregate by value; aggregate C ABI lowering is \
+                 implemented only for x86_64-unknown-linux-gnu (requested target '{}')",
+                f.name, target.triple
+            )));
+        }
+    }
+    Ok(())
+}
+
+
 impl LlvmBackend {
     pub fn new() -> Self {
         LlvmBackend
@@ -1381,6 +1440,7 @@ impl LlvmBackend {
                 "cannot combine --sanitize=address and --sanitize=thread (incompatible shadow memory)",
             ));
         }
+        check_target_support(unit, types, target, sanitize)?;
         let n_fns = unit.fns.len();
         let n_def = unit.fns.iter().filter(|f| !f.is_extern_c).count();
         let k = if cgu_count == 0 {

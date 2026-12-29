@@ -330,6 +330,35 @@ impl TargetSpec {
             pic: true,
         }
     }
+
+    /// Resolves a supported target triple to its codegen parameters.
+    /// Only these triples are accepted; anything else is an explicit error.
+    pub fn from_triple(triple: &str) -> Result<Self, String> {
+        let (cpu, pic) = match triple {
+            "x86_64-unknown-linux-gnu" => ("x86-64", true),
+            "x86_64-pc-windows-msvc" => ("x86-64", true),
+            "x86_64-apple-darwin" => ("x86-64", true),
+            "aarch64-apple-darwin" => ("generic", true),
+            other => {
+                return Err(format!(
+                    "unsupported target triple '{other}' (supported: x86_64-unknown-linux-gnu, \
+                     x86_64-pc-windows-msvc, x86_64-apple-darwin, aarch64-apple-darwin)"
+                ))
+            }
+        };
+        Ok(TargetSpec {
+            triple: triple.to_owned(),
+            cpu: cpu.to_owned(),
+            features: String::new(),
+            unwind: UnwindMode::Abort,
+            pic,
+        })
+    }
+
+    /// True for the one target whose C ABI (SysV AMD64) the aggregate lowering implements.
+    pub fn uses_sysv_amd64_abi(&self) -> bool {
+        self.triple == "x86_64-unknown-linux-gnu"
+    }
 }
 
 #[derive(Clone, Debug)]

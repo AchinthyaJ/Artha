@@ -30,7 +30,7 @@ Verified read-only on this machine prior to implementation:
   - **Opaque-pointer LLVM 23 APIs** (no legacy typed pointers!): `LLVMPointerTypeInContext`, `LLVMBuildLoad2`, `LLVMBuildGEP2`, `LLVMBuildInBoundsGEP2`, `LLVMBuildCall2`.
   - Attributes: `LLVMCreateEnumAttribute`, `LLVMAddAttributeAtIndex`.
   - New Pass Manager (`PassBuilder.h`): `LLVMCreatePassBuilderOptions`, `LLVMRunPasses(M, Passes, TM, Options)`.
-  - Target/Emit: `LLVMInitializeX86{TargetInfo,Target,TargetMC,AsmPrinter}`, `LLVMGetTargetFromTriple`, `LLVMCreateTargetMachine`, `LLVMTargetMachineEmitToFile`, `LLVMTargetMachineEmitToMemoryBuffer`.
+  - Target/Emit: `LLVMInitializeX86{TargetInfo,Target,TargetMC,AsmPrinter}` and `LLVMInitializeAArch64{TargetInfo,Target,TargetMC,AsmPrinter}`, `LLVMGetTargetFromTriple`, `LLVMCreateTargetMachine`, `LLVMTargetMachineEmitToFile`, `LLVMTargetMachineEmitToMemoryBuffer`.
   - Debug info: `LLVMDIBuilderCreateCompileUnit`.
 - **Important benchmark disclosure:** `rustc 1.98.1` embeds **LLVM 22.1.8**, whereas Artha links system **LLVM 23.1.5**. Every benchmark report ([BENCHMARKS.md](BENCHMARKS.md)) MUST explicitly record this version delta!
 
@@ -76,6 +76,7 @@ Both **dev** and **release** builds initially go through `artha-cg-llvm` via `LL
 ## 5. Target Support, SIMD, LTO, PGO & Debug Info
 
 - **Initial target:** `x86_64-unknown-linux-gnu` (`TargetSpec` extensible).
+- **`--target=<triple>` (object emission):** `x86_64-unknown-linux-gnu` (default, ELF64, linkable), `x86_64-pc-windows-msvc` (COFF), `x86_64-apple-darwin` and `aarch64-apple-darwin` (Mach-O). Non-host targets support `--emit-obj` only; linking them is an explicit error. Sanitizers are Linux-only. `extern "C"` signatures on non-Linux targets must use scalar parameters and returns, because the aggregate lowering in `sysv.rs` implements SysV AMD64 only. Internal Artha calls are unaffected. Verified by `crates/artha-driver/tests/target_triples.rs`.
 - **CPU features:** Match `rustc` flags per Track A/B (`x86-64` baseline vs `x86-64-v3`/`native`, reported separately in [BENCHMARKS.md](BENCHMARKS.md)).
 - **SIMD:** Post-prototype `simd[T; N]` lowers directly to LLVM `<N x T>` vectors.
 - **LTO / PGO:** `DEFERRED` for Dec 29; opt-in `--lto=thin` via `lto.h` for Jan 20 comparison against `rustc -C lto=thin`.

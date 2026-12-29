@@ -20,6 +20,7 @@ fn opts_for(input: PathBuf, output: PathBuf, opt: OptLevel) -> CompileOptions {
         output,
         opt,
         target_cpu: "x86-64".into(),
+        target_triple: None,
         verify_ir: true,
         emit_air: false,
         emit_llvm: false,

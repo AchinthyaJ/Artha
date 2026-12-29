@@ -314,6 +314,10 @@ extern "C" {
     pub fn LLVMInitializeX86Target();
     pub fn LLVMInitializeX86TargetMC();
     pub fn LLVMInitializeX86AsmPrinter();
+    pub fn LLVMInitializeAArch64TargetInfo();
+    pub fn LLVMInitializeAArch64Target();
+    pub fn LLVMInitializeAArch64TargetMC();
+    pub fn LLVMInitializeAArch64AsmPrinter();
 
     pub fn LLVMGetTargetFromTriple(
         triple: *const c_char,
@@ -357,16 +361,22 @@ extern "C" {
     pub fn LLVMDisposeErrorMessage(err_msg: *mut c_char);
 }
 
-static INIT_X86: Once = Once::new();
+static INIT_TARGETS: Once = Once::new();
 
+/// Registers the LLVM backends Aurora can target (x86-64 and AArch64).
+/// Called once via `Once` before any target lookup.
 pub fn init_x86_target() {
-    INIT_X86.call_once(|| {
+    INIT_TARGETS.call_once(|| {
         // SAFETY: Called once via `Once` before any target lookup.
         unsafe {
             LLVMInitializeX86TargetInfo();
             LLVMInitializeX86Target();
             LLVMInitializeX86TargetMC();
             LLVMInitializeX86AsmPrinter();
+            LLVMInitializeAArch64TargetInfo();
+            LLVMInitializeAArch64Target();
+            LLVMInitializeAArch64TargetMC();
+            LLVMInitializeAArch64AsmPrinter();
         }
     });
 }

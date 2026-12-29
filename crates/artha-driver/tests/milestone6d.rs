@@ -19,6 +19,7 @@ fn compile_and_run_path(input: &PathBuf, out_bin: &PathBuf, opt: OptLevel) -> Re
             output: out_bin.clone(),
             opt,
             target_cpu: "x86-64".into(),
+            target_triple: None,
             verify_ir: true,
             emit_air: false,
             emit_llvm: false,
