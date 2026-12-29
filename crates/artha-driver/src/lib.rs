@@ -20,8 +20,6 @@ pub struct CompileOptions {
     pub output: PathBuf,
     pub opt: OptLevel,
     pub target_cpu: String,
-    /// Target triple (`--target=`); `None` means the Linux x86-64 host target.
-    pub target_triple: Option<String>,
     pub verify_ir: bool,
     pub emit_air: bool,
     pub emit_llvm: bool,
@@ -129,15 +127,8 @@ pub fn compile_file_with_sanitize(
     let air_text = opts.emit_air.then(|| air.format_text(&hir.types));
 
     // Stage 10 & 11: LLVM 23 passes + parallel multi-CGU ELF64 .o codegen
-    let mut target = match opts.target_triple.as_deref() {
-        None => TargetSpec::host_x86_64_linux(),
-        Some(triple) => TargetSpec::from_triple(triple)?,
-    };
-    // The default `x86-64` CPU is only meaningful for x86 targets; keep the target's own CPU
-    // unless the user passed --target-cpu explicitly.
-    if opts.target_cpu != "x86-64" {
-        target.cpu = opts.target_cpu.clone();
-    }
+    let mut target = TargetSpec::host_x86_64_linux();
+    target.cpu = opts.target_cpu.clone();
     let backend = LlvmBackend::new();
     let requested_cgu = if opts.emit_obj {
         1
@@ -175,14 +166,7 @@ pub fn compile_file_with_sanitize(
         });
     }
 
-    // Stage 12: Link ELF64 executable (`mold` -> `ld.lld` -> `ld`). Only the host
-    // target is linked; other targets must be produced with --emit-obj.
-    if !target.uses_sysv_amd64_abi() {
-        return Err(format!(
-            "linking executables for '{}' is not supported yet; use --emit-obj to produce an object file",
-            target.triple
-        ));
-    }
+    // Stage 12: Link ELF64 executable (`mold` -> `ld.lld` -> `ld`)
     let mut obj_paths = Vec::with_capacity(obj_buffers.len());
     for (ci, buf) in obj_buffers.iter().enumerate() {
         let p = temp_obj_path(&opts.output, ci);

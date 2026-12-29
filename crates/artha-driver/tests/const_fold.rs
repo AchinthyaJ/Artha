@@ -25,7 +25,6 @@ fn compile_src(name: &str, src: &str, opt: OptLevel, emit_air: bool) -> Result<(
         output: bin_path.clone(),
         opt,
         target_cpu: "x86-64".to_owned(),
-        target_triple: None,
         verify_ir: true,
         emit_air,
         emit_llvm: false,

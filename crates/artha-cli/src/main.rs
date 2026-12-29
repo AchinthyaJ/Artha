@@ -10,7 +10,7 @@ fn main() {
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
             "arthac 0.2.0 (LLVM 23.1.5 C API backend)\n\
-             Usage: arthac <file.artha> [-o <out>] [--opt=dev|lean|o2|o3] [--target-cpu=<cpu>] [--target=<triple>]\n\
+             Usage: arthac <file.artha> [-o <out>] [--opt=dev|lean|o2|o3] [--target-cpu=<cpu>]\n\
                            [--sanitize=address|undefined|thread] [--cgu=<n>] [--verify-ir] [--emit-air] [--emit-llvm] [--timings] [--timings-json] [--run] [--verbose-errors]\n\
                     arthac --smoke-llvm [--timings|--timings-json]\n\
                     arthac --version"
@@ -22,7 +22,6 @@ fn main() {
     let mut output: Option<PathBuf> = None;
     let mut opt = OptLevel::Dev;
     let mut target_cpu = "x86-64".to_owned();
-    let mut target_triple: Option<String> = None;
     let mut verify_ir = false;
     let mut emit_air = false;
     let mut emit_llvm = false;
@@ -70,9 +69,6 @@ fn main() {
                         std::process::exit(2);
                     }
                 };
-            }
-            s if s.starts_with("--target=") => {
-                target_triple = Some(s["--target=".len()..].to_owned());
             }
             s if s.starts_with("--target-cpu=") => {
                 target_cpu = s["--target-cpu=".len()..].to_owned();
@@ -139,7 +135,6 @@ fn main() {
         output,
         opt,
         target_cpu,
-        target_triple,
         verify_ir,
         emit_air,
         emit_llvm,

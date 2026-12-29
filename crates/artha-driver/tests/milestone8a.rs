@@ -36,7 +36,6 @@ fn multi_cgu_cross_calls_string_dedup_and_drop() {
             output: bin_p.clone(),
             opt: OptLevel::ReleaseO2,
             target_cpu: "x86-64".into(),
-            target_triple: None,
             verify_ir: true,
             emit_air: false,
             emit_llvm: false,

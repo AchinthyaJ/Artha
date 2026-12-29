@@ -19,7 +19,6 @@ fn compile_and_run(name: &str, src: &str, opt: OptLevel) -> Result<std::process:
             output: bp.clone(),
             opt,
             target_cpu: "x86-64".into(),
-            target_triple: None,
             verify_ir: true,
             emit_air: false,
             emit_llvm: false,
