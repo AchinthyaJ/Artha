@@ -43,6 +43,8 @@ fn __write(__Str text):
         i += 1usize
 
 fn __Str __str_from_bytes(*const u8 src, usize len):
+    if(len == 0usize):
+        return __literal("", 0usize)
     usize header = size_of::[usize]()
     unsafe:
         if(len > 9223372036854775807usize - header - 1usize):
@@ -58,6 +60,111 @@ fn __Str __str_from_bytes(*const u8 src, usize len):
             i += 1usize
         *(buf.add(header + len)) = 0u8
         return __Str(__bytes: buf.add(header) as *const u8, __len: len, __owner: owner)
+
+fn bool __str_eq(__Str a, __Str b):
+    if(a.__len != b.__len):
+        return false
+    usize i = 0usize
+    while(i < a.__len):
+        unsafe:
+            if(*(a.__bytes.add(i)) != *(b.__bytes.add(i))):
+                return false
+        i += 1usize
+    return true
+
+fn __Str __str_concat(__Str a, __Str b):
+    if(a.__len == 0usize):
+        return __retain(b)
+    if(b.__len == 0usize):
+        return __retain(a)
+    usize header = size_of::[usize]()
+    if(a.__len > 9223372036854775807usize - b.__len):
+        unsafe:
+            abort()
+    usize total = a.__len + b.__len
+    if(total > 9223372036854775807usize - header - 1usize):
+        unsafe:
+            abort()
+    unsafe:
+        *mut u8 buf = malloc(header + total + 1usize)
+        if(buf.is_null()):
+            abort()
+        *mut usize owner = buf as *mut usize
+        *owner = 1usize
+        usize i = 0usize
+        while(i < a.__len):
+            *(buf.add(header + i)) = *(a.__bytes.add(i))
+            i += 1usize
+        usize j = 0usize
+        while(j < b.__len):
+            *(buf.add(header + a.__len + j)) = *(b.__bytes.add(j))
+            j += 1usize
+        *(buf.add(header + total)) = 0u8
+        return __Str(__bytes: buf.add(header) as *const u8, __len: total, __owner: owner)
+
+// RFC 3629 strict UTF-8 validator: rejects overlong encodings, surrogates, and > U+10FFFF.
+fn bool __str_is_utf8(*const u8 src, usize len):
+    usize i = 0usize
+    while(i < len):
+        u8 b0 = 0u8
+        unsafe:
+            b0 = *(src.add(i))
+        if(b0 < 128u8):
+            i += 1usize
+        elif(b0 >= 194u8 and b0 <= 223u8):
+            if(i + 1usize >= len):
+                return false
+            u8 b1 = 0u8
+            unsafe:
+                b1 = *(src.add(i + 1usize))
+            if(b1 < 128u8 or b1 > 191u8):
+                return false
+            i += 2usize
+        elif(b0 >= 224u8 and b0 <= 239u8):
+            if(i + 2usize >= len):
+                return false
+            u8 b1 = 0u8
+            u8 b2 = 0u8
+            unsafe:
+                b1 = *(src.add(i + 1usize))
+                b2 = *(src.add(i + 2usize))
+            if(b2 < 128u8 or b2 > 191u8):
+                return false
+            if(b0 == 224u8):
+                if(b1 < 160u8 or b1 > 191u8):
+                    return false
+            elif(b0 == 237u8):
+                if(b1 < 128u8 or b1 > 159u8):
+                    return false
+            else:
+                if(b1 < 128u8 or b1 > 191u8):
+                    return false
+            i += 3usize
+        elif(b0 >= 240u8 and b0 <= 244u8):
+            if(i + 3usize >= len):
+                return false
+            u8 b1 = 0u8
+            u8 b2 = 0u8
+            u8 b3 = 0u8
+            unsafe:
+                b1 = *(src.add(i + 1usize))
+                b2 = *(src.add(i + 2usize))
+                b3 = *(src.add(i + 3usize))
+            if(b2 < 128u8 or b2 > 191u8 or b3 < 128u8 or b3 > 191u8):
+                return false
+            if(b0 == 240u8):
+                if(b1 < 144u8 or b1 > 191u8):
+                    return false
+            elif(b0 == 244u8):
+                if(b1 < 128u8 or b1 > 143u8):
+                    return false
+            else:
+                if(b1 < 128u8 or b1 > 191u8):
+                    return false
+            i += 4usize
+        else:
+            return false
+    return true
 
 fn __Str __str_from_u64(u64 val):
     u8[32] tmp = [0u8; 32]

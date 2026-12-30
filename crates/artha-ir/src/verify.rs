@@ -184,6 +184,7 @@ pub fn verify_function(f: &AirFunction, types: &TypeInterner) -> Result<(), Vec<
                 | InstKind::ConstBool(_)
                 | InstKind::ConstUnit
                 | InstKind::ConstBytes(_)
+                | InstKind::FnAddr(_)
                 | InstKind::Param(_) => {}
             }
         }

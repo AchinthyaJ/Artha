@@ -299,7 +299,7 @@ fn lower_module(
                 if !f.is_extern_c && range.contains(&fn_idx) {
                     set.insert(f.id);
                     for inst in &f.insts {
-                        if let InstKind::Call(callee, _) = inst.kind {
+                        if let InstKind::Call(callee, _) | InstKind::FnAddr(callee) = inst.kind {
                             set.insert(callee);
                         }
                     }
@@ -647,8 +647,10 @@ fn lower_module(
                             if f.locals[lid.0 as usize].is_inout_ptr
                                 && !matches!(f.insts[src.0 as usize].kind, InstKind::Param(_))
                             {
-                                let tptr = sys::LLVMBuildLoad2(builder.raw, ptr_ty, slot, empty.as_ptr());
-                                sys::LLVMBuildStore(builder.raw, sv, tptr);
+                                if !sv.is_null() {
+                                    let tptr = sys::LLVMBuildLoad2(builder.raw, ptr_ty, slot, empty.as_ptr());
+                                    sys::LLVMBuildStore(builder.raw, sv, tptr);
+                                }
                             } else if !sv.is_null() {
                                 sys::LLVMBuildStore(builder.raw, sv, slot);
                             }
@@ -878,12 +880,20 @@ fn lower_module(
                                 off = align_up(off, fl.align) + fl.size;
                             }
                             let target_ty = vd.fields[*field_idx];
-                            let fl = layouts.layout_of_all(target_ty, types, structs, enums);
-                            off = align_up(off, fl.align);
-                            let mut idxs = [sys::LLVMConstInt(i64_ty, off, 0)];
-                            let fp = sys::LLVMBuildGEP2(builder.raw, i8_ty, tmp, idxs.as_mut_ptr(), 1, empty.as_ptr());
-                            let lty = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, target_ty);
-                            sys::LLVMBuildLoad2(builder.raw, lty, fp, empty.as_ptr())
+                            if matches!(types.kind(target_ty), TypeKind::Unit | TypeKind::Never) {
+                                std::ptr::null_mut()
+                            } else {
+                                let fl = layouts.layout_of_all(target_ty, types, structs, enums);
+                                off = align_up(off, fl.align);
+                                let mut idxs = [sys::LLVMConstInt(i64_ty, off, 0)];
+                                let fp = sys::LLVMBuildGEP2(builder.raw, i8_ty, tmp, idxs.as_mut_ptr(), 1, empty.as_ptr());
+                                let lty = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, target_ty);
+                                if fl.size == 0 {
+                                    sys::LLVMConstNull(lty)
+                                } else {
+                                    sys::LLVMBuildLoad2(builder.raw, lty, fp, empty.as_ptr())
+                                }
+                            }
                         }
                         InstKind::EnumTagAtPtr { ptr, enum_id } => {
                             let ed = &enums[enum_id.0 as usize];
@@ -1171,6 +1181,9 @@ fn lower_module(
                             } else {
                                 sys::LLVMBuildFPExt(builder.raw, vals[a.0 as usize], ty, empty.as_ptr())
                             }
+                        }
+                        InstKind::FnAddr(callee) => {
+                            fn_vals[callee].0
                         }
                         InstKind::Call(callee, args) => {
                             let (cval, cty, cabi) = fn_vals[callee].clone();
@@ -1494,7 +1507,7 @@ impl LlvmBackend {
                     continue;
                 }
                 for inst in &f.insts {
-                    if let InstKind::Call(callee, _) = inst.kind {
+                    if let InstKind::Call(callee, _) | InstKind::FnAddr(callee) = inst.kind {
                         if fn_owner_cgu.get(callee.0 as usize).copied() != Some(ci) {
                             cross_cgu_called.insert(callee);
                         }

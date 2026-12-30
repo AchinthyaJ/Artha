@@ -111,6 +111,7 @@ pub fn monomorphize(src: &Ast, interner: &mut Interner, diags: &mut DiagSink) ->
     if !any_gen_use {
         let mut out = Ast {
             imports: Vec::new(),
+            link_libs: src.link_libs.clone(),
             module_aliases: src.module_aliases.clone(),
             module_imports: src.module_imports.clone(),
             type_aliases: src.type_aliases.clone(),
@@ -199,6 +200,7 @@ pub fn monomorphize(src: &Ast, interner: &mut Interner, diags: &mut DiagSink) ->
             m.out.structs.push(StructDecl {
                 is_pub: sd.is_pub,
                 repr: sd.repr,
+                unsafe_send: sd.unsafe_send,
                 name: sd.name,
                 type_params: Vec::new(),
                 interfaces: sd.interfaces.clone(),
@@ -484,6 +486,7 @@ impl<'a> Mono<'a> {
             self.out.structs.push(StructDecl {
                 is_pub: sd.is_pub,
                 repr: sd.repr,
+                unsafe_send: sd.unsafe_send,
                 name: mangled,
                 type_params: Vec::new(),
                 interfaces: sd.interfaces.clone(),
@@ -613,7 +616,9 @@ impl<'a> Mono<'a> {
         let raw_name = self.interner.get(name);
         if matches!(
             raw_name,
-            "size_of" | "align_of" | "needs_drop" | "is_copy" | "drop_in_place" | "ptr_read"
+            "size_of" | "align_of" | "needs_drop" | "is_copy" | "is_send"
+                | "drop_in_place" | "ptr_read"
+                | "slice_from_raw_parts" | "mut_slice_from_raw_parts"
         ) {
             return name;
         }
@@ -1009,7 +1014,9 @@ impl<'a> Mono<'a> {
                 let raw_name = self.interner.get(callee).to_owned();
                 let is_layout_builtin = matches!(
                     raw_name.as_str(),
-                    "size_of" | "align_of" | "needs_drop" | "is_copy" | "drop_in_place" | "ptr_read"
+                    "size_of" | "align_of" | "needs_drop" | "is_copy" | "is_send"
+                        | "drop_in_place" | "ptr_read"
+                        | "slice_from_raw_parts" | "mut_slice_from_raw_parts"
                 );
                 let (final_callee, final_targs) = if !type_args.is_empty() {
                     if is_layout_builtin {

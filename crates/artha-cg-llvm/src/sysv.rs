@@ -317,6 +317,7 @@ mod tests {
             name: Symbol(id),
             name_str: format!("S{id}"),
             repr,
+            unsafe_send: false,
             fields: fields
                 .into_iter()
                 .enumerate()

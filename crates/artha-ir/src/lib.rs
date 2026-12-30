@@ -143,6 +143,7 @@ pub enum InstKind {
         ptr: ValueId,
         len: ValueId,
     },
+    FnAddr(FuncId),
     SliceLen(ValueId),
     SlicePtr(ValueId),
     SliceLoad {
@@ -939,6 +940,14 @@ impl<'a> FnLower<'a> {
                 let len = self.emit(InstKind::ExtractField(sv, *struct_id, 1), TypeInterner::USIZE);
                 self.emit(InstKind::SliceFromPtrLen { ptr, len }, e.ty)
             }
+            HirExprKind::SliceFromRawParts { ptr, len } => {
+                let pv = self.lower_expr(ptr);
+                let lv = self.lower_expr(len);
+                self.emit(InstKind::SliceFromPtrLen { ptr: pv, len: lv }, e.ty)
+            }
+            HirExprKind::FnAddr { callee } => {
+                self.emit(InstKind::FnAddr(*callee), e.ty)
+            }
             HirExprKind::SlicePtr { slice } => {
                 let sv = self.lower_expr(slice);
                 self.emit(InstKind::SlicePtr(sv), e.ty)
@@ -1036,6 +1045,19 @@ impl<'a> FnLower<'a> {
             HirExprKind::Match { scrutinee, arms } => {
                 let sv = self.lower_expr(scrutinee);
                 let sty = scrutinee.ty;
+                let mut scrut_temp_info: Option<(LocalId, LocalId)> = None;
+                if !matches!(scrutinee.kind, HirExprKind::Local(_))
+                    && self.types.flags(sty).has(TypeFlags::NEEDS_DROP)
+                {
+                    let tlid = LocalId(self.f.locals.len() as u32);
+                    self.f.locals.push(AirLocal { id: tlid, ty: sty, is_inout_ptr: false });
+                    let tfid = LocalId(self.f.locals.len() as u32);
+                    self.f.locals.push(AirLocal { id: tfid, ty: TypeInterner::BOOL, is_inout_ptr: false });
+                    self.emit(InstKind::StoreLocal(tlid, sv), TypeInterner::UNIT);
+                    let tv = self.emit(InstKind::ConstBool(true), TypeInterner::BOOL);
+                    self.emit(InstKind::StoreLocal(tfid, tv), TypeInterner::UNIT);
+                    scrut_temp_info = Some((tlid, tfid));
+                }
                 let produces_val = !matches!(
                     self.types.kind(e.ty),
                     TypeKind::Unit | TypeKind::Never | TypeKind::Error
@@ -1078,7 +1100,35 @@ impl<'a> FnLower<'a> {
                     self.cur_bb = body_bb;
                     let arm_scope_depth = self.drop_scope_stack.len();
                     self.drop_scope_stack.push(Vec::new());
+                    if let Some((tlid, tfid)) = scrut_temp_info {
+                        self.drop_scope_stack.last_mut().unwrap().push((tlid, sty, tfid));
+                    }
                     if let HirPattern::Variant { enum_id, variant_idx, bindings } = &arm.pat {
+                        let any_drop_binding = bindings.iter().any(|bopt| {
+                            bopt.is_some_and(|lid| {
+                                self.types.flags(self.f.locals[lid.0 as usize].ty).has(TypeFlags::NEEDS_DROP)
+                            })
+                        });
+                        // If this arm moves any owning payload out of a local or temporary scrutinee,
+                        // disarm the scrutinee's drop flag BEFORE the arm runs so neither
+                        // arm exit nor early return/break/continue can double-free it, and
+                        // take ownership of any remaining unbound Drop fields in this arm.
+                        let scrut_drop_flag = if any_drop_binding {
+                            if let Some((_, tfid)) = scrut_temp_info {
+                                Some(tfid)
+                            } else if let HirExprKind::Local(slid) = scrutinee.kind {
+                                self.drop_flags.get(slid.0 as usize).copied().flatten()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(sfid) = scrut_drop_flag {
+                            let fv_false = self.emit(InstKind::ConstBool(false), TypeInterner::BOOL);
+                            self.emit(InstKind::StoreLocal(sfid, fv_false), TypeInterner::UNIT);
+                        }
+                        let vfields = self.enums[enum_id.0 as usize].variants[*variant_idx as usize].fields.clone();
                         for (fi, bopt) in bindings.iter().enumerate() {
                             if let Some(lid) = bopt {
                                 let lty = self.f.locals[lid.0 as usize].ty;
@@ -1098,6 +1148,28 @@ impl<'a> FnLower<'a> {
                                     if !self.drop_registered[lid.0 as usize] {
                                         self.drop_scope_stack.last_mut().unwrap().push((*lid, lty, fid));
                                         self.drop_registered[lid.0 as usize] = true;
+                                    }
+                                }
+                            } else if scrut_drop_flag.is_some() {
+                                if let Some(&fty) = vfields.get(fi) {
+                                    if self.types.flags(fty).has(TypeFlags::NEEDS_DROP) {
+                                        let ulid = LocalId(self.f.locals.len() as u32);
+                                        self.f.locals.push(AirLocal { id: ulid, ty: fty, is_inout_ptr: false });
+                                        let ufid = LocalId(self.f.locals.len() as u32);
+                                        self.f.locals.push(AirLocal { id: ufid, ty: TypeInterner::BOOL, is_inout_ptr: false });
+                                        let fv = self.emit(
+                                            InstKind::ExtractEnumField {
+                                                val: sv,
+                                                enum_id: *enum_id,
+                                                variant_idx: *variant_idx,
+                                                field_idx: fi,
+                                            },
+                                            fty,
+                                        );
+                                        self.emit(InstKind::StoreLocal(ulid, fv), TypeInterner::UNIT);
+                                        let tv = self.emit(InstKind::ConstBool(true), TypeInterner::BOOL);
+                                        self.emit(InstKind::StoreLocal(ufid, tv), TypeInterner::UNIT);
+                                        self.drop_scope_stack.last_mut().unwrap().push((ulid, fty, ufid));
                                     }
                                 }
                             }
@@ -1349,9 +1421,24 @@ impl<'a> FnLower<'a> {
                 let mut arg_vals = Vec::with_capacity(args.len());
                 for a in args {
                     if a.mode == ParamMode::Inout {
-                        if let HirExprKind::Local(lid) = a.expr.kind {
-                            let addr = self.emit(InstKind::LocalAddr(lid), a.expr.ty);
-                            arg_vals.push(addr);
+                        let mut cur = &a.expr;
+                        let mut path: Vec<(StructId, usize, TypeId)> = Vec::new();
+                        let base_local = loop {
+                            match &cur.kind {
+                                HirExprKind::Local(lid) => break Some(*lid),
+                                HirExprKind::Field { base, struct_id, field_idx } => {
+                                    path.push((*struct_id, *field_idx, cur.ty));
+                                    cur = base;
+                                }
+                                _ => break None,
+                            }
+                        };
+                        if let Some(lid) = base_local {
+                            let mut ptr = self.emit(InstKind::LocalAddr(lid), cur.ty);
+                            for (sid, fidx, fty) in path.into_iter().rev() {
+                                ptr = self.emit(InstKind::FieldAddr(ptr, sid, fidx), fty);
+                            }
+                            arg_vals.push(ptr);
                         } else {
                             arg_vals.push(self.lower_expr(&a.expr));
                         }
@@ -1359,7 +1446,36 @@ impl<'a> FnLower<'a> {
                         arg_vals.push(self.lower_expr(&a.expr));
                     }
                 }
-                self.emit(InstKind::Call(*callee, arg_vals), e.ty)
+                let mut temp_drops: Vec<(LocalId, TypeId)> = Vec::new();
+                for (i, a) in args.iter().enumerate() {
+                    if a.mode == ParamMode::Let
+                        && self.types.flags(a.expr.ty).has(TypeFlags::NEEDS_DROP)
+                        && !matches!(
+                            a.expr.kind,
+                            HirExprKind::Local(_)
+                                | HirExprKind::Field { .. }
+                                | HirExprKind::Index { .. }
+                                | HirExprKind::Unary { op: UnaryOp::Move, .. }
+                        )
+                    {
+                        let lid = LocalId(self.f.locals.len() as u32);
+                        self.f.locals.push(AirLocal {
+                            id: lid,
+                            ty: a.expr.ty,
+                            is_inout_ptr: false,
+                        });
+                        let val = arg_vals[i];
+                        self.emit(InstKind::StoreLocal(lid, val), TypeInterner::UNIT);
+                        arg_vals[i] = self.emit(InstKind::LoadLocal(lid), a.expr.ty);
+                        temp_drops.push((lid, a.expr.ty));
+                    }
+                }
+                let res = self.emit(InstKind::Call(*callee, arg_vals), e.ty);
+                for (lid, ty) in temp_drops.into_iter().rev() {
+                    let ptr = self.emit(InstKind::LocalAddr(lid), ty);
+                    self.emit_drop_at_ptr(ptr, ty);
+                }
+                res
             }
             HirExprKind::If {
                 cond,

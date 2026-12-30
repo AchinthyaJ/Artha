@@ -216,6 +216,86 @@ impl FnChecker<'_> {
         block(stmts, None, span)
     }
 
+    pub(super) fn interp_to_string(&mut self, parts: &[InterpPart], span: Span) -> HirExpr {
+        let Some(str_ty) = self.types.string else {
+            self.diags.error("E0425", "missing prelude `str` type for interpolation", span);
+            return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span };
+        };
+        let mut stmts = Vec::new();
+        let empty = self.bytes(Vec::new(), Some(str_ty), span);
+        let acc = self.temp(empty, &mut stmts);
+        for part in parts {
+            let chunk = match part {
+                InterpPart::Lit(bytes) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    self.bytes(bytes.clone(), Some(str_ty), span)
+                }
+                InterpPart::Expr(eid) => {
+                    let e = self.check_expr(*eid, None);
+                    if Some(e.ty) == self.types.string {
+                        self.own_string(e)
+                    } else if e.ty == TypeInterner::BOOL {
+                        self.builtin("$str_from_bool", vec![e], span)
+                    } else if e.ty == TypeInterner::CHAR {
+                        self.builtin("$str_from_char", vec![e], span)
+                    } else if self.types.is_signed_int(e.ty) {
+                        let e64 = if e.ty == TypeInterner::I64 {
+                            e
+                        } else {
+                            HirExpr { kind: HirExprKind::Cast { expr: Box::new(e), to: TypeInterner::I64 }, ty: TypeInterner::I64, span }
+                        };
+                        self.builtin("$str_from_i64", vec![e64], span)
+                    } else if self.types.is_unsigned_int(e.ty) {
+                        let e64 = if e.ty == TypeInterner::U64 {
+                            e
+                        } else {
+                            HirExpr { kind: HirExprKind::Cast { expr: Box::new(e), to: TypeInterner::U64 }, ty: TypeInterner::U64, span }
+                        };
+                        self.builtin("$str_from_u64", vec![e64], span)
+                    } else if self.types.is_float(e.ty) {
+                        let ef = if e.ty == TypeInterner::F64 {
+                            e
+                        } else {
+                            HirExpr { kind: HirExprKind::Cast { expr: Box::new(e), to: TypeInterner::F64 }, ty: TypeInterner::F64, span }
+                        };
+                        self.builtin("$str_from_f64", vec![ef], span)
+                    } else {
+                        if e.ty != TypeInterner::ERROR {
+                            self.diags.error(
+                                "E0308",
+                                format!("string interpolation cannot format {}", self.types.display(e.ty)),
+                                e.span,
+                            );
+                        }
+                        continue;
+                    }
+                }
+            };
+            let chunk_tmp = self.temp(chunk, &mut stmts);
+            let joined = self.builtin("$str_concat", vec![acc.clone(), chunk_tmp], span);
+            let HirExprKind::Local(acc_lid) = acc.kind else { unreachable!() };
+            stmts.push(HirStmt::Assign {
+                local: acc_lid,
+                field_path: Vec::new(),
+                index: None,
+                value: joined,
+                span,
+            });
+        }
+        let HirExprKind::Local(acc_lid) = acc.kind else { unreachable!() };
+        let result = HirExpr {
+            kind: HirExprKind::Unary {
+                op: UnaryOp::Move,
+                expr: Box::new(HirExpr { kind: HirExprKind::Local(acc_lid), ty: str_ty, span }),
+            },
+            ty: str_ty,
+            span,
+        };
+        block(stmts, Some(result), span)
+    }
+
     pub(super) fn grow_array_lit(
         &mut self,
         elem_ty: TypeId,
@@ -559,7 +639,7 @@ fn print(args: Vec<HirExpr>, newline: bool, span: Span) -> HirExpr {
     }
 }
 
-fn block(stmts: Vec<HirStmt>, tail: Option<HirExpr>, span: Span) -> HirExpr {
+pub(super) fn block(stmts: Vec<HirStmt>, tail: Option<HirExpr>, span: Span) -> HirExpr {
     let ty = tail.as_ref().map_or(TypeInterner::UNIT, |e| e.ty);
     HirExpr {
         kind: HirExprKind::Block(HirBlock {

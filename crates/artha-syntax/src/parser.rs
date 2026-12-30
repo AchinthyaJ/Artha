@@ -201,9 +201,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_attrs(&mut self) -> (bool, ReprKind) {
+    fn parse_attrs(&mut self) -> (bool, ReprKind, bool) {
         let mut no_mangle = false;
         let mut repr = ReprKind::Artha;
+        let mut unsafe_send = false;
         while self.eat(TokenKind::Hash) {
             if self.expect(TokenKind::LBracket, "'['").is_none() {
                 continue;
@@ -211,6 +212,42 @@ impl<'a> Parser<'a> {
             if let Some((idx, sp)) = self.expect(TokenKind::Ident, "attribute name") {
                 match self.text(idx) {
                     "no_mangle" => no_mangle = true,
+                    "unsafe_send" => unsafe_send = true,
+                    "link" => {
+                        if self.eat(TokenKind::LParen) {
+                            if let Some((k_idx, k_sp)) = self.expect(TokenKind::Ident, "link key") {
+                                let key = self.text(k_idx).to_owned();
+                                self.expect(TokenKind::Eq, "'='");
+                                if self.peek() == TokenKind::StrLit {
+                                    let (_, v_idx, _) = self.bump();
+                                    let raw = self.text(v_idx);
+                                    let val = raw.trim_matches('"').to_owned();
+                                    let lib = match key.as_str() {
+                                        "name" => Some(LinkLib::System(val)),
+                                        "native" => Some(LinkLib::Native(val)),
+                                        other => {
+                                            self.diags.rich(
+                                                "E0020",
+                                                "Unknown link key",
+                                                format!("'#[link({other} = ...)]' is not supported."),
+                                                Some("#[link(name = \"m\")] or #[link(native = \"artha_sys\")]".to_owned()),
+                                                k_sp,
+                                            );
+                                            None
+                                        }
+                                    };
+                                    if let Some(lib) = lib {
+                                        if !self.ast.link_libs.contains(&lib) {
+                                            self.ast.link_libs.push(lib);
+                                        }
+                                    }
+                                } else {
+                                    self.diags.error("E0020", "expected string literal in #[link(...)]", self.span());
+                                }
+                            }
+                            self.expect(TokenKind::RParen, "')'");
+                        }
+                    }
                     "repr" => {
                         if self.eat(TokenKind::LParen) {
                             if let Some((r_idx, r_sp)) = self.expect(TokenKind::Ident, "repr kind") {
@@ -241,11 +278,11 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::RBracket, "']'");
             self.skip_newlines();
         }
-        (no_mangle, repr)
+        (no_mangle, repr, unsafe_send)
     }
 
     fn parse_item(&mut self) {
-        let (no_mangle, repr) = self.parse_attrs();
+        let (no_mangle, repr, unsafe_send) = self.parse_attrs();
         let is_pub = self.eat(TokenKind::KwPub);
         match self.peek() {
             TokenKind::KwFn => {
@@ -254,7 +291,7 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::KwStruct => {
-                if let Some(sd) = self.parse_struct_decl(is_pub, repr) {
+                if let Some(sd) = self.parse_struct_decl(is_pub, repr, unsafe_send) {
                     self.ast.structs.push(sd);
                 }
             }
@@ -588,7 +625,7 @@ impl<'a> Parser<'a> {
         Some(EnumDecl { is_pub, name, type_params, variants, span: start })
     }
 
-    fn parse_struct_decl(&mut self, is_pub: bool, repr: ReprKind) -> Option<StructDecl> {
+    fn parse_struct_decl(&mut self, is_pub: bool, repr: ReprKind, unsafe_send: bool) -> Option<StructDecl> {
         let (_, _, start) = self.bump(); // `struct`
         let (name_idx, _) = self.expect(TokenKind::Ident, "struct name")?;
         let name = self.interner.intern(self.text(name_idx));
@@ -669,6 +706,7 @@ impl<'a> Parser<'a> {
         Some(StructDecl {
             is_pub,
             repr,
+            unsafe_send,
             name,
             type_params,
             interfaces,

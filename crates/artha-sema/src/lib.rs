@@ -45,6 +45,7 @@ impl TypeFlags {
     pub const NEEDS_DROP: u8 = 1 << 2;
     pub const CONTAINS_UNSAFE_CELL: u8 = 1 << 3;
     pub const IS_ZST: u8 = 1 << 4;
+    pub const IS_SEND: u8 = 1 << 5;
 
     pub const fn has(self, bit: u8) -> bool {
         (self.0 & bit) != 0
@@ -119,6 +120,7 @@ pub struct StructDef {
     pub name: Symbol,
     pub name_str: String,
     pub repr: ReprKind,
+    pub unsafe_send: bool,
     pub fields: Vec<FieldDef>,
     pub drop_fn: Option<FuncId>,
     pub ty_id: TypeId,
@@ -160,8 +162,8 @@ impl TypeInterner {
             string: None,
             grow_arrays: HashMap::new(),
         };
-        let copy = TypeFlags(TypeFlags::IS_COPY);
-        let zst_copy = TypeFlags(TypeFlags::IS_COPY | TypeFlags::IS_ZST);
+        let copy = TypeFlags(TypeFlags::IS_COPY | TypeFlags::IS_SEND);
+        let zst_copy = TypeFlags(TypeFlags::IS_COPY | TypeFlags::IS_ZST | TypeFlags::IS_SEND);
         for (k, f) in [
             (TypeKind::Unit, zst_copy),
             (TypeKind::Never, zst_copy),
@@ -204,7 +206,15 @@ impl TypeInterner {
             }
             TypeKind::Slice { .. } => TypeFlags(TypeFlags::IS_COPY | TypeFlags::IS_NON_ESCAPING),
             // Growable arrays own heap storage (ADR-017 §9): never `Copy`, dropped explicitly.
-            TypeKind::GrowArray { .. } => TypeFlags::default(),
+            // They are `Send` iff their element type is `Send`.
+            TypeKind::GrowArray { elem } => {
+                let fl = if self.flags[elem.0 as usize].has(TypeFlags::IS_SEND) {
+                    TypeFlags::IS_SEND
+                } else {
+                    0
+                };
+                TypeFlags(fl)
+            }
             TypeKind::Struct(_) | TypeKind::Enum(_) => TypeFlags(TypeFlags::IS_COPY),
             _ => TypeFlags::default(),
         };
@@ -458,6 +468,13 @@ pub enum HirExprKind {
         str_expr: Box<HirExpr>,
         struct_id: StructId,
     },
+    SliceFromRawParts {
+        ptr: Box<HirExpr>,
+        len: Box<HirExpr>,
+    },
+    FnAddr {
+        callee: FuncId,
+    },
     SlicePtr {
         slice: Box<HirExpr>,
     },
@@ -687,6 +704,7 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
             name: sd.name,
             name_str: interner.get(sd.name).to_owned(),
             repr: sd.repr,
+            unsafe_send: sd.unsafe_send,
             fields: Vec::new(),
             drop_fn: None,
             ty_id,
@@ -873,6 +891,7 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
             if let Some(existing) = mod_env.extern_fns.get(&decl.name) {
                 if existing.params == params && existing.ret == ret {
                     mod_env.extern_files.entry(decl.name).or_default().insert(decl.span.file);
+                    mod_env.local_fns.insert((decl.span.file, decl.name), existing.clone());
                     continue;
                 }
                 diags.error("E0428", format!("conflicting extern \"C\" declaration '{}'", interner.get(decl.name)), decl.span);
@@ -1031,6 +1050,10 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
             if lay.size == 0 {
                 fl |= TypeFlags::IS_ZST;
             }
+            // `__Str` uses non-atomic refcounting and is explicitly NOT `Send`.
+            if structs[i].name_str != "$Str" {
+                fl |= TypeFlags::IS_SEND;
+            }
             types.set_flags(structs[i].ty_id, TypeFlags(fl));
         }
     }
@@ -1045,6 +1068,7 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
             if lay.size == 0 {
                 fl |= TypeFlags::IS_ZST;
             }
+            fl |= TypeFlags::IS_SEND;
             types.set_flags(enums[i].ty_id, TypeFlags(fl));
         }
     }
@@ -1058,12 +1082,24 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
             let ty_id = structs[i].ty_id;
             let old = types.flags(ty_id);
             let mut fl = old.0;
+            let is_unsafe_send = structs[i].unsafe_send;
             for f in &structs[i].fields {
                 let ff = types.flags(f.ty);
                 if !ff.has(TypeFlags::IS_COPY) { fl &= !TypeFlags::IS_COPY; }
                 if ff.has(TypeFlags::IS_NON_ESCAPING) { fl |= TypeFlags::IS_NON_ESCAPING; }
                 if ff.has(TypeFlags::CONTAINS_UNSAFE_CELL) { fl |= TypeFlags::CONTAINS_UNSAFE_CELL; }
                 if ff.has(TypeFlags::NEEDS_DROP) { fl |= TypeFlags::NEEDS_DROP; }
+                if is_unsafe_send {
+                    if let TypeKind::RawPtr { inner, .. } = types.kind(f.ty) {
+                        if !types.flags(*inner).has(TypeFlags::IS_SEND) {
+                            fl &= !TypeFlags::IS_SEND;
+                        }
+                    } else if !ff.has(TypeFlags::IS_SEND) {
+                        fl &= !TypeFlags::IS_SEND;
+                    }
+                } else if !ff.has(TypeFlags::IS_SEND) {
+                    fl &= !TypeFlags::IS_SEND;
+                }
             }
             if fl != old.0 {
                 types.set_flags(ty_id, TypeFlags(fl));
@@ -1084,6 +1120,7 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
                     if ff.has(TypeFlags::IS_NON_ESCAPING) { fl |= TypeFlags::IS_NON_ESCAPING; }
                     if ff.has(TypeFlags::CONTAINS_UNSAFE_CELL) { fl |= TypeFlags::CONTAINS_UNSAFE_CELL; }
                     if ff.has(TypeFlags::NEEDS_DROP) { fl |= TypeFlags::NEEDS_DROP; }
+                    if !ff.has(TypeFlags::IS_SEND) { fl &= !TypeFlags::IS_SEND; }
                 }
             }
             if fl != old.0 {
@@ -1099,21 +1136,13 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
     // Validate selective imports eagerly (`E0603` private / `E0432` unresolved).
     mod_env.validate_selective_imports(ast, interner, diags);
 
-    // Deterministically mangle LLVM symbol names when multiple modules define
-    // non-extern, non-no_mangle, non-main functions or methods sharing the same name.
+    // Deterministically mangle LLVM symbol names for all non-extern, non-no_mangle,
+    // non-main Artha functions so they can never collide with each other OR hijack
+    // C/libc symbols (e.g. `rename`, `read`, `write`, `sleep`, `remove`, `chmod`)
+    // when exported across multiple CGUs.
     {
-        let mut counts: HashMap<String, usize> = HashMap::new();
-        for (fname, decl, _) in &all_decls {
-            if !decl.is_extern_c && !decl.no_mangle && fname != "main" {
-                *counts.entry(fname.clone()).or_insert(0) += 1;
-            }
-        }
         for (fname, decl, _) in &mut all_decls {
-            if !decl.is_extern_c
-                && !decl.no_mangle
-                && fname != "main"
-                && counts.get(fname).copied().unwrap_or(0) > 1
-            {
+            if !decl.is_extern_c && !decl.no_mangle && fname != "main" {
                 *fname = format!("__artha_m{}_{}", decl.span.file.0, fname);
             }
         }
@@ -2660,17 +2689,17 @@ impl<'a> FnChecker<'a> {
                 }
             }
             ExprKind::InterpStr(parts) => {
-                let mut bytes = Vec::new();
-                for part in parts {
-                    match part {
-                        InterpPart::Lit(b) => bytes.extend_from_slice(b),
-                        InterpPart::Expr(_) => {
-                            self.diags.error("E0412", "interpolation is currently supported only inside output(...)", sp);
-                            return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                let has_expr = parts.iter().any(|p| matches!(p, InterpPart::Expr(_)));
+                if !has_expr {
+                    let mut bytes = Vec::new();
+                    for part in parts {
+                        if let InterpPart::Lit(b) = part {
+                            bytes.extend_from_slice(b);
                         }
                     }
+                    return self.bytes(bytes, expected, sp);
                 }
-                self.bytes(bytes, expected, sp)
+                self.interp_to_string(parts, sp)
             }
             ExprKind::MapLit(pairs) => {
                 // ADR-017 §17/§25 Phase C: `Map[K, V]` is not implemented yet.
@@ -3251,6 +3280,8 @@ impl<'a> FnChecker<'a> {
                     Some(TypeInterner::BOOL)
                 } else if self.types.is_int(l.ty) || self.types.is_float(l.ty) {
                     Some(l.ty)
+                } else if Some(l.ty) == self.types.string && matches!(op, BinOp::Add | BinOp::Eq | BinOp::Ne) {
+                    self.types.string
                 } else {
                     None
                 };
@@ -3596,6 +3627,21 @@ impl<'a> FnChecker<'a> {
                             span: sp,
                         };
                     }
+                    if Some(recv.ty) == self.types.string {
+                        if let TypeKind::Struct(sid) = self.types.kind(recv.ty).clone() {
+                            let st = self.types.intern(TypeKind::Slice { elem: TypeInterner::U8, mutable: false });
+                            let sl = HirExpr {
+                                kind: HirExprKind::SliceFromStr { str_expr: Box::new(recv), struct_id: sid },
+                                ty: st,
+                                span: sp,
+                            };
+                            return HirExpr {
+                                kind: HirExprKind::SliceLen { slice: Box::new(sl) },
+                                ty: TypeInterner::USIZE,
+                                span: sp,
+                            };
+                        }
+                    }
                 }
                 if mname == "as_slice" && args.is_empty() && Some(recv.ty) == self.types.string {
                     if let TypeKind::Struct(sid) = self.types.kind(recv.ty).clone() {
@@ -3738,7 +3784,34 @@ impl<'a> FnChecker<'a> {
             ExprKind::Call { callee, type_args, args } => {
                 let cname = self.interner.get(*callee);
                 let has_local_or_imported_fn = self.mod_env.has_fn(self.file, *callee);
-                if (cname == "needs_drop" || cname == "is_copy") && !has_local_or_imported_fn {
+                if cname == "fn_addr" && !has_local_or_imported_fn {
+                    if !self.in_unsafe {
+                        self.diags.error("E0133", "call to `fn_addr` requires `unsafe` block", sp);
+                    }
+                    if !type_args.is_empty() || args.len() != 1 {
+                        self.diags.error("E0061", "`fn_addr` expects 1 function name argument", sp);
+                        return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                    }
+                    let ExprKind::Ident(fsym) = self.ast.exprs[args[0].expr.0 as usize].kind else {
+                        self.diags.error("E0308", "`fn_addr` expects a function name", args[0].span);
+                        return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                    };
+                    let ptr_ty = self.types.intern(TypeKind::RawPtr { mutable: false, inner: TypeInterner::U8 });
+                    match self.mod_env.lookup_fn(self.file, fsym) {
+                        modules::Lookup::Found(sig) => {
+                            return HirExpr {
+                                kind: HirExprKind::FnAddr { callee: sig.id },
+                                ty: ptr_ty,
+                                span: sp,
+                            };
+                        }
+                        _ => {
+                            self.diags.error("E0425", format!("cannot find function '{}' for `fn_addr`", self.interner.get(fsym)), args[0].span);
+                            return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                        }
+                    }
+                }
+                if (cname == "needs_drop" || cname == "is_copy" || cname == "is_send") && !has_local_or_imported_fn {
                     if type_args.len() != 1 || !args.is_empty() {
                         self.diags.error(
                             "E0107",
@@ -3748,12 +3821,89 @@ impl<'a> FnChecker<'a> {
                         return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
                     }
                     let q_ty = resolve_type_ast(self.ast, type_args[0], self.interner, self.types, self.mod_env, self.diags);
-                    let flag = if cname == "needs_drop" { TypeFlags::NEEDS_DROP } else { TypeFlags::IS_COPY };
+                    let flag = match cname {
+                        "needs_drop" => TypeFlags::NEEDS_DROP,
+                        "is_copy" => TypeFlags::IS_COPY,
+                        _ => TypeFlags::IS_SEND,
+                    };
                     return HirExpr {
                         kind: HirExprKind::BoolLit(self.types.flags(q_ty).has(flag)),
                         ty: TypeInterner::BOOL,
                         span: sp,
                     };
+                }
+                if (cname == "slice_from_raw_parts" || cname == "mut_slice_from_raw_parts") && !has_local_or_imported_fn {
+                    let want_mut = cname == "mut_slice_from_raw_parts";
+                    if !self.in_unsafe {
+                        self.diags.error("E0133", format!("call to `{cname}` requires `unsafe` block"), sp);
+                    }
+                    if type_args.len() != 1 || args.len() != 2 {
+                        self.diags.error(
+                            "E0107",
+                            format!("`{cname}` expects 1 type arg and 2 arguments (ptr, len)"),
+                            sp,
+                        );
+                        return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                    }
+                    let elem_ty = resolve_type_ast(self.ast, type_args[0], self.interner, self.types, self.mod_env, self.diags);
+                    let ptr_e = self.check_expr(args[0].expr, None);
+                    let len_e = self.check_expr(args[1].expr, Some(TypeInterner::USIZE));
+                    match self.types.kind(ptr_e.ty).clone() {
+                        TypeKind::RawPtr { mutable, inner } if inner == elem_ty => {
+                            if want_mut && !mutable {
+                                self.diags.error("E0384", "`mut_slice_from_raw_parts` requires a `*mut T` pointer", sp);
+                            }
+                        }
+                        _ if ptr_e.ty != TypeInterner::ERROR => {
+                            self.diags.error(
+                                "E0308",
+                                format!("`{cname}` expects pointer to {}, found {}", self.types.display(elem_ty), self.types.display(ptr_e.ty)),
+                                ptr_e.span,
+                            );
+                        }
+                        _ => {}
+                    }
+                    self.expect_ty(TypeInterner::USIZE, len_e.ty, len_e.span);
+                    let slice_ty = self.types.intern(TypeKind::Slice { elem: elem_ty, mutable: want_mut });
+                    return HirExpr {
+                        kind: HirExprKind::SliceFromRawParts {
+                            ptr: Box::new(ptr_e),
+                            len: Box::new(len_e),
+                        },
+                        ty: slice_ty,
+                        span: sp,
+                    };
+                }
+                if cname == "str_from_raw_utf8" && !has_local_or_imported_fn {
+                    if !self.in_unsafe {
+                        self.diags.error("E0133", "call to `str_from_raw_utf8` requires `unsafe` block", sp);
+                    }
+                    if !type_args.is_empty() || args.len() != 2 {
+                        self.diags.error("E0061", "`str_from_raw_utf8` expects (ptr: *const u8, len: usize)", sp);
+                        return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                    }
+                    let ptr_ty = self.types.intern(TypeKind::RawPtr { mutable: false, inner: TypeInterner::U8 });
+                    let ptr_e = self.check_expr(args[0].expr, Some(ptr_ty));
+                    let len_e = self.check_expr(args[1].expr, Some(TypeInterner::USIZE));
+                    self.expect_ty(ptr_ty, ptr_e.ty, ptr_e.span);
+                    self.expect_ty(TypeInterner::USIZE, len_e.ty, len_e.span);
+                    return self.builtin("$str_from_bytes", vec![ptr_e, len_e], sp);
+                }
+                if cname == "is_valid_utf8" && !has_local_or_imported_fn {
+                    if !type_args.is_empty() || args.len() != 1 {
+                        self.diags.error("E0061", "`is_valid_utf8` expects 1 argument (Slice[u8])", sp);
+                        return HirExpr { kind: HirExprKind::Error, ty: TypeInterner::ERROR, span: sp };
+                    }
+                    let sl_ty = self.types.intern(TypeKind::Slice { elem: TypeInterner::U8, mutable: false });
+                    let sl_e = self.check_expr(args[0].expr, Some(sl_ty));
+                    self.expect_ty(sl_ty, sl_e.ty, sl_e.span);
+                    let ptr_ty = self.types.intern(TypeKind::RawPtr { mutable: false, inner: TypeInterner::U8 });
+                    let mut stmts = Vec::new();
+                    let sl_tmp = self.temp(sl_e, &mut stmts);
+                    let ptr_e = HirExpr { kind: HirExprKind::SlicePtr { slice: Box::new(sl_tmp.clone()) }, ty: ptr_ty, span: sp };
+                    let len_e = HirExpr { kind: HirExprKind::SliceLen { slice: Box::new(sl_tmp) }, ty: TypeInterner::USIZE, span: sp };
+                    let call = self.builtin("$str_is_utf8", vec![ptr_e, len_e], sp);
+                    return prelude::block(stmts, Some(call), sp);
                 }
                 if (cname == "drop_in_place" || cname == "ptr_read") && !has_local_or_imported_fn {
                     if !self.in_unsafe {
@@ -4615,6 +4765,21 @@ impl<'a> FnChecker<'a> {
 
     fn check_binary_types(&mut self, op: BinOp, lhs: HirExpr, rhs: HirExpr, sp: Span) -> HirExpr {
         self.expect_ty(lhs.ty, rhs.ty, rhs.span);
+        if Some(lhs.ty) == self.types.string {
+            match op {
+                BinOp::Eq => return self.builtin("$str_eq", vec![lhs, rhs], sp),
+                BinOp::Ne => {
+                    let eq = self.builtin("$str_eq", vec![lhs, rhs], sp);
+                    return HirExpr {
+                        kind: HirExprKind::Unary { op: UnaryOp::Not, expr: Box::new(eq) },
+                        ty: TypeInterner::BOOL,
+                        span: sp,
+                    };
+                }
+                BinOp::Add => return self.builtin("$str_concat", vec![lhs, rhs], sp),
+                _ => {}
+            }
+        }
         let ty = match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
                 if !self.types.is_int(lhs.ty)
@@ -4778,7 +4943,8 @@ impl<'a> FnChecker<'a> {
             {
                 self.check_move_transfer(&r_expr, "method receiver");
             }
-            if let HirExprKind::Local(lid) = r_expr.kind {
+            let r_root_local = peel_field_local(&r_expr);
+            if let Some(lid) = r_root_local {
                 if expected_mode == ParamMode::Inout {
                     if !self.locals[lid.0 as usize].mutable {
                         self.diags.error("E0384", "cannot call `inout self` method on immutable `const` variable", r_expr.span);
@@ -4814,7 +4980,7 @@ impl<'a> FnChecker<'a> {
                 self.check_move_transfer(&e, "`sink` parameter");
             }
 
-            if let HirExprKind::Local(lid) = e.kind {
+            if let Some(lid) = peel_field_local(&e) {
                 if expected_mode == ParamMode::Inout {
                     if !self.locals[lid.0 as usize].mutable {
                         self.diags.error(
@@ -5272,6 +5438,17 @@ fn eval_const_expr(
     }
 }
 
+fn peel_field_local(expr: &HirExpr) -> Option<LocalId> {
+    let mut cur = expr;
+    loop {
+        match &cur.kind {
+            HirExprKind::Local(lid) => return Some(*lid),
+            HirExprKind::Field { base, .. } => cur = base,
+            _ => return None,
+        }
+    }
+}
+
 fn const_val_to_hir(val: &ConstVal, ty: TypeId, sp: Span) -> HirExpr {
     let kind = match val {
         ConstVal::Int(v) => HirExprKind::IntLit(*v),
@@ -5423,6 +5600,9 @@ fn collect_hir_block_calls(b: &HirBlock, out: &mut Vec<FuncId>) {
 
 fn collect_hir_expr_calls(e: &HirExpr, out: &mut Vec<FuncId>) {
     match &e.kind {
+        HirExprKind::FnAddr { callee } => {
+            out.push(*callee);
+        }
         HirExprKind::Call { callee, args } => {
             out.push(*callee);
             for a in args {
@@ -5458,6 +5638,7 @@ fn collect_hir_expr_calls(e: &HirExpr, out: &mut Vec<FuncId>) {
         }
         HirExprKind::Index { base, index, .. }
         | HirExprKind::SliceIndex { slice: base, index, .. }
+        | HirExprKind::SliceFromRawParts { ptr: base, len: index }
         | HirExprKind::PtrStore { ptr: base, value: index, .. }
         | HirExprKind::PtrAdd { ptr: base, offset: index, .. }
         | HirExprKind::Binary { lhs: base, rhs: index, .. }

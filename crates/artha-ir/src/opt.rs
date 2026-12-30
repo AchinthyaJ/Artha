@@ -353,6 +353,7 @@ fn remap_for_inline(kind: &mut InstKind, val_map: &[ValueId], local_map: &[Local
         | InstKind::ConstBool(_)
         | InstKind::ConstUnit
         | InstKind::ConstBytes(_)
+        | InstKind::FnAddr(_)
         | InstKind::Param(_) => {}
         InstKind::LoadLocal(lid) | InstKind::LocalAddr(lid) => rl(lid),
         InstKind::StoreLocal(lid, v) => {
@@ -548,6 +549,7 @@ fn is_pure(kind: &InstKind) -> bool {
     !matches!(
         kind,
         InstKind::Call(..)
+            | InstKind::FnAddr(..)
             | InstKind::Print { .. }
             | InstKind::LoadPtr(..)
             | InstKind::StorePtr(..)
@@ -1318,6 +1320,7 @@ fn for_each_value_operand(kind: &InstKind, mut visit: impl FnMut(ValueId)) {
         | InstKind::ConstBool(_)
         | InstKind::ConstUnit
         | InstKind::ConstBytes(_)
+        | InstKind::FnAddr(_)
         | InstKind::Param(_)
         | InstKind::LoadLocal(_)
         | InstKind::LocalAddr(_)
@@ -1913,6 +1916,7 @@ fn rewrite_inst_operands(kind: &mut InstKind, subst: &[Option<ValueId>]) {
         | InstKind::ConstBool(_)
         | InstKind::ConstUnit
         | InstKind::ConstBytes(_)
+        | InstKind::FnAddr(_)
         | InstKind::Param(_)
         | InstKind::LoadLocal(_)
         | InstKind::LocalAddr(_)
@@ -1994,6 +1998,7 @@ fn count_inst_uses(kind: &InstKind, uses: &mut [u32]) {
         | InstKind::ConstBool(_)
         | InstKind::ConstUnit
         | InstKind::ConstBytes(_)
+        | InstKind::FnAddr(_)
         | InstKind::Param(_)
         | InstKind::LoadLocal(_)
         | InstKind::LocalAddr(_)

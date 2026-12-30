@@ -89,6 +89,7 @@ pub fn compile_file_with_sanitize(
     }
 
     // Stage 5, 6, 7, 8: Resolve + Typecheck + HIR + MVS checks
+    let link_libs = std::mem::take(&mut ast.link_libs);
     let hir = timings.measure("5_8_sema_hir_mvs", || {
         artha_sema::analyze(&ast, &mut interner, &mut diags)
     });
@@ -174,7 +175,9 @@ pub fn compile_file_with_sanitize(
             .map_err(|e| format!("failed to write object '{}': {e}", p.display()))?;
         obj_paths.push(p);
     }
-    let link_res = timings.measure("12_link", || link_executable(&obj_paths, &opts.output, sanitize));
+    let link_res = timings.measure("12_link", || {
+        link_executable(&obj_paths, &opts.output, sanitize, &link_libs, &stdlib_roots)
+    });
     for p in &obj_paths {
         let _ = std::fs::remove_file(p);
     }
@@ -204,10 +207,24 @@ fn load_prelude(
         !ast.fns.iter().any(|f| f.name == name)
             && ast.exprs.iter().any(|e| matches!(e.kind, ExprKind::Call { callee, .. } if callee == name))
     });
+    let mut output_interp_args = std::collections::HashSet::new();
+    for e in &ast.exprs {
+        if let ExprKind::Call { callee, args, .. } = &e.kind {
+            if interner.get(*callee) == "output" {
+                for a in args {
+                    output_interp_args.insert(a.expr.0);
+                }
+            }
+        }
+    }
+    let has_standalone_interp = ast.exprs.iter().enumerate().any(|(idx, e)| {
+        matches!(e.kind, ExprKind::InterpStr(_)) && !output_interp_args.contains(&(idx as u32))
+    });
     let strings = input
+        || has_standalone_interp
         || ast.types.iter().any(|t| matches!(t.kind, TypeAstKind::Named(name) if matches!(interner.get(name), "str" | "char")))
         || ast.exprs.iter().any(|e| matches!(e.kind, ExprKind::CharLit(_)))
-        || ast.exprs.iter().any(|e| matches!(e.kind, ExprKind::Call { callee, .. } if matches!(interner.get(callee), "str" | "int" | "uint" | "float" | "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" | "f32" | "f64")));
+        || ast.exprs.iter().any(|e| matches!(e.kind, ExprKind::Call { callee, .. } if matches!(interner.get(callee), "str" | "str_from_raw_utf8" | "is_valid_utf8" | "int" | "uint" | "float" | "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" | "f32" | "f64")));
     let arrays = ast.types.iter().any(|t| matches!(t.kind, TypeAstKind::GrowArray { .. }));
     for (needed, path, src) in [
         (strings, "<prelude/str>", include_str!("prelude/str.artha")),
@@ -367,7 +384,29 @@ fn temp_obj_path(out: &Path, idx: usize) -> PathBuf {
     PathBuf::from(p)
 }
 
-fn link_executable(objs: &[PathBuf], out: &Path, sanitize: SanitizeFlags) -> Result<(), String> {
+fn resolve_native_shim(stdlib_roots: &[PathBuf], name: &str) -> Option<PathBuf> {
+    let candidates = [
+        format!("native/{name}.c"),
+        format!("native/{name}_linux.c"),
+    ];
+    for root in stdlib_roots {
+        for rel in &candidates {
+            let p = root.join(rel);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn link_executable(
+    objs: &[PathBuf],
+    out: &Path,
+    sanitize: SanitizeFlags,
+    link_libs: &[artha_syntax::ast::LinkLib],
+    stdlib_roots: &[PathBuf],
+) -> Result<(), String> {
     let linkers = ["-fuse-ld=mold", "-fuse-ld=lld", ""];
     let mut san_list: Vec<&str> = Vec::new();
     if sanitize.address {
@@ -380,7 +419,62 @@ fn link_executable(objs: &[PathBuf], out: &Path, sanitize: SanitizeFlags) -> Res
         san_list.push("thread");
     }
     let san_flag = (!san_list.is_empty()).then(|| format!("-fsanitize={}", san_list.join(",")));
+
+    // Compile any requested native C shims (zero cost when unused).
+    let mut native_objs: Vec<PathBuf> = Vec::new();
+    let mut sys_libs: Vec<&str> = Vec::new();
+    for lib in link_libs {
+        match lib {
+            artha_syntax::ast::LinkLib::System(name) => {
+                if !sys_libs.contains(&name.as_str()) {
+                    sys_libs.push(name.as_str());
+                }
+            }
+            artha_syntax::ast::LinkLib::Native(name) => {
+                let Some(src) = resolve_native_shim(stdlib_roots, name) else {
+                    for p in &native_objs {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Err(format!("error: cannot find native shim '{name}' in stdlib/native/"));
+                };
+                let mut nobj = out.as_os_str().to_os_string();
+                nobj.push(format!(".artha.native.{name}.tmp.o"));
+                let nobj_path = PathBuf::from(nobj);
+                let mut cc = Command::new("clang");
+                cc.args(["-O2", "-fPIC", "-c", "-D_GNU_SOURCE"]);
+                if let Some(ref sf) = san_flag {
+                    cc.arg(sf);
+                }
+                if let Some(inc) = src.parent() {
+                    cc.arg("-I").arg(inc);
+                }
+                cc.arg(&src).arg("-o").arg(&nobj_path);
+                match cc.output() {
+                    Ok(res) if res.status.success() => native_objs.push(nobj_path),
+                    Ok(res) => {
+                        for p in &native_objs {
+                            let _ = std::fs::remove_file(p);
+                        }
+                        return Err(format!(
+                            "error: failed to compile native shim '{}' ({}): {}",
+                            src.display(),
+                            res.status,
+                            String::from_utf8_lossy(&res.stderr)
+                        ));
+                    }
+                    Err(e) => {
+                        for p in &native_objs {
+                            let _ = std::fs::remove_file(p);
+                        }
+                        return Err(format!("failed to invoke clang for native shim: {e}"));
+                    }
+                }
+            }
+        }
+    }
+
     let mut last_err = String::new();
+    let mut succeeded = false;
     for flag in linkers {
         let mut cmd = Command::new("clang");
         if !flag.is_empty() {
@@ -392,9 +486,18 @@ fn link_executable(objs: &[PathBuf], out: &Path, sanitize: SanitizeFlags) -> Res
         for obj in objs {
             cmd.arg(obj);
         }
+        for obj in &native_objs {
+            cmd.arg(obj);
+        }
+        for lib in &sys_libs {
+            cmd.arg(format!("-l{lib}"));
+        }
         cmd.arg("-o").arg(out);
         match cmd.output() {
-            Ok(res) if res.status.success() => return Ok(()),
+            Ok(res) if res.status.success() => {
+                succeeded = true;
+                break;
+            }
             Ok(res) => {
                 last_err = format!(
                     "clang {flag} failed ({}): {}",
@@ -408,5 +511,12 @@ fn link_executable(objs: &[PathBuf], out: &Path, sanitize: SanitizeFlags) -> Res
             }
         }
     }
-    Err(last_err)
+    for p in &native_objs {
+        let _ = std::fs::remove_file(p);
+    }
+    if succeeded {
+        Ok(())
+    } else {
+        Err(last_err)
+    }
 }

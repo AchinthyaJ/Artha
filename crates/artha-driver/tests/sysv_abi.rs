@@ -82,6 +82,7 @@ fn repr_artha_reorders_fields_and_rejects_recursive_structs() {
             name: Symbol(id),
             name_str: "S".into(),
             repr,
+            unsafe_send: false,
             fields: vec![
                 FieldDef { is_pub: true, name: Symbol(10), name_str: "a".into(), ty: TypeInterner::U8, default: None, span: Span::default() },
                 FieldDef { is_pub: true, name: Symbol(11), name_str: "b".into(), ty: TypeInterner::I64, default: None, span: Span::default() },

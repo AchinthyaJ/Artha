@@ -153,10 +153,17 @@ pub struct MatchArmAst {
     pub span: Span,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LinkLib {
+    System(String),
+    Native(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct StructDecl {
     pub is_pub: bool,
     pub repr: ReprKind,
+    pub unsafe_send: bool,
     pub name: Symbol,
     pub type_params: Vec<Symbol>,
     pub interfaces: Vec<Symbol>,
@@ -416,6 +423,7 @@ pub struct ImportDecl {
 #[derive(Debug, Default)]
 pub struct Ast {
     pub imports: Vec<ImportDecl>,
+    pub link_libs: Vec<LinkLib>,
     pub module_aliases: Vec<(FileId, Symbol, FileId)>,
     /// `(importer_file, target_file, selective_items)` — recorded for every import edge,
     /// including already-visited diamond/circular imports.
@@ -484,6 +492,11 @@ impl Ast {
 
         self.module_aliases.extend(other.module_aliases);
         self.module_imports.extend(other.module_imports);
+        for lib in other.link_libs {
+            if !self.link_libs.contains(&lib) {
+                self.link_libs.push(lib);
+            }
+        }
 
         for mut sd in other.structs {
             for f in &mut sd.fields {
