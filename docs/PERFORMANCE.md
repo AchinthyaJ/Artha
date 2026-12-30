@@ -94,3 +94,52 @@ Enabled in Milestone 3 **after** single-threaded baseline profiling:
 - Peak RSS: warn > **+5%**, fail > **+10%**.
 - Runtime (median): warn > **+1.0%**, fail > **+1.5%** vs prior Artha baseline (and > **+1.0%** vs Rust parity claim).
 - Re-run if variance (IQR/median) > 3%.
+
+---
+
+## 9. Stdlib Expansion Optimization Results (2026-12-30)
+
+> **Toolchain disclosure:** Artha uses `libLLVM-23.so` (`23.1.5`) + `clang 23.1.5` + `mold 3.0.0`. Comparisons use `rustc 1.98.1` (`48a229cea`, embedded LLVM `22.1.8`) and `clang 23.1.5` on Linux `x86_64` (Intel i7-10850H, 12 logical CPUs, `powersave` governor). Cold clean builds use `--no-cache` (`ARTHA_NO_CACHE=1`).
+
+### Implemented Optimizations
+- **Transitive HIR reachability & dead-code elimination** (`IMPLEMENTED`): `artha_ir::lower_hir_with_overflow` computes reachable functions (roots: `entry_fn` and non-extern `#[no_mangle]`; edges: `Call`, `FnAddr`, struct/enum `drop_fn`) prior to AIR lowering, AIR optimization, and LLVM codegen, with dense `FuncId` remapping (preserved untouched when `entry_fn` is `None` for `--emit-obj`).
+- **Selective native shim & system library linking** (`IMPLEMENTED`): `Ast::file_link_libs` + `HirProgram::extern_files` ensure `#[link(native = ...)]` and `#[link(name = ...)]` are compiled/linked only if a reachable `extern "C"` declaration from that file survives DCE.
+- **Content-addressed native shim & CGU `.o` cache** (`IMPLEMENTED`, `crates/artha-driver/src/cache.rs`): handwritten FIPS 180-4 SHA-256 keys (compiler version, clang/LLVM version, target triple/CPU/features, opt level, sanitizer flags, source/header bytes, symbol-name-keyed AIR), atomic temp-rename writes, ELF64 magic validation with corrupt-entry recovery, opt-out via `--no-cache` / `ARTHA_NO_CACHE=1`, and cache hit/miss counters in `--timings` / `--timings-json`.
+- **Direct POSIX clock/pid lowering** (`IMPLEMENTED`): `artha.time` (`Instant`/`SystemTime`) and `artha.collections` (`SipKey.seeded`) invoke libc `clock_gettime`/`getpid` directly instead of pulling in the 1,414-line `artha_sys_linux.c` shim (~241 ms saved on cold builds).
+- **CGU heuristic** (`IMPLEMENTED`): stays at 1 CGU when `n_def < 32 || total_insts < 4000`, splitting larger programs across parallel CGUs.
+- **Stdlib hot paths** (`IMPLEMENTED`): bulk pointer copies and stack digit formatting in `StringBuilder` (`artha.string`); `realloc(0)` instead of `calloc` for uninspected `keys`/`hashes` plus `with_capacity` and initial cap 64 in `HashMapU64`/`HashMapStr` (`artha.collections`); zero-allocation inline integer parsing, unescaped run bulk-copy, fast `skip_ws`, and arena pre-reservation in `artha.json`; direct-into-`out` chunked reads in `artha.fs::read_bytes`; bulk copies in `BufReader` (`artha.io`).
+
+### Compiler Time Before vs After (Clean `--opt=o3`, 3 compile trials / 7 run trials)
+
+| Workload | Baseline Cold | Post-Opt Cold (`--no-cache`) | Warm Cached | `rustc -O3` | `clang -O3` | Peak RSS (Cold) | Binary Size |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `math_dot_1m` | 351.6 ms | **52.9 ms** (6.6×) | 32.7 ms | 95.4 ms | 63.9 ms | 67.4 MiB | 9,600 B |
+| `string_build_100k` | 415.8 ms | **62.7 ms** (6.6×) | 32.3 ms | 79.2 ms | 54.1 ms | 69.3 MiB | 9,952 B |
+| `hashmap_u64_100k` | 403.1 ms | **63.8 ms** (6.3×) | 36.6 ms | 212.4 ms | — | 70.6 MiB | 12,096 B |
+| `json_parse_1k` | 565.5 ms | **273.4 ms** (2.1×) | 51.5 ms | — | — | 79.8 MiB | 31,536 B |
+| `gzip_roundtrip_1m` | 1,688.3 ms | **119.4 ms** (14.1×) | 44.7 ms | — | — | 71.5 MiB (was 1,178 MiB) | 14,328 B |
+| `unused import artha.compress` | ~1,680 ms | **36.2 ms** (46×) | — | — | — | 65.1 MiB (was 1,174 MiB) | 8,096 B |
+
+### Runtime Inner Execution (Median of 7 trials, `--opt=o3`, checksums match)
+
+| Workload | Artha Baseline | Artha Post-Opt | Rust (`-O3`) | C (`-O3`) | Ratio vs Rust |
+|---|---:|---:|---:|---:|---:|
+| `math_dot_1m` | 1.845 ms | **1.368 ms** | 1.920 ms | 1.337 ms | **0.71× (faster)** |
+| `string_build_100k` | 8.211 ms | **1.335 ms** | 3.020 ms | 4.674 ms | **0.44× (faster)** |
+| `hashmap_u64_100k` | 16.171 ms (wall) | **6.021 ms** (wall 7.653 ms) | 5.733 ms | — | **1.05× (+5%)** |
+| `json_parse_1k` | 4.439 ms | **1.312 ms** | — | — | — |
+| `gzip_roundtrip_1m` | 1.400 ms | **0.647 ms** | — | — | — |
+
+### Original B1/B6/B9 Benchmarks (`ARTHA_NO_CACHE=1`, true cold clean vs Track B `rustc` / Track A Cargo)
+
+| Workload | Artha Cold | Track B / A | Warm Cached | Artha Runtime | vs Track B / A |
+|---|---:|---:|---:|---:|---:|
+| `b1_nbody_primes` | 74.8 ms | 1.50× / 1.80× | 40.7 ms | 32.5 ms | **0.968× / 0.947×** |
+| `b6_datastructs` | 90.0 ms | 1.50× / 1.84× | 38.6 ms | 4.2 ms | **0.959× / 0.928×** |
+| `b9_voxel_bench` | 64.6 ms | 1.63× / 1.79× | 36.9 ms | 2.7 ms | **0.960× / 0.823×** |
+
+### Remaining Quantified Bottlenecks
+- **4× clean release compile target NOT yet reached on small single-file programs:** fixed per-process costs (LLVM 23 `default<O3>` pass setup ~23–42 ms + `clang`/`mold` driver invocation ~21–27 ms) keep cold builds at `52–90 ms` vs `rustc`'s `79–135 ms` (`1.5×–3.3×` faster cold; `2.8×–5.8×` faster warm).
+- **`json_parse_1k` cold LLVM time (230.9 ms):** LLVM `default<O3>` optimizes the 776-inst `parse_value` CFG and emitted JSON helpers heavily (even with 2 CGUs, `cgu=0` takes ~173 ms).
+- **`hashmap_u64_100k` runtime (+5% vs Rust):** separate `states`/`keys`/`vals` arrays (vs `hashbrown`'s packed SIMD control bytes + entries) and `mmap`/`munmap` on ≥2 MiB rehash buffers account for the remaining ~0.29 ms gap.
+- **`artha_sys_linux.c` cold compile (~241 ms):** programs that genuinely call FS/process/net/thread APIs still pay a one-time cold compile of the 1,414-line POSIX shim (warm builds hit the content-addressed cache in <1 ms). Splitting `artha_sys_linux.c` per subsystem (`fs`, `net`, `thread`, `proc`) is a clear follow-up win.
