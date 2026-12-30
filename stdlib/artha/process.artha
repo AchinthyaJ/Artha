@@ -1,0 +1,282 @@
+// Process execution, lifecycle management, environment variables, and CLI args.
+// Arguments are passed directly as an explicit array to execvp/execvpe — NEVER
+// interpreted through a shell (prevents command injection by construction).
+
+import artha.core.option
+import artha.alloc.vec
+import artha.bytes
+import artha.string
+import artha.sys
+
+pub enum ProcessError:
+    InvalidArgument
+    NotFound
+    PermissionDenied
+    TimedOut
+    IoFailed
+
+pub fn ProcessError proc_err_from_sys(i32 code):
+    if(code == SYS_ERR_INVALID):
+        return ProcessError.InvalidArgument
+    if(code == SYS_ERR_NOT_FOUND):
+        return ProcessError.NotFound
+    if(code == SYS_ERR_PERM):
+        return ProcessError.PermissionDenied
+    if(code == SYS_ERR_TIMEOUT):
+        return ProcessError.TimedOut
+    return ProcessError.IoFailed
+
+pub fn str process_error_message(ProcessError e):
+    match(e):
+        case ProcessError.InvalidArgument:
+            return "invalid process argument or path"
+        case ProcessError.NotFound:
+            return "executable not found"
+        case ProcessError.PermissionDenied:
+            return "permission denied executing program"
+        case ProcessError.TimedOut:
+            return "process did not exit before timeout"
+        case ProcessError.IoFailed:
+            return "process management error"
+    return "process error"
+
+// ---- Current process args, env, pid, exit ----
+
+pub fn i32 args_count():
+    unsafe:
+        return artha_proc_args_count()
+
+pub fn Option[str] arg_at(i32 index):
+    if(index < 0):
+        return Option::[str].None
+    u8[8192] buf = [0u8; 8192]
+    usize olen = 0usize
+    unsafe:
+        i32 rc = artha_proc_arg_at(index, buf.as_mut_ptr(), 8192usize, addr_of_mut(olen))
+        if(rc != SYS_OK):
+            return Option::[str].None
+        return Option::[str].Some(str_from_raw_utf8(buf.as_ptr(), olen))
+
+pub fn Option[str] get_env(str name):
+    Slice[u8] ns = name.as_slice()
+    u8[8192] buf = [0u8; 8192]
+    usize olen = 0usize
+    unsafe:
+        i32 rc = artha_proc_getenv(ns.as_ptr(), ns.length, buf.as_mut_ptr(), 8192usize, addr_of_mut(olen))
+        if(rc != SYS_OK):
+            return Option::[str].None
+        return Option::[str].Some(str_from_raw_utf8(buf.as_ptr(), olen))
+
+pub fn Result[(), ProcessError] set_env(str name, str value):
+    Slice[u8] ns = name.as_slice()
+    Slice[u8] vs = value.as_slice()
+    unsafe:
+        i32 rc = artha_proc_setenv(ns.as_ptr(), ns.length, vs.as_ptr(), vs.length)
+        if(rc != SYS_OK):
+            return Result::[(), ProcessError].Err(proc_err_from_sys(rc))
+    return Result::[(), ProcessError].Ok(())
+
+pub fn Result[(), ProcessError] unset_env(str name):
+    Slice[u8] ns = name.as_slice()
+    unsafe:
+        i32 rc = artha_proc_unsetenv(ns.as_ptr(), ns.length)
+        if(rc != SYS_OK):
+            return Result::[(), ProcessError].Err(proc_err_from_sys(rc))
+    return Result::[(), ProcessError].Ok(())
+
+pub fn i32 current_pid():
+    unsafe:
+        return artha_proc_pid()
+
+pub fn exit_process(i32 code):
+    unsafe:
+        artha_proc_exit(code)
+
+// ---- Child process spawning & lifecycle ----
+
+pub struct ExitStatus:
+    pub i32 code
+    pub i32 signal
+    pub bool timed_out
+
+    pub fn bool success(self):
+        return (not self.timed_out) and self.signal == 0 and self.code == 0
+
+pub struct Child:
+    pub i32 pid
+    pub i32 stdout_fd
+    pub i32 stderr_fd
+    bool reaped
+
+    pub fn Result[ExitStatus, ProcessError] wait(inout self):
+        return self.wait_timeout(-1)
+
+    pub fn Result[ExitStatus, ProcessError] wait_timeout(inout self, i32 timeout_ms):
+        if(self.reaped):
+            return Result::[ExitStatus, ProcessError].Err(ProcessError.InvalidArgument)
+        RawProcResult res = RawProcResult(exit_code: 0, term_signal: 0, timed_out: 0, status: 0)
+        unsafe:
+            i32 rc = artha_proc_wait(self.pid, timeout_ms, addr_of_mut(res))
+            if(rc == SYS_ERR_TIMEOUT):
+                return Result::[ExitStatus, ProcessError].Ok(ExitStatus(code: -1, signal: 0, timed_out: true))
+            if(rc != SYS_OK):
+                return Result::[ExitStatus, ProcessError].Err(proc_err_from_sys(rc))
+        self.reaped = true
+        return Result::[ExitStatus, ProcessError].Ok(ExitStatus(code: res.exit_code, signal: res.term_signal, timed_out: false))
+
+    pub fn Result[(), ProcessError] kill(self, i32 sig):
+        unsafe:
+            i32 rc = artha_proc_kill(self.pid, sig, 0)
+            if(rc != SYS_OK):
+                return Result::[(), ProcessError].Err(proc_err_from_sys(rc))
+        return Result::[(), ProcessError].Ok(())
+
+    pub fn Result[(), ProcessError] kill_group(self, i32 sig):
+        unsafe:
+            i32 rc = artha_proc_kill(self.pid, sig, 1)
+            if(rc != SYS_OK):
+                return Result::[(), ProcessError].Err(proc_err_from_sys(rc))
+        return Result::[(), ProcessError].Ok(())
+
+    pub fn Result[Vec[u8], ProcessError] read_stdout(inout self):
+        if(self.stdout_fd < 0):
+            return Result::[Vec[u8], ProcessError].Ok(Vec::[u8].new())
+        Vec[u8] out = Vec::[u8].new()
+        u8[4096] chunk = [0u8; 4096]
+        loop:
+            i32 err = 0
+            i64 n = 0i64
+            unsafe:
+                n = artha_fd_read(self.stdout_fd, chunk.as_mut_ptr(), 4096usize, addr_of_mut(err))
+            if(n < 0i64):
+                return Result::[Vec[u8], ProcessError].Err(proc_err_from_sys(err))
+            if(n == 0i64):
+                break
+            usize i = 0usize
+            while(i < (n as usize)):
+                out.push(chunk[i as int])
+                i += 1usize
+        unsafe:
+            artha_fd_close(self.stdout_fd)
+        self.stdout_fd = -1
+        return Result::[Vec[u8], ProcessError].Ok(move out)
+
+    pub fn Result[Vec[u8], ProcessError] read_stderr(inout self):
+        if(self.stderr_fd < 0):
+            return Result::[Vec[u8], ProcessError].Ok(Vec::[u8].new())
+        Vec[u8] out = Vec::[u8].new()
+        u8[4096] chunk = [0u8; 4096]
+        loop:
+            i32 err = 0
+            i64 n = 0i64
+            unsafe:
+                n = artha_fd_read(self.stderr_fd, chunk.as_mut_ptr(), 4096usize, addr_of_mut(err))
+            if(n < 0i64):
+                return Result::[Vec[u8], ProcessError].Err(proc_err_from_sys(err))
+            if(n == 0i64):
+                break
+            usize i = 0usize
+            while(i < (n as usize)):
+                out.push(chunk[i as int])
+                i += 1usize
+        unsafe:
+            artha_fd_close(self.stderr_fd)
+        self.stderr_fd = -1
+        return Result::[Vec[u8], ProcessError].Ok(move out)
+
+    fn drop(inout self):
+        if(self.stdout_fd >= 0):
+            unsafe:
+                artha_fd_close(self.stdout_fd)
+            self.stdout_fd = -1
+        if(self.stderr_fd >= 0):
+            unsafe:
+                artha_fd_close(self.stderr_fd)
+            self.stderr_fd = -1
+
+fn pack_str_item(inout Vec[u8] dst, str s):
+    Slice[u8] bs = s.as_slice()
+    u32 slen = bs.length as u32
+    dst.push((slen & 255u32) as u8)
+    dst.push(((slen >> 8u32) & 255u32) as u8)
+    dst.push(((slen >> 16u32) & 255u32) as u8)
+    dst.push(((slen >> 24u32) & 255u32) as u8)
+    usize i = 0usize
+    while(i < bs.length):
+        dst.push(bs[i])
+        i += 1usize
+
+pub struct Command:
+    str program
+    Vec[u8] packed_args
+    i32 argc
+    str work_dir
+    Vec[u8] packed_env
+    i32 envc
+    bool custom_env
+    bool cap_out
+    bool cap_err
+
+    pub fn Self new(str program):
+        return Command(
+            program: program,
+            packed_args: Vec::[u8].new(),
+            argc: 0,
+            work_dir: "",
+            packed_env: Vec::[u8].new(),
+            envc: 0,
+            custom_env: false,
+            cap_out: false,
+            cap_err: false
+        )
+
+    pub fn arg(inout self, str a):
+        pack_str_item(self.packed_args, a)
+        self.argc += 1
+
+    pub fn cwd(inout self, str dir):
+        self.work_dir = clone_str(dir)
+
+    pub fn env_clear(inout self):
+        self.packed_env.clear()
+        self.envc = 0
+        self.custom_env = true
+
+    pub fn env(inout self, str key, str val):
+        self.custom_env = true
+        pack_str_item(self.packed_env, key + "=" + val)
+        self.envc += 1
+
+    pub fn capture_stdout(inout self, bool enable):
+        self.cap_out = enable
+
+    pub fn capture_stderr(inout self, bool enable):
+        self.cap_err = enable
+
+    pub fn Result[Child, ProcessError] spawn(self):
+        Slice[u8] ps = self.program.as_slice()
+        Slice[u8] cs = self.work_dir.as_slice()
+        i32 ec = -1
+        if(self.custom_env):
+            ec = self.envc
+        i32 co = 0
+        if(self.cap_out):
+            co = 1
+        i32 ce = 0
+        if(self.cap_err):
+            ce = 1
+        i32 pid = -1
+        i32 ofd = -1
+        i32 efd = -1
+        unsafe:
+            i32 rc = artha_proc_spawn_simple(
+                ps.as_ptr(), ps.length,
+                self.packed_args.ptr as *const u8, self.packed_args.len, self.argc,
+                cs.as_ptr(), cs.length,
+                self.packed_env.ptr as *const u8, self.packed_env.len, ec,
+                co, ce,
+                addr_of_mut(pid), addr_of_mut(ofd), addr_of_mut(efd)
+            )
+            if(rc != SYS_OK):
+                return Result::[Child, ProcessError].Err(proc_err_from_sys(rc))
+        return Result::[Child, ProcessError].Ok(Child(pid: pid, stdout_fd: ofd, stderr_fd: efd, reaped: false))

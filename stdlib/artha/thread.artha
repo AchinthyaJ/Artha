@@ -1,0 +1,433 @@
+// Safe concurrency primitives integrated with Artha's MVS & `is_send::[T]()`.
+// Non-thread-safe values (including non-atomic refcounted `str`) are NOT `Send`
+// and cannot be sent across threads via `ArcStr` or `Channel*`.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.collections
+import artha.sys
+
+extern "C":
+    fn *mut u8 malloc(usize size)
+    fn free(*mut u8 ptr)
+    fn abort()
+
+// Memory orderings (matching C11 / Rust)
+pub const i32 ORDER_RELAXED = 0
+pub const i32 ORDER_ACQUIRE = 1
+pub const i32 ORDER_RELEASE = 2
+pub const i32 ORDER_ACQ_REL = 3
+pub const i32 ORDER_SEQ_CST = 4
+
+pub enum ThreadError:
+    SpawnFailed
+    JoinFailed
+    AlreadyJoined
+    Closed
+    Empty
+    TimedOut
+    OutOfMemory
+
+pub fn str thread_error_message(ThreadError e):
+    match(e):
+        case ThreadError.SpawnFailed:
+            return "failed to spawn operating system thread"
+        case ThreadError.JoinFailed:
+            return "failed to join thread"
+        case ThreadError.AlreadyJoined:
+            return "thread has already been joined"
+        case ThreadError.Closed:
+            return "channel is closed"
+        case ThreadError.Empty:
+            return "channel is empty"
+        case ThreadError.TimedOut:
+            return "wait operation timed out"
+        case ThreadError.OutOfMemory:
+            return "out of memory allocating concurrency primitive"
+    return "thread error"
+
+pub fn u64 current_thread_id():
+    unsafe:
+        return artha_thread_id()
+
+// ---- AtomicU64 with explicit memory ordering ----
+
+#[unsafe_send]
+pub struct AtomicU64:
+    *mut u64 cell
+
+    pub fn Self new(u64 initial):
+        unsafe:
+            *mut u8 raw = malloc(8usize)
+            if(raw.is_null()):
+                abort()
+            *mut u64 p = raw as *mut u64
+            artha_atomic_store_u64(p, initial, ORDER_SEQ_CST)
+            return AtomicU64(cell: p)
+
+    pub fn u64 load(self, i32 order):
+        unsafe:
+            return artha_atomic_load_u64(self.cell as *const u64, order)
+
+    pub fn *mut u64 as_raw_ptr(self):
+        return self.cell
+
+    pub fn store(self, u64 val, i32 order):
+        unsafe:
+            artha_atomic_store_u64(self.cell, val, order)
+
+    pub fn u64 fetch_add(self, u64 delta, i32 order):
+        unsafe:
+            return artha_atomic_fetch_add_u64(self.cell, delta, order)
+
+    pub fn u64 fetch_sub(self, u64 delta, i32 order):
+        unsafe:
+            return artha_atomic_fetch_sub_u64(self.cell, delta, order)
+
+    pub fn bool compare_exchange(self, inout u64 expected, u64 desired, i32 succ_order, i32 fail_order):
+        unsafe:
+            return artha_atomic_cas_u64(self.cell, addr_of_mut(expected), desired, succ_order, fail_order) == 1
+
+    fn drop(inout self):
+        if(not self.cell.is_null()):
+            unsafe:
+                free(self.cell as *mut u8)
+            self.cell = 0 as *mut u64
+
+// ---- ArcStr: atomically refcounted immutable UTF-8 string (SAFE across threads) ----
+// Layout: [u64 atomic refcount][usize byte_len][bytes...]
+
+#[unsafe_send]
+pub struct ArcStr:
+    *mut u8 block
+
+    pub fn Self from_bytes_unchecked(Slice[u8] data):
+        usize hdr = 16usize
+        if(data.length > 9223372036854775807usize - hdr):
+            unsafe:
+                abort()
+        unsafe:
+            *mut u8 raw = malloc(hdr + data.length)
+            if(raw.is_null()):
+                abort()
+            *mut u64 rc = raw as *mut u64
+            artha_atomic_store_u64(rc, 1u64, ORDER_RELAXED)
+            *mut usize lp = raw.add(8usize) as *mut usize
+            *lp = data.length
+            usize i = 0usize
+            while(i < data.length):
+                *(raw.add(hdr + i)) = data[i]
+                i += 1usize
+            return ArcStr(block: raw)
+
+    pub fn Option[Self] from_str(str s):
+        Slice[u8] bs = s.as_slice()
+        return Option::[Self].Some(ArcStr.from_bytes_unchecked(bs))
+
+    pub fn Self clone_arc(self):
+        if(not self.block.is_null()):
+            unsafe:
+                *mut u64 rc = self.block as *mut u64
+                artha_atomic_fetch_add_u64(rc, 1u64, ORDER_RELAXED)
+        return ArcStr(block: self.block)
+
+    pub fn usize len(self):
+        if(self.block.is_null()):
+            return 0usize
+        unsafe:
+            return *(self.block.add(8usize) as *const usize)
+
+    pub fn Slice[u8] as_slice(self):
+        if(self.block.is_null()):
+            unsafe:
+                return slice_from_raw_parts::[u8](0 as *const u8, 0usize)
+        unsafe:
+            usize l = *(self.block.add(8usize) as *const usize)
+            return slice_from_raw_parts::[u8](self.block.add(16usize) as *const u8, l)
+
+    pub fn str to_str(self):
+        Slice[u8] bs = self.as_slice()
+        unsafe:
+            return str_from_raw_utf8(bs.as_ptr(), bs.length)
+
+    fn drop(inout self):
+        if(not self.block.is_null()):
+            unsafe:
+                *mut u64 rc = self.block as *mut u64
+                u64 prev = artha_atomic_fetch_sub_u64(rc, 1u64, ORDER_ACQ_REL)
+                if(prev == 1u64):
+                    free(self.block)
+            self.block = 0 as *mut u8
+
+// ---- Mutex, RwLock, Condvar, TLS ----
+
+#[unsafe_send]
+pub struct Mutex:
+    pub *mut u8 handle
+
+    pub fn Self new():
+        unsafe:
+            *mut u8 h = artha_mutex_new()
+            if(h.is_null()):
+                abort()
+            return Mutex(handle: h)
+
+    pub fn lock(self):
+        unsafe:
+            artha_mutex_lock(self.handle)
+
+    pub fn bool try_lock(self):
+        unsafe:
+            return artha_mutex_trylock(self.handle) == 1
+
+    pub fn unlock(self):
+        unsafe:
+            artha_mutex_unlock(self.handle)
+
+    fn drop(inout self):
+        if(not self.handle.is_null()):
+            unsafe:
+                artha_mutex_free(self.handle)
+            self.handle = 0 as *mut u8
+
+#[unsafe_send]
+pub struct RwLock:
+    *mut u8 handle
+
+    pub fn Self new():
+        unsafe:
+            *mut u8 h = artha_rwlock_new()
+            if(h.is_null()):
+                abort()
+            return RwLock(handle: h)
+
+    pub fn read_lock(self):
+        unsafe:
+            artha_rwlock_rdlock(self.handle)
+
+    pub fn write_lock(self):
+        unsafe:
+            artha_rwlock_wrlock(self.handle)
+
+    pub fn unlock(self):
+        unsafe:
+            artha_rwlock_unlock(self.handle)
+
+    fn drop(inout self):
+        if(not self.handle.is_null()):
+            unsafe:
+                artha_rwlock_free(self.handle)
+            self.handle = 0 as *mut u8
+
+#[unsafe_send]
+pub struct Condvar:
+    *mut u8 handle
+
+    pub fn Self new():
+        unsafe:
+            *mut u8 h = artha_cond_new()
+            if(h.is_null()):
+                abort()
+            return Condvar(handle: h)
+
+    pub fn wait(self, Mutex m):
+        unsafe:
+            artha_cond_wait(self.handle, m.handle)
+
+    pub fn bool wait_timeout_ns(self, Mutex m, u64 timeout_ns):
+        unsafe:
+            return artha_cond_wait_timeout_ns(self.handle, m.handle, timeout_ns) == SYS_OK
+
+    pub fn signal(self):
+        unsafe:
+            artha_cond_signal(self.handle)
+
+    pub fn broadcast(self):
+        unsafe:
+            artha_cond_broadcast(self.handle)
+
+    fn drop(inout self):
+        if(not self.handle.is_null()):
+            unsafe:
+                artha_cond_free(self.handle)
+            self.handle = 0 as *mut u8
+
+pub struct ThreadLocal:
+    u32 key
+
+    pub fn Result[Self, ThreadError] new():
+        u32 k = 0u32
+        unsafe:
+            if(artha_tls_create(addr_of_mut(k)) != SYS_OK):
+                return Result::[Self, ThreadError].Err(ThreadError.OutOfMemory)
+        return Result::[Self, ThreadError].Ok(ThreadLocal(key: k))
+
+    pub fn *mut u8 get(self):
+        unsafe:
+            return artha_tls_get(self.key)
+
+    pub fn set(self, *mut u8 val):
+        unsafe:
+            artha_tls_set(self.key, val)
+
+    fn drop(inout self):
+        unsafe:
+            artha_tls_delete(self.key)
+
+// ---- JoinHandle (joins on Drop to prevent detached resource leaks) ----
+
+pub struct JoinHandle:
+    *mut u8 handle
+    bool joined
+
+    pub fn Result[(), ThreadError] join(inout self):
+        if(self.joined or self.handle.is_null()):
+            return Result::[(), ThreadError].Err(ThreadError.AlreadyJoined)
+        self.joined = true
+        i32 rc = 0
+        unsafe:
+            rc = artha_thread_join(self.handle)
+        self.handle = 0 as *mut u8
+        if(rc != SYS_OK):
+            return Result::[(), ThreadError].Err(ThreadError.JoinFailed)
+        return Result::[(), ThreadError].Ok(())
+
+    fn drop(inout self):
+        if(not self.joined and not self.handle.is_null()):
+            unsafe:
+                artha_thread_join(self.handle)
+            self.handle = 0 as *mut u8
+            self.joined = true
+
+// Spawns a thread invoking `fn_ptr(arg)`. Caller must ensure `fn_ptr` matches
+// `extern "C" fn(*mut u8) -> *mut u8` and `arg` is uniquely owned / Send-safe.
+pub fn Result[JoinHandle, ThreadError] spawn_raw(*const u8 fn_ptr, *mut u8 arg):
+    i32 err = 0
+    unsafe:
+        *mut u8 h = artha_thread_spawn(fn_ptr, arg, addr_of_mut(err))
+        if(h.is_null()):
+            return Result::[JoinHandle, ThreadError].Err(ThreadError.SpawnFailed)
+        return Result::[JoinHandle, ThreadError].Ok(JoinHandle(handle: h, joined: false))
+
+// ---- Thread-safe MPMC Channel[T] (enforces Send-safe usage via queue) ----
+
+#[repr(C)]
+struct RawChanI64:
+    u64 refs
+    *mut u8 mutex
+    *mut u8 cv
+    *mut i64 ring
+    usize cap
+    usize head
+    usize len
+    bool closed
+
+#[unsafe_send]
+pub struct ChannelI64:
+    *mut RawChanI64 inner
+
+    pub fn Self with_capacity(usize cap):
+        usize c = cap
+        if(c == 0usize):
+            c = 16usize
+        unsafe:
+            *mut RawChanI64 st = malloc(size_of::[RawChanI64]()) as *mut RawChanI64
+            if(st.is_null()):
+                abort()
+            *mut i64 ring = malloc(c * 8usize) as *mut i64
+            if(ring.is_null()):
+                free(st as *mut u8)
+                abort()
+            *mut u8 m = artha_mutex_new()
+            *mut u8 cv = artha_cond_new()
+            if(m.is_null() or cv.is_null()):
+                if(not m.is_null()):
+                    artha_mutex_free(m)
+                if(not cv.is_null()):
+                    artha_cond_free(cv)
+                free(ring as *mut u8)
+                free(st as *mut u8)
+                abort()
+            *st = RawChanI64(refs: 1u64, mutex: m, cv: cv, ring: ring, cap: c, head: 0usize, len: 0usize, closed: false)
+            return ChannelI64(inner: st)
+
+    pub fn Self clone_handle(self):
+        unsafe:
+            artha_atomic_fetch_add_u64(self.inner as *mut u64, 1u64, ORDER_RELAXED)
+        return ChannelI64(inner: self.inner)
+
+    pub fn Result[(), ThreadError] send(self, i64 val):
+        unsafe:
+            *mut RawChanI64 sp = self.inner
+            RawChanI64 st = *sp
+            artha_mutex_lock(st.mutex)
+            loop:
+                st = *sp
+                if(st.len == st.cap and not st.closed):
+                    artha_cond_wait(st.cv, st.mutex)
+                else:
+                    break
+            if(st.closed):
+                artha_mutex_unlock(st.mutex)
+                return Result::[(), ThreadError].Err(ThreadError.Closed)
+            usize tail = (st.head + st.len) % st.cap
+            *(st.ring.add(tail)) = val
+            st.len += 1usize
+            *sp = st
+            artha_cond_signal(st.cv)
+            artha_mutex_unlock(st.mutex)
+        return Result::[(), ThreadError].Ok(())
+
+    pub fn Option[i64] recv(self):
+        unsafe:
+            *mut RawChanI64 sp = self.inner
+            RawChanI64 st = *sp
+            artha_mutex_lock(st.mutex)
+            loop:
+                st = *sp
+                if(st.len == 0usize and not st.closed):
+                    artha_cond_wait(st.cv, st.mutex)
+                else:
+                    break
+            if(st.len == 0usize):
+                artha_mutex_unlock(st.mutex)
+                return Option::[i64].None
+            i64 val = *(st.ring.add(st.head))
+            st.head = (st.head + 1usize) % st.cap
+            st.len -= 1usize
+            *sp = st
+            artha_cond_signal(st.cv)
+            artha_mutex_unlock(st.mutex)
+            return Option::[i64].Some(val)
+
+    pub fn close(self):
+        unsafe:
+            *mut RawChanI64 sp = self.inner
+            RawChanI64 st = *sp
+            artha_mutex_lock(st.mutex)
+            st = *sp
+            st.closed = true
+            *sp = st
+            artha_cond_broadcast(st.cv)
+            artha_mutex_unlock(st.mutex)
+
+    pub fn *mut u8 raw_handle(self):
+        return self.inner as *mut u8
+
+    pub fn Self from_raw_cloned(*mut u8 raw):
+        unsafe:
+            artha_atomic_fetch_add_u64(raw as *mut u64, 1u64, ORDER_RELAXED)
+        return ChannelI64(inner: raw as *mut RawChanI64)
+
+    fn drop(inout self):
+        if(not self.inner.is_null()):
+            unsafe:
+                *mut RawChanI64 sp = self.inner
+                RawChanI64 st = *sp
+                u64 prev = artha_atomic_fetch_sub_u64(self.inner as *mut u64, 1u64, ORDER_ACQ_REL)
+                if(prev == 1u64):
+                    artha_cond_free(st.cv)
+                    artha_mutex_free(st.mutex)
+                    free(st.ring as *mut u8)
+                    free(self.inner as *mut u8)
+            self.inner = 0 as *mut RawChanI64

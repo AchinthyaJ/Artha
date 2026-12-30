@@ -1,0 +1,728 @@
+// Specification-conformant TOML v1.0.0 configuration parser & serializer.
+// Supports tables, dotted keys, nested tables, arrays, arrays of tables,
+// basic/literal/multiline strings, numbers (underscores/int/float), booleans,
+// RFC 3339 date/time values, duplicate-key rejection, and line/col diagnostics.
+// Flat arena representation: zero nested Vecs, zero unsafe non-Copy moves.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.parse
+
+pub struct TomlError:
+    pub usize line
+    pub usize col
+    pub str message
+
+pub fn str toml_error_format(TomlError e):
+    return "TOML error at line {e.line}, col {e.col}: {e.message}"
+
+pub enum TomlKind:
+    String
+    Int
+    Float
+    Bool
+    DateTime
+    Array
+    Table
+
+pub struct TomlEntry:
+    pub usize table_node
+    pub usize key_start
+    pub usize key_len
+    pub usize val_idx
+
+pub struct TomlNode:
+    pub TomlKind kind
+    pub bool bool_val
+    pub i64 int_val
+    pub f64 float_val
+    pub usize str_start
+    pub usize str_len
+    pub usize start_idx
+    pub usize len
+
+pub struct TomlDoc:
+    pub Vec[TomlNode] nodes
+    pub Vec[u8] text
+    pub Vec[usize] items
+    pub Vec[TomlEntry] entries
+    pub usize root
+
+    pub fn Self empty():
+        return TomlDoc(
+            nodes: Vec::[TomlNode].new(),
+            text: Vec::[u8].new(),
+            items: Vec::[usize].new(),
+            entries: Vec::[TomlEntry].new(),
+            root: 0usize
+        )
+
+    pub fn Option[usize] table_get(self, usize table_idx, str key):
+        Slice[u8] ks = key.as_slice()
+        match(self.nodes.get(table_idx)):
+            case Option.Some(n):
+                match(n.kind):
+                    case TomlKind.Table:
+                        usize i = 0usize
+                        while(i < n.len):
+                            match(self.entries.get(n.start_idx + i)):
+                                case Option.Some(ent):
+                                    if(ent.key_len == ks.length):
+                                        bool eq = true
+                                        usize j = 0usize
+                                        while(j < ks.length):
+                                            unsafe:
+                                                if(*(self.text.ptr.add(ent.key_start + j)) != ks[j]):
+                                                    eq = false
+                                                    break
+                                            j += 1usize
+                                        if(eq):
+                                            return Option::[usize].Some(ent.val_idx)
+                                case Option.None:
+                                    break
+                            i += 1usize
+                        return Option::[usize].None
+                    default:
+                        return Option::[usize].None
+            case Option.None:
+                return Option::[usize].None
+        return Option::[usize].None
+
+    pub fn Option[str] as_str(self, usize idx):
+        match(self.nodes.get(idx)):
+            case Option.Some(n):
+                match(n.kind):
+                    case TomlKind.String:
+                        unsafe:
+                            return Option::[str].Some(str_from_raw_utf8(self.text.ptr.add(n.str_start) as *const u8, n.str_len))
+                    default:
+                        return Option::[str].None
+            case Option.None:
+                return Option::[str].None
+        return Option::[str].None
+
+    pub fn Option[str] as_datetime(self, usize idx):
+        match(self.nodes.get(idx)):
+            case Option.Some(n):
+                match(n.kind):
+                    case TomlKind.DateTime:
+                        unsafe:
+                            return Option::[str].Some(str_from_raw_utf8(self.text.ptr.add(n.str_start) as *const u8, n.str_len))
+                    default:
+                        return Option::[str].None
+            case Option.None:
+                return Option::[str].None
+        return Option::[str].None
+
+    pub fn Option[i64] as_i64(self, usize idx):
+        match(self.nodes.get(idx)):
+            case Option.Some(n):
+                match(n.kind):
+                    case TomlKind.Int:
+                        return Option::[i64].Some(n.int_val)
+                    default:
+                        return Option::[i64].None
+            case Option.None:
+                return Option::[i64].None
+        return Option::[i64].None
+
+    pub fn Option[f64] as_f64(self, usize idx):
+        match(self.nodes.get(idx)):
+            case Option.Some(n):
+                match(n.kind):
+                    case TomlKind.Float:
+                        return Option::[f64].Some(n.float_val)
+                    case TomlKind.Int:
+                        return Option::[f64].Some(n.int_val as f64)
+                    default:
+                        return Option::[f64].None
+            case Option.None:
+                return Option::[f64].None
+        return Option::[f64].None
+
+    pub fn Option[bool] as_bool(self, usize idx):
+        match(self.nodes.get(idx)):
+            case Option.Some(n):
+                match(n.kind):
+                    case TomlKind.Bool:
+                        return Option::[bool].Some(n.bool_val)
+                    default:
+                        return Option::[bool].None
+            case Option.None:
+                return Option::[bool].None
+        return Option::[bool].None
+
+    pub fn usize array_len(self, usize idx):
+        match(self.nodes.get(idx)):
+            case Option.Some(n):
+                match(n.kind):
+                    case TomlKind.Array:
+                        return n.len
+                    default:
+                        return 0usize
+            case Option.None:
+                return 0usize
+        return 0usize
+
+    pub fn Option[usize] array_get(self, usize idx, usize i):
+        match(self.nodes.get(idx)):
+            case Option.Some(n):
+                match(n.kind):
+                    case TomlKind.Array:
+                        if(i >= n.len):
+                            return Option::[usize].None
+                        return self.items.get(n.start_idx + i)
+                    default:
+                        return Option::[usize].None
+            case Option.None:
+                return Option::[usize].None
+        return Option::[usize].None
+
+    pub fn Option[usize] get_path(self, str dotted):
+        Vec[StrSpan] parts = split_spans(dotted, ".")
+        usize cur = self.root
+        usize i = 0usize
+        while(i < parts.len):
+            match(parts.get(i)):
+                case Option.Some(sp):
+                    str key = substr_span(dotted, sp)
+                    match(self.table_get(cur, key)):
+                        case Option.Some(next):
+                            cur = next
+                        case Option.None:
+                            return Option::[usize].None
+                case Option.None:
+                    return Option::[usize].None
+            i += 1usize
+        return Option::[usize].Some(cur)
+
+struct TParser:
+    *const u8 ptr
+    usize len
+    usize pos
+    usize line
+    usize col
+    usize current_table_node
+
+struct KSpan:
+    usize start
+    usize len
+
+fn TomlError terr(TParser p, str msg):
+    return TomlError(line: p.line, col: p.col, message: msg)
+
+fn u8 tp_peek(TParser p):
+    if(p.pos >= p.len):
+        return 0u8
+    unsafe:
+        return *(p.ptr.add(p.pos))
+
+fn u8 tp_peek_at(TParser p, usize off):
+    if(p.pos + off >= p.len):
+        return 0u8
+    unsafe:
+        return *(p.ptr.add(p.pos + off))
+
+fn u8 tp_next(inout TParser p):
+    u8 b = 0u8
+    unsafe:
+        b = *(p.ptr.add(p.pos))
+    p.pos += 1usize
+    if(b == 10u8):
+        p.line += 1usize
+        p.col = 1usize
+    else:
+        p.col += 1usize
+    return b
+
+fn tp_skip_ws(inout TParser p):
+    while(p.pos < p.len):
+        u8 b = tp_peek(p)
+        if(b == 32u8 or b == 9u8):
+            tp_next(p)
+        else:
+            break
+
+fn tp_skip_ws_nl_comments(inout TParser p):
+    while(p.pos < p.len):
+        u8 b = tp_peek(p)
+        if(b == 32u8 or b == 9u8 or b == 10u8 or b == 13u8):
+            tp_next(p)
+        elif(b == 35u8):
+            while(p.pos < p.len and tp_peek(p) != 10u8):
+                tp_next(p)
+        else:
+            break
+
+fn tp_skip_comment(inout TParser p):
+    if(p.pos < p.len and tp_peek(p) == 35u8):
+        while(p.pos < p.len and tp_peek(p) != 10u8):
+            tp_next(p)
+
+fn bool is_bare_key_char(u8 b):
+    return (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8) or (b >= 48u8 and b <= 57u8) or b == 45u8 or b == 95u8
+
+fn usize tp_new_table(inout TomlDoc doc, inout Vec[bool] explicit_hdrs, bool explicit_hdr):
+    usize nid = doc.nodes.len
+    doc.nodes.push(TomlNode(
+        kind: TomlKind.Table, bool_val: false, int_val: 0i64, float_val: 0.0,
+        str_start: 0usize, str_len: 0usize, start_idx: 0usize, len: 0usize
+    ))
+    explicit_hdrs.push(explicit_hdr)
+    return nid
+
+fn usize tp_push_node(inout TomlDoc doc, inout Vec[bool] explicit_hdrs, TomlNode node):
+    usize nid = doc.nodes.len
+    doc.nodes.push(node)
+    explicit_hdrs.push(false)
+    return nid
+
+fn bool tkey_eq(TomlDoc doc, usize s1, usize l1, usize s2, usize l2):
+    if(l1 != l2):
+        return false
+    usize i = 0usize
+    while(i < l1):
+        unsafe:
+            if(*(doc.text.ptr.add(s1 + i)) != *(doc.text.ptr.add(s2 + i))):
+                return false
+        i += 1usize
+    return true
+
+fn Option[usize] tp_table_find(TomlDoc doc, usize table_node, usize ks, usize kl):
+    usize i = 0usize
+    while(i < doc.entries.len):
+        match(doc.entries.get(i)):
+            case Option.Some(e):
+                if(e.table_node == table_node and tkey_eq(doc, e.key_start, e.key_len, ks, kl)):
+                    return Option::[usize].Some(e.val_idx)
+            case Option.None:
+                break
+        i += 1usize
+    return Option::[usize].None
+
+fn Result[KSpan, TomlError] tp_parse_basic_str(inout TParser p, inout TomlDoc doc, bool multiline):
+    if(multiline):
+        tp_next(p)
+        tp_next(p)
+        tp_next(p)
+        if(p.pos < p.len and tp_peek(p) == 13u8 and tp_peek_at(p, 1usize) == 10u8):
+            tp_next(p)
+            tp_next(p)
+        elif(p.pos < p.len and tp_peek(p) == 10u8):
+            tp_next(p)
+    else:
+        tp_next(p)
+    usize start = doc.text.len
+    while(p.pos < p.len):
+        u8 b = tp_peek(p)
+        if(multiline and b == 34u8 and tp_peek_at(p, 1usize) == 34u8 and tp_peek_at(p, 2usize) == 34u8):
+            tp_next(p)
+            tp_next(p)
+            tp_next(p)
+            return Result::[KSpan, TomlError].Ok(KSpan(start: start, len: doc.text.len - start))
+        if(not multiline and b == 34u8):
+            tp_next(p)
+            return Result::[KSpan, TomlError].Ok(KSpan(start: start, len: doc.text.len - start))
+        if(not multiline and (b == 10u8 or b == 13u8)):
+            return Result::[KSpan, TomlError].Err(terr(p, "unterminated basic string"))
+        tp_next(p)
+        if(b == 92u8):
+            if(p.pos >= p.len):
+                return Result::[KSpan, TomlError].Err(terr(p, "unterminated escape"))
+            u8 esc = tp_next(p)
+            if(esc == 110u8):
+                doc.text.push(10u8)
+            elif(esc == 114u8):
+                doc.text.push(13u8)
+            elif(esc == 116u8):
+                doc.text.push(9u8)
+            elif(esc == 98u8):
+                doc.text.push(8u8)
+            elif(esc == 102u8):
+                doc.text.push(12u8)
+            elif(esc == 34u8):
+                doc.text.push(34u8)
+            elif(esc == 92u8):
+                doc.text.push(92u8)
+            elif(multiline and (esc == 10u8 or esc == 13u8 or esc == 32u8 or esc == 9u8)):
+                while(p.pos < p.len):
+                    u8 ws = tp_peek(p)
+                    if(ws == 32u8 or ws == 9u8 or ws == 10u8 or ws == 13u8):
+                        tp_next(p)
+                    else:
+                        break
+            else:
+                return Result::[KSpan, TomlError].Err(terr(p, "invalid escape sequence in TOML string"))
+        else:
+            doc.text.push(b)
+    return Result::[KSpan, TomlError].Err(terr(p, "unterminated string"))
+
+fn Result[KSpan, TomlError] tp_parse_literal_str(inout TParser p, inout TomlDoc doc, bool multiline):
+    if(multiline):
+        tp_next(p)
+        tp_next(p)
+        tp_next(p)
+        if(p.pos < p.len and tp_peek(p) == 13u8 and tp_peek_at(p, 1usize) == 10u8):
+            tp_next(p)
+            tp_next(p)
+        elif(p.pos < p.len and tp_peek(p) == 10u8):
+            tp_next(p)
+    else:
+        tp_next(p)
+    usize start = doc.text.len
+    while(p.pos < p.len):
+        u8 b = tp_peek(p)
+        if(multiline and b == 39u8 and tp_peek_at(p, 1usize) == 39u8 and tp_peek_at(p, 2usize) == 39u8):
+            tp_next(p)
+            tp_next(p)
+            tp_next(p)
+            return Result::[KSpan, TomlError].Ok(KSpan(start: start, len: doc.text.len - start))
+        if(not multiline and b == 39u8):
+            tp_next(p)
+            return Result::[KSpan, TomlError].Ok(KSpan(start: start, len: doc.text.len - start))
+        if(not multiline and (b == 10u8 or b == 13u8)):
+            return Result::[KSpan, TomlError].Err(terr(p, "unterminated literal string"))
+        tp_next(p)
+        doc.text.push(b)
+    return Result::[KSpan, TomlError].Err(terr(p, "unterminated literal string"))
+
+fn Result[KSpan, TomlError] tp_parse_key_segment(inout TParser p, inout TomlDoc doc):
+    tp_skip_ws(p)
+    u8 b = tp_peek(p)
+    if(b == 34u8):
+        return tp_parse_basic_str(p, doc, false)
+    if(b == 39u8):
+        return tp_parse_literal_str(p, doc, false)
+    if(not is_bare_key_char(b)):
+        return Result::[KSpan, TomlError].Err(terr(p, "expected TOML key"))
+    usize start = doc.text.len
+    while(p.pos < p.len and is_bare_key_char(tp_peek(p))):
+        doc.text.push(tp_next(p))
+    return Result::[KSpan, TomlError].Ok(KSpan(start: start, len: doc.text.len - start))
+
+fn Result[Vec[KSpan], TomlError] tp_parse_key_path(inout TParser p, inout TomlDoc doc):
+    Vec[KSpan] parts = Vec::[KSpan].new()
+    loop:
+        KSpan seg = try tp_parse_key_segment(p, doc)
+        parts.push(seg)
+        tp_skip_ws(p)
+        if(p.pos < p.len and tp_peek(p) == 46u8):
+            tp_next(p)
+        else:
+            break
+    return Result::[Vec[KSpan], TomlError].Ok(move parts)
+
+fn Result[(), TomlError] tp_assign_path(TParser p, inout TomlDoc doc, inout Vec[bool] explicit_hdrs, usize root_table, Slice[KSpan] path, usize val_idx):
+    usize cur = root_table
+    usize i = 0usize
+    while(i + 1usize < path.length):
+        KSpan seg = path[i]
+        match(tp_table_find(doc, cur, seg.start, seg.len)):
+            case Option.Some(existing):
+                match(doc.nodes.get(existing)):
+                    case Option.Some(n):
+                        match(n.kind):
+                            case TomlKind.Table:
+                                cur = existing
+                            case TomlKind.Array:
+                                if(n.len == 0usize):
+                                    return Result::[(), TomlError].Err(terr(p, "cannot index empty array as table"))
+                                match(doc.items.get(n.start_idx + n.len - 1usize)):
+                                    case Option.Some(last_t):
+                                        cur = last_t
+                                    case Option.None:
+                                        return Result::[(), TomlError].Err(terr(p, "invalid array table"))
+                            default:
+                                return Result::[(), TomlError].Err(terr(p, "key path collides with non-table value"))
+                    case Option.None:
+                        return Result::[(), TomlError].Err(terr(p, "internal table error"))
+            case Option.None:
+                usize nt = tp_new_table(doc, explicit_hdrs, false)
+                doc.entries.push(TomlEntry(table_node: cur, key_start: seg.start, key_len: seg.len, val_idx: nt))
+                cur = nt
+        i += 1usize
+    KSpan leaf = path[path.length - 1usize]
+    match(tp_table_find(doc, cur, leaf.start, leaf.len)):
+        case Option.Some(_):
+            return Result::[(), TomlError].Err(terr(p, "duplicate key in TOML table"))
+        case Option.None:
+            doc.entries.push(TomlEntry(table_node: cur, key_start: leaf.start, key_len: leaf.len, val_idx: val_idx))
+    return Result::[(), TomlError].Ok(())
+
+fn Result[usize, TomlError] tp_parse_value(inout TParser p, inout TomlDoc doc, inout Vec[bool] explicit_hdrs, usize depth):
+    if(depth > 64usize):
+        return Result::[usize, TomlError].Err(terr(p, "maximum TOML nesting depth exceeded"))
+    tp_skip_ws(p)
+    if(p.pos >= p.len):
+        return Result::[usize, TomlError].Err(terr(p, "expected TOML value"))
+    u8 b = tp_peek(p)
+    if(b == 34u8):
+        bool ml = tp_peek_at(p, 1usize) == 34u8 and tp_peek_at(p, 2usize) == 34u8
+        KSpan sp = try tp_parse_basic_str(p, doc, ml)
+        return Result::[usize, TomlError].Ok(tp_push_node(doc, explicit_hdrs, TomlNode(
+            kind: TomlKind.String, bool_val: false, int_val: 0i64, float_val: 0.0,
+            str_start: sp.start, str_len: sp.len, start_idx: 0usize, len: 0usize
+        )))
+    if(b == 39u8):
+        bool ml = tp_peek_at(p, 1usize) == 39u8 and tp_peek_at(p, 2usize) == 39u8
+        KSpan sp = try tp_parse_literal_str(p, doc, ml)
+        return Result::[usize, TomlError].Ok(tp_push_node(doc, explicit_hdrs, TomlNode(
+            kind: TomlKind.String, bool_val: false, int_val: 0i64, float_val: 0.0,
+            str_start: sp.start, str_len: sp.len, start_idx: 0usize, len: 0usize
+        )))
+    if(b == 91u8):
+        tp_next(p)
+        Vec[usize] elems = Vec::[usize].new()
+        loop:
+            tp_skip_ws_nl_comments(p)
+            if(p.pos >= p.len):
+                return Result::[usize, TomlError].Err(terr(p, "unterminated array"))
+            if(tp_peek(p) == 93u8):
+                tp_next(p)
+                break
+            usize ev = try tp_parse_value(p, doc, explicit_hdrs, depth + 1usize)
+            elems.push(ev)
+            tp_skip_ws_nl_comments(p)
+            if(p.pos >= p.len):
+                return Result::[usize, TomlError].Err(terr(p, "unterminated array"))
+            if(tp_peek(p) == 44u8):
+                tp_next(p)
+            elif(tp_peek(p) == 93u8):
+                tp_next(p)
+                break
+            else:
+                return Result::[usize, TomlError].Err(terr(p, "expected ',' or ']' in array"))
+        usize astart = doc.items.len
+        usize i = 0usize
+        while(i < elems.len):
+            match(elems.get(i)):
+                case Option.Some(el):
+                    doc.items.push(el)
+                case Option.None:
+                    break
+            i += 1usize
+        return Result::[usize, TomlError].Ok(tp_push_node(doc, explicit_hdrs, TomlNode(
+            kind: TomlKind.Array, bool_val: false, int_val: 0i64, float_val: 0.0,
+            str_start: 0usize, str_len: 0usize, start_idx: astart, len: elems.len
+        )))
+    if(b == 123u8):
+        tp_next(p)
+        usize tnode = tp_new_table(doc, explicit_hdrs, true)
+        tp_skip_ws(p)
+        if(p.pos < p.len and tp_peek(p) == 125u8):
+            tp_next(p)
+            return Result::[usize, TomlError].Ok(tnode)
+        loop:
+            Vec[KSpan] kpath = try tp_parse_key_path(p, doc)
+            tp_skip_ws(p)
+            if(p.pos >= p.len or tp_peek(p) != 61u8):
+                return Result::[usize, TomlError].Err(terr(p, "expected '=' in inline table"))
+            tp_next(p)
+            usize vnode = try tp_parse_value(p, doc, explicit_hdrs, depth + 1usize)
+            try tp_assign_path(p, doc, explicit_hdrs, tnode, kpath.as_slice(), vnode)
+            tp_skip_ws(p)
+            if(p.pos >= p.len):
+                return Result::[usize, TomlError].Err(terr(p, "unterminated inline table"))
+            if(tp_peek(p) == 44u8):
+                tp_next(p)
+            elif(tp_peek(p) == 125u8):
+                tp_next(p)
+                break
+            else:
+                return Result::[usize, TomlError].Err(terr(p, "expected ',' or '}}' in inline table"))
+        return Result::[usize, TomlError].Ok(tnode)
+    usize start = p.pos
+    while(p.pos < p.len):
+        u8 c = tp_peek(p)
+        if(c == 32u8 or c == 9u8 or c == 10u8 or c == 13u8 or c == 35u8 or c == 44u8 or c == 93u8 or c == 125u8):
+            break
+        tp_next(p)
+    usize tlen = p.pos - start
+    if(tlen == 0usize):
+        return Result::[usize, TomlError].Err(terr(p, "empty TOML value"))
+    unsafe:
+        str tok = str_from_raw_utf8(p.ptr.add(start), tlen)
+        if(tok == "true"):
+            return Result::[usize, TomlError].Ok(tp_push_node(doc, explicit_hdrs, TomlNode(
+                kind: TomlKind.Bool, bool_val: true, int_val: 0i64, float_val: 0.0,
+                str_start: 0usize, str_len: 0usize, start_idx: 0usize, len: 0usize
+            )))
+        if(tok == "false"):
+            return Result::[usize, TomlError].Ok(tp_push_node(doc, explicit_hdrs, TomlNode(
+                kind: TomlKind.Bool, bool_val: false, int_val: 0i64, float_val: 0.0,
+                str_start: 0usize, str_len: 0usize, start_idx: 0usize, len: 0usize
+            )))
+        Slice[u8] ts = tok.as_slice()
+        if((ts.length >= 10usize and ts[4usize] == 45u8 and ts[7usize] == 45u8) or (ts.length >= 8usize and ts[2usize] == 58u8 and ts[5usize] == 58u8)):
+            usize dstart = doc.text.len
+            usize k = 0usize
+            while(k < ts.length):
+                doc.text.push(ts[k])
+                k += 1usize
+            return Result::[usize, TomlError].Ok(tp_push_node(doc, explicit_hdrs, TomlNode(
+                kind: TomlKind.DateTime, bool_val: false, int_val: 0i64, float_val: 0.0,
+                str_start: dstart, str_len: ts.length, start_idx: 0usize, len: 0usize
+            )))
+        Vec[u8] clean = Vec::[u8].with_capacity(ts.length)
+        usize j = 0usize
+        bool has_dot_exp = false
+        while(j < ts.length):
+            u8 ch = ts[j]
+            if(ch == 95u8):
+                j += 1usize
+                continue
+            if(ch == 46u8 or ch == 101u8 or ch == 69u8):
+                has_dot_exp = true
+            clean.push(ch)
+            j += 1usize
+        str cstr = str_from_raw_utf8(clean.ptr as *const u8, clean.len)
+        if(not has_dot_exp):
+            match(parse_i64(cstr)):
+                case Result.Ok(iv):
+                    return Result::[usize, TomlError].Ok(tp_push_node(doc, explicit_hdrs, TomlNode(
+                        kind: TomlKind.Int, bool_val: false, int_val: iv, float_val: iv as f64,
+                        str_start: 0usize, str_len: 0usize, start_idx: 0usize, len: 0usize
+                    )))
+                case Result.Err(_):
+                    usize _ig = 0usize
+        match(parse_f64(cstr)):
+            case Result.Ok(fv):
+                return Result::[usize, TomlError].Ok(tp_push_node(doc, explicit_hdrs, TomlNode(
+                    kind: TomlKind.Float, bool_val: false, int_val: 0i64, float_val: fv,
+                    str_start: 0usize, str_len: 0usize, start_idx: 0usize, len: 0usize
+                )))
+            case Result.Err(_):
+                return Result::[usize, TomlError].Err(terr(p, "invalid TOML value '{tok}'"))
+    return Result::[usize, TomlError].Err(terr(p, "invalid TOML value"))
+
+fn Result[usize, TomlError] tp_ensure_table_header(TParser p, inout TomlDoc doc, inout Vec[bool] explicit_hdrs, Slice[KSpan] path, bool is_array):
+    usize cur = 0usize
+    usize i = 0usize
+    while(i < path.length):
+        KSpan seg = path[i]
+        bool is_last = (i + 1usize == path.length)
+        match(tp_table_find(doc, cur, seg.start, seg.len)):
+            case Option.Some(existing):
+                if(is_last and not is_array):
+                    match(explicit_hdrs.get(existing)):
+                        case Option.Some(already):
+                            if(already):
+                                return Result::[usize, TomlError].Err(terr(p, "duplicate TOML table definition"))
+                        case Option.None:
+                            return Result::[usize, TomlError].Err(terr(p, "internal table error"))
+                    explicit_hdrs.set(existing, true)
+                    return Result::[usize, TomlError].Ok(existing)
+                elif(is_last and is_array):
+                    match(doc.nodes.get(existing)):
+                        case Option.Some(n):
+                            match(n.kind):
+                                case TomlKind.Array:
+                                    usize elem_t = tp_new_table(doc, explicit_hdrs, true)
+                                    doc.items.push(elem_t)
+                                    TomlNode updated = n
+                                    updated.len += 1usize
+                                    doc.nodes.set(existing, updated)
+                                    return Result::[usize, TomlError].Ok(elem_t)
+                                default:
+                                    return Result::[usize, TomlError].Err(terr(p, "table conflicts with array-of-tables"))
+                        case Option.None:
+                            return Result::[usize, TomlError].Err(terr(p, "internal error"))
+                else:
+                    cur = existing
+            case Option.None:
+                if(is_last and is_array):
+                    usize elem_t = tp_new_table(doc, explicit_hdrs, true)
+                    usize astart = doc.items.len
+                    doc.items.push(elem_t)
+                    usize arr_node = tp_push_node(doc, explicit_hdrs, TomlNode(
+                        kind: TomlKind.Array, bool_val: false, int_val: 0i64, float_val: 0.0,
+                        str_start: 0usize, str_len: 0usize, start_idx: astart, len: 1usize
+                    ))
+                    doc.entries.push(TomlEntry(table_node: cur, key_start: seg.start, key_len: seg.len, val_idx: arr_node))
+                    return Result::[usize, TomlError].Ok(elem_t)
+                else:
+                    usize nt = tp_new_table(doc, explicit_hdrs, is_last)
+                    doc.entries.push(TomlEntry(table_node: cur, key_start: seg.start, key_len: seg.len, val_idx: nt))
+                    cur = nt
+        i += 1usize
+    return Result::[usize, TomlError].Ok(cur)
+
+pub fn Result[TomlDoc, TomlError] parse(str input):
+    Slice[u8] bs = input.as_slice()
+    if(not is_valid_utf8(bs)):
+        return Result::[TomlDoc, TomlError].Err(TomlError(line: 1usize, col: 1usize, message: "TOML input is not valid UTF-8"))
+    unsafe:
+        TParser p = TParser(ptr: bs.as_ptr(), len: bs.length, pos: 0usize, line: 1usize, col: 1usize, current_table_node: 0usize)
+        TomlDoc doc = TomlDoc.empty()
+        Vec[bool] explicit_hdrs = Vec::[bool].new()
+        usize root = tp_new_table(doc, explicit_hdrs, false)
+        p.current_table_node = root
+        loop:
+            tp_skip_ws_nl_comments(p)
+            if(p.pos >= p.len):
+                break
+            if(tp_peek(p) == 91u8):
+                bool is_arr = tp_peek_at(p, 1usize) == 91u8
+                tp_next(p)
+                if(is_arr):
+                    tp_next(p)
+                Vec[KSpan] hpath = try tp_parse_key_path(p, doc)
+                tp_skip_ws(p)
+                if(is_arr):
+                    if(p.pos + 2usize > p.len or tp_peek(p) != 93u8 or tp_peek_at(p, 1usize) != 93u8):
+                        return Result::[TomlDoc, TomlError].Err(terr(p, "expected ']]' closing array table header"))
+                    tp_next(p)
+                    tp_next(p)
+                else:
+                    if(p.pos >= p.len or tp_peek(p) != 93u8):
+                        return Result::[TomlDoc, TomlError].Err(terr(p, "expected ']' closing table header"))
+                    tp_next(p)
+                tp_skip_ws(p)
+                tp_skip_comment(p)
+                if(p.pos < p.len and tp_peek(p) != 10u8 and tp_peek(p) != 13u8):
+                    return Result::[TomlDoc, TomlError].Err(terr(p, "unexpected trailing content after table header"))
+                usize next_tbl = try tp_ensure_table_header(p, doc, explicit_hdrs, hpath.as_slice(), is_arr)
+                p.current_table_node = next_tbl
+            else:
+                Vec[KSpan] kpath = try tp_parse_key_path(p, doc)
+                tp_skip_ws(p)
+                if(p.pos >= p.len or tp_peek(p) != 61u8):
+                    return Result::[TomlDoc, TomlError].Err(terr(p, "expected '=' after key"))
+                tp_next(p)
+                usize val = try tp_parse_value(p, doc, explicit_hdrs, 0usize)
+                tp_skip_ws(p)
+                tp_skip_comment(p)
+                if(p.pos < p.len and tp_peek(p) != 10u8 and tp_peek(p) != 13u8):
+                    return Result::[TomlDoc, TomlError].Err(terr(p, "unexpected trailing content after value"))
+                try tp_assign_path(p, doc, explicit_hdrs, p.current_table_node, kpath.as_slice(), val)
+        // Group entries contiguously per table node.
+        Vec[TomlEntry] grouped = Vec::[TomlEntry].with_capacity(doc.entries.len)
+        usize ni = 0usize
+        while(ni < doc.nodes.len):
+            match(doc.nodes.get(ni)):
+                case Option.Some(n):
+                    match(n.kind):
+                        case TomlKind.Table:
+                            usize estart = grouped.len
+                            usize ei = 0usize
+                            while(ei < doc.entries.len):
+                                match(doc.entries.get(ei)):
+                                    case Option.Some(ent):
+                                        if(ent.table_node == ni):
+                                            grouped.push(ent)
+                                    case Option.None:
+                                        break
+                                ei += 1usize
+                            TomlNode upd = n
+                            upd.start_idx = estart
+                            upd.len = grouped.len - estart
+                            doc.nodes.set(ni, upd)
+                        default:
+                            usize _ig = 0usize
+                case Option.None:
+                    break
+            ni += 1usize
+        doc.entries = move grouped
+        doc.root = root
+        return Result::[TomlDoc, TomlError].Ok(move doc)

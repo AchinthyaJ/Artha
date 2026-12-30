@@ -1,0 +1,445 @@
+// Buffered I/O streams, standard streams, line iteration, stream copying,
+// and bounds-checked binary serialization primitives.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.sys
+
+pub const usize DEFAULT_BUF_CAP = 8192usize
+
+pub enum StreamError:
+    UnexpectedEof
+    InvalidData
+    WouldBlock
+    TimedOut
+    BrokenPipe
+    PermissionDenied
+    IoFailed
+
+pub fn StreamError stream_err_from_sys(i32 code):
+    if(code == SYS_ERR_EOF):
+        return StreamError.UnexpectedEof
+    if(code == SYS_ERR_INVALID):
+        return StreamError.InvalidData
+    if(code == SYS_ERR_WOULD_BLOCK):
+        return StreamError.WouldBlock
+    if(code == SYS_ERR_TIMEOUT):
+        return StreamError.TimedOut
+    if(code == SYS_ERR_PIPE):
+        return StreamError.BrokenPipe
+    if(code == SYS_ERR_PERM):
+        return StreamError.PermissionDenied
+    return StreamError.IoFailed
+
+pub fn str stream_error_message(StreamError e):
+    match(e):
+        case StreamError.UnexpectedEof:
+            return "unexpected end of stream"
+        case StreamError.InvalidData:
+            return "invalid data or UTF-8 encoding"
+        case StreamError.WouldBlock:
+            return "stream operation would block"
+        case StreamError.TimedOut:
+            return "stream operation timed out"
+        case StreamError.BrokenPipe:
+            return "broken pipe"
+        case StreamError.PermissionDenied:
+            return "permission denied"
+        case StreamError.IoFailed:
+            return "input/output stream error"
+    return "stream error"
+
+// Handles partial writes reliably across signals/short writes.
+pub fn Result[usize, StreamError] fd_write_all(i32 fd, Slice[u8] data):
+    usize total = 0usize
+    while(total < data.length):
+        i32 err = 0
+        i64 n = 0i64
+        unsafe:
+            n = artha_fd_write(fd, data.as_ptr().add(total), data.length - total, addr_of_mut(err))
+        if(n < 0i64):
+            return Result::[usize, StreamError].Err(stream_err_from_sys(err))
+        if(n == 0i64):
+            return Result::[usize, StreamError].Err(StreamError.IoFailed)
+        total += n as usize
+    return Result::[usize, StreamError].Ok(total)
+
+// Reads up to `buf.length` bytes, retrying EINTR inside the native shim.
+pub fn Result[usize, StreamError] fd_read_some(i32 fd, MutSlice[u8] buf):
+    if(buf.length == 0usize):
+        return Result::[usize, StreamError].Ok(0usize)
+    i32 err = 0
+    i64 n = 0i64
+    unsafe:
+        n = artha_fd_read(fd, buf.as_mut_ptr(), buf.length, addr_of_mut(err))
+    if(n < 0i64):
+        return Result::[usize, StreamError].Err(stream_err_from_sys(err))
+    return Result::[usize, StreamError].Ok(n as usize)
+
+// Buffered reader over any POSIX/OS file descriptor (does NOT close fd unless owned).
+pub struct BufReader:
+    i32 fd
+    bool owns_fd
+    Vec[u8] buf
+    usize pos
+    usize filled
+    bool eof
+
+    pub fn Self from_fd(i32 fd, bool owns_fd):
+        return BufReader.with_capacity(fd, owns_fd, DEFAULT_BUF_CAP)
+
+    pub fn Self with_capacity(i32 fd, bool owns_fd, usize cap):
+        usize c = cap
+        if(c < 64usize):
+            c = 64usize
+        Vec[u8] b = Vec::[u8].with_capacity(c)
+        return BufReader(fd: fd, owns_fd: owns_fd, buf: move b, pos: 0usize, filled: 0usize, eof: false)
+
+    pub fn Self stdin():
+        return BufReader.from_fd(0, false)
+
+    pub fn bool is_eof(self):
+        return self.eof and self.pos >= self.filled
+
+    fn Result[usize, StreamError] refill(inout self):
+        self.pos = 0usize
+        self.filled = 0usize
+        if(self.eof):
+            return Result::[usize, StreamError].Ok(0usize)
+        usize cap = self.buf.capacity()
+        i32 err = 0
+        i64 n = 0i64
+        unsafe:
+            n = artha_fd_read(self.fd, self.buf.ptr, cap, addr_of_mut(err))
+        if(n < 0i64):
+            return Result::[usize, StreamError].Err(stream_err_from_sys(err))
+        if(n == 0i64):
+            self.eof = true
+            return Result::[usize, StreamError].Ok(0usize)
+        self.filled = n as usize
+        return Result::[usize, StreamError].Ok(self.filled)
+
+    pub fn Result[usize, StreamError] read_some(inout self, MutSlice[u8] dst):
+        if(dst.length == 0usize):
+            return Result::[usize, StreamError].Ok(0usize)
+        if(self.pos >= self.filled):
+            // Bypass internal buffer for large direct reads.
+            if(dst.length >= self.buf.capacity()):
+                return fd_read_some(self.fd, dst)
+            usize got = try self.refill()
+            if(got == 0usize):
+                return Result::[usize, StreamError].Ok(0usize)
+        usize avail = self.filled - self.pos
+        usize take = dst.length
+        if(take > avail):
+            take = avail
+        usize i = 0usize
+        while(i < take):
+            unsafe:
+                dst[i] = *(self.buf.ptr.add(self.pos + i))
+            i += 1usize
+        self.pos += take
+        return Result::[usize, StreamError].Ok(take)
+
+    pub fn Result[Option[Vec[u8]], StreamError] read_line_bytes(inout self):
+        Vec[u8] line = Vec::[u8].new()
+        bool saw_any = false
+        loop:
+            if(self.pos >= self.filled):
+                usize got = try self.refill()
+                if(got == 0usize):
+                    if(not saw_any):
+                        return Result::[Option[Vec[u8]], StreamError].Ok(Option::[Vec[u8]].None)
+                    return Result::[Option[Vec[u8]], StreamError].Ok(Option::[Vec[u8]].Some(move line))
+            saw_any = true
+            usize start = self.pos
+            bool found_nl = false
+            while(self.pos < self.filled):
+                u8 b = 0u8
+                unsafe:
+                    b = *(self.buf.ptr.add(self.pos))
+                self.pos += 1usize
+                if(b == 10u8):
+                    found_nl = true
+                    break
+            usize end = self.pos
+            if(found_nl):
+                end -= 1usize
+            usize i = start
+            while(i < end):
+                unsafe:
+                    line.push(*(self.buf.ptr.add(i)))
+                i += 1usize
+            if(found_nl):
+                if(line.len > 0usize):
+                    match(line.last()):
+                        case Option.Some(last_b):
+                            if(last_b == 13u8):
+                                line.pop()
+                        case Option.None:
+                            break
+                return Result::[Option[Vec[u8]], StreamError].Ok(Option::[Vec[u8]].Some(move line))
+        return Result::[Option[Vec[u8]], StreamError].Ok(Option::[Vec[u8]].None)
+
+    pub fn Result[Option[str], StreamError] read_line(inout self):
+        Option[Vec[u8]] opt = try self.read_line_bytes()
+        match(opt):
+            case Option.None:
+                return Result::[Option[str], StreamError].Ok(Option::[str].None)
+            case Option.Some(bs):
+                match(from_utf8(bs.as_slice())):
+                    case Result.Ok(s):
+                        return Result::[Option[str], StreamError].Ok(Option::[str].Some(move s))
+                    case Result.Err(_):
+                        return Result::[Option[str], StreamError].Err(StreamError.InvalidData)
+
+    pub fn Result[Vec[u8], StreamError] read_to_end(inout self, usize max_bytes):
+        Vec[u8] out = Vec::[u8].new()
+        loop:
+            if(self.pos >= self.filled):
+                usize got = try self.refill()
+                if(got == 0usize):
+                    return Result::[Vec[u8], StreamError].Ok(move out)
+            usize avail = self.filled - self.pos
+            if(max_bytes > 0usize and out.len + avail > max_bytes):
+                return Result::[Vec[u8], StreamError].Err(StreamError.InvalidData)
+            out.reserve(avail)
+            usize i = 0usize
+            while(i < avail):
+                unsafe:
+                    out.push(*(self.buf.ptr.add(self.pos + i)))
+                i += 1usize
+            self.pos = self.filled
+
+    pub fn close_now(inout self):
+        if(self.owns_fd and self.fd >= 0):
+            unsafe:
+                artha_fd_close(self.fd)
+            self.fd = -1
+
+    fn drop(inout self):
+        if(self.owns_fd and self.fd >= 0):
+            unsafe:
+                artha_fd_close(self.fd)
+            self.fd = -1
+
+// Buffered writer over any POSIX/OS file descriptor.
+pub struct BufWriter:
+    i32 fd
+    bool owns_fd
+    Vec[u8] buf
+    usize cap
+
+    pub fn Self from_fd(i32 fd, bool owns_fd):
+        return BufWriter.with_capacity(fd, owns_fd, DEFAULT_BUF_CAP)
+
+    pub fn Self with_capacity(i32 fd, bool owns_fd, usize cap):
+        usize c = cap
+        if(c < 64usize):
+            c = 64usize
+        Vec[u8] b = Vec::[u8].with_capacity(c)
+        return BufWriter(fd: fd, owns_fd: owns_fd, buf: move b, cap: c)
+
+    pub fn Self stdout():
+        return BufWriter.from_fd(1, false)
+
+    pub fn Self stderr():
+        return BufWriter.from_fd(2, false)
+
+    pub fn Result[(), StreamError] flush(inout self):
+        if(self.buf.len == 0usize):
+            return Result::[(), StreamError].Ok(())
+        usize _w = try fd_write_all(self.fd, self.buf.as_slice())
+        self.buf.clear()
+        return Result::[(), StreamError].Ok(())
+
+    pub fn Result[usize, StreamError] write_bytes(inout self, Slice[u8] data):
+        if(data.length == 0usize):
+            return Result::[usize, StreamError].Ok(0usize)
+        if(data.length >= self.cap):
+            try self.flush()
+            return fd_write_all(self.fd, data)
+        if(self.buf.len + data.length > self.cap):
+            try self.flush()
+        self.buf.reserve(data.length)
+        usize i = 0usize
+        while(i < data.length):
+            self.buf.push(data[i])
+            i += 1usize
+        return Result::[usize, StreamError].Ok(data.length)
+
+    pub fn Result[usize, StreamError] write_str(inout self, str s):
+        return self.write_bytes(s.as_slice())
+
+    pub fn Result[usize, StreamError] write_line(inout self, str s):
+        usize n = try self.write_str(s)
+        u8[1] nl = [10u8]
+        usize m = try self.write_bytes(nl.as_slice())
+        return Result::[usize, StreamError].Ok(n + m)
+
+    pub fn Result[(), StreamError] close_now(inout self):
+        Result[(), StreamError] fres = self.flush()
+        if(self.owns_fd and self.fd >= 0):
+            unsafe:
+                artha_fd_close(self.fd)
+            self.fd = -1
+        return fres
+
+    fn drop(inout self):
+        if(self.fd >= 0 and self.buf.len > 0usize):
+            fd_write_all(self.fd, self.buf.as_slice())
+            self.buf.clear()
+        if(self.owns_fd and self.fd >= 0):
+            unsafe:
+                artha_fd_close(self.fd)
+            self.fd = -1
+
+// Stream copy between file descriptors without buffering the whole file in memory.
+pub fn Result[u64, StreamError] copy_fd(i32 src_fd, i32 dst_fd):
+    Vec[u8] chunk = Vec::[u8].with_capacity(65536usize)
+    u64 total = 0u64
+    loop:
+        i32 rerr = 0
+        i64 n = 0i64
+        unsafe:
+            n = artha_fd_read(src_fd, chunk.ptr, 65536usize, addr_of_mut(rerr))
+        if(n < 0i64):
+            return Result::[u64, StreamError].Err(stream_err_from_sys(rerr))
+        if(n == 0i64):
+            return Result::[u64, StreamError].Ok(total)
+        unsafe:
+            Slice[u8] view = slice_from_raw_parts::[u8](chunk.ptr as *const u8, n as usize)
+            usize _w = try fd_write_all(dst_fd, view)
+        total += n as u64
+
+// ---- Binary serialization primitives ----
+
+pub struct BinaryWriter:
+    Vec[u8] buf
+
+    pub fn Self new():
+        return BinaryWriter(buf: Vec::[u8].new())
+
+    pub fn Self with_capacity(usize cap):
+        return BinaryWriter(buf: Vec::[u8].with_capacity(cap))
+
+    pub fn usize len(self):
+        return self.buf.len
+
+    pub fn Slice[u8] as_slice(self):
+        return self.buf.as_slice()
+
+    pub fn clear(inout self):
+        self.buf.clear()
+
+    pub fn write_u8(inout self, u8 v):
+        self.buf.push(v)
+
+    pub fn write_u16_le(inout self, u16 v):
+        self.buf.push((v & 255u16) as u8)
+        self.buf.push(((v >> 8u16) & 255u16) as u8)
+
+    pub fn write_u32_le(inout self, u32 v):
+        self.buf.push((v & 255u32) as u8)
+        self.buf.push(((v >> 8u32) & 255u32) as u8)
+        self.buf.push(((v >> 16u32) & 255u32) as u8)
+        self.buf.push(((v >> 24u32) & 255u32) as u8)
+
+    pub fn write_u64_le(inout self, u64 v):
+        self.write_u32_le((v & 4294967295u64) as u32)
+        self.write_u32_le(((v >> 32u64) & 4294967295u64) as u32)
+
+    pub fn write_i64_le(inout self, i64 v):
+        self.write_u64_le(v as u64)
+
+    pub fn write_u16_be(inout self, u16 v):
+        self.buf.push(((v >> 8u16) & 255u16) as u8)
+        self.buf.push((v & 255u16) as u8)
+
+    pub fn write_u32_be(inout self, u32 v):
+        self.buf.push(((v >> 24u32) & 255u32) as u8)
+        self.buf.push(((v >> 16u32) & 255u32) as u8)
+        self.buf.push(((v >> 8u32) & 255u32) as u8)
+        self.buf.push((v & 255u32) as u8)
+
+    pub fn write_u64_be(inout self, u64 v):
+        self.write_u32_be(((v >> 32u64) & 4294967295u64) as u32)
+        self.write_u32_be((v & 4294967295u64) as u32)
+
+    pub fn write_bytes(inout self, Slice[u8] data):
+        self.buf.reserve(data.length)
+        usize i = 0usize
+        while(i < data.length):
+            self.buf.push(data[i])
+            i += 1usize
+
+    pub fn write_len_prefixed(inout self, Slice[u8] data):
+        self.write_u32_le(data.length as u32)
+        self.write_bytes(data)
+
+pub struct BinaryCursor:
+    *const u8 ptr
+    usize len
+    usize pos
+
+    pub fn Self from_slice(Slice[u8] data):
+        unsafe:
+            return BinaryCursor(ptr: data.as_ptr(), len: data.length, pos: 0usize)
+
+    pub fn usize position(self):
+        return self.pos
+
+    pub fn usize remaining(self):
+        return self.len - self.pos
+
+    pub fn Result[u8, StreamError] read_u8(inout self):
+        if(self.pos >= self.len):
+            return Result::[u8, StreamError].Err(StreamError.UnexpectedEof)
+        u8 b = 0u8
+        unsafe:
+            b = *(self.ptr.add(self.pos))
+        self.pos += 1usize
+        return Result::[u8, StreamError].Ok(b)
+
+    pub fn Result[u16, StreamError] read_u16_le(inout self):
+        if(self.len - self.pos < 2usize):
+            return Result::[u16, StreamError].Err(StreamError.UnexpectedEof)
+        u16 b0 = 0u16
+        u16 b1 = 0u16
+        unsafe:
+            b0 = (*(self.ptr.add(self.pos))) as u16
+            b1 = (*(self.ptr.add(self.pos + 1usize))) as u16
+        self.pos += 2usize
+        return Result::[u16, StreamError].Ok(b0 | (b1 << 8u16))
+
+    pub fn Result[u32, StreamError] read_u32_le(inout self):
+        if(self.len - self.pos < 4usize):
+            return Result::[u32, StreamError].Err(StreamError.UnexpectedEof)
+        u32 v = 0u32
+        unsafe:
+            u32 b0 = (*(self.ptr.add(self.pos))) as u32
+            u32 b1 = (*(self.ptr.add(self.pos + 1usize))) as u32
+            u32 b2 = (*(self.ptr.add(self.pos + 2usize))) as u32
+            u32 b3 = (*(self.ptr.add(self.pos + 3usize))) as u32
+            v = b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+        self.pos += 4usize
+        return Result::[u32, StreamError].Ok(v)
+
+    pub fn Result[u64, StreamError] read_u64_le(inout self):
+        u32 lo = try self.read_u32_le()
+        u32 hi = try self.read_u32_le()
+        return Result::[u64, StreamError].Ok((lo as u64) | ((hi as u64) << 32u64))
+
+    pub fn Result[u32, StreamError] read_u32_be(inout self):
+        if(self.len - self.pos < 4usize):
+            return Result::[u32, StreamError].Err(StreamError.UnexpectedEof)
+        u32 v = 0u32
+        unsafe:
+            u32 b0 = (*(self.ptr.add(self.pos))) as u32
+            u32 b1 = (*(self.ptr.add(self.pos + 1usize))) as u32
+            u32 b2 = (*(self.ptr.add(self.pos + 2usize))) as u32
+            u32 b3 = (*(self.ptr.add(self.pos + 3usize))) as u32
+            v = (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+        self.pos += 4usize
+        return Result::[u32, StreamError].Ok(v)

@@ -1,0 +1,75 @@
+// Secure TLS 1.2/1.3 client connections backed by OpenSSL libssl.
+// Defaults enforce TLS >= 1.2, system CA trust store, SNI, and hostname verification.
+
+import artha.core.option
+import artha.net
+
+#[link(native = "artha_tls")]
+#[link(name = "ssl")]
+#[link(name = "crypto")]
+extern "C":
+    fn *mut u8 artha_tls_connect_fd(i32 fd, *const u8 hostname, usize host_len, i32 verify_peer, *mut i32 out_err)
+    fn i64 artha_tls_write(*mut u8 handle, *const u8 buf, usize len, *mut i32 out_err)
+    fn i64 artha_tls_read(*mut u8 handle, *mut u8 buf, usize len, *mut i32 out_err)
+    fn artha_tls_free(*mut u8 handle)
+
+pub enum TlsError:
+    InvalidArgument
+    HandshakeFailed
+    IoFailed
+
+pub fn str tls_error_message(TlsError e):
+    match(e):
+        case TlsError.InvalidArgument:
+            return "invalid TLS connection argument"
+        case TlsError.HandshakeFailed:
+            return "TLS handshake or certificate verification failed"
+        case TlsError.IoFailed:
+            return "TLS read/write failed"
+    return "tls error"
+
+pub struct TlsStream:
+    *mut u8 handle
+    TcpStream tcp
+
+    pub fn Result[Self, TlsError] connect(str host, u16 port, i32 timeout_ms):
+        match(TcpStream.connect_timeout(host, port, timeout_ms)):
+            case Result.Err(_):
+                return Result::[Self, TlsError].Err(TlsError.HandshakeFailed)
+            case Result.Ok(tcp):
+                Slice[u8] hs = host.as_slice()
+                i32 err = 0
+                unsafe:
+                    *mut u8 h = artha_tls_connect_fd(tcp.fd, hs.as_ptr(), hs.length, 1, addr_of_mut(err))
+                    if(h.is_null()):
+                        return Result::[Self, TlsError].Err(TlsError.HandshakeFailed)
+                    return Result::[Self, TlsError].Ok(TlsStream(handle: h, tcp: move tcp))
+
+    pub fn Result[usize, TlsError] write_all(self, Slice[u8] data):
+        usize sent = 0usize
+        while(sent < data.length):
+            i32 err = 0
+            i64 n = 0i64
+            unsafe:
+                n = artha_tls_write(self.handle, data.as_ptr().add(sent), data.length - sent, addr_of_mut(err))
+            if(n <= 0i64):
+                return Result::[usize, TlsError].Err(TlsError.IoFailed)
+            sent += n as usize
+        return Result::[usize, TlsError].Ok(sent)
+
+    pub fn Result[usize, TlsError] read_some(self, MutSlice[u8] buf):
+        if(buf.length == 0usize):
+            return Result::[usize, TlsError].Ok(0usize)
+        i32 err = 0
+        i64 n = 0i64
+        unsafe:
+            n = artha_tls_read(self.handle, buf.as_mut_ptr(), buf.length, addr_of_mut(err))
+        if(n < 0i64):
+            return Result::[usize, TlsError].Err(TlsError.IoFailed)
+        return Result::[usize, TlsError].Ok(n as usize)
+
+    fn drop(inout self):
+        if(not self.handle.is_null()):
+            unsafe:
+                artha_tls_free(self.handle)
+            self.handle = 0 as *mut u8

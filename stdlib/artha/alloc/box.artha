@@ -8,6 +8,7 @@ extern "C":
     fn free(*mut u8 ptr)
     fn abort()
 
+#[unsafe_send]
 pub struct Box[T]:
     *mut T ptr
 

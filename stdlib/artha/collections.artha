@@ -1,0 +1,1010 @@
+// Comprehensive collections, DOS-resistant hashing, and sorting/searching.
+// All generic containers support owned non-Copy elements with deterministic Drop
+// and overflow-checked allocation arithmetic.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.sys
+
+extern "C":
+    fn *mut u8 realloc(*mut u8 ptr, usize size)
+    fn *mut u8 calloc(usize nmemb, usize size)
+    fn free(*mut u8 ptr)
+    fn abort()
+
+// ---- Randomized SipHash-2-4 (collision-flooding resistant) ----
+
+fn u64 rotl64(u64 x, u64 b):
+    return (x << b) | (x >> (64u64 - b))
+
+fn u64 splitmix64(inout u64 state):
+    state = state.wrapping_add(11400714819323198485u64)
+    u64 z = state
+    z = (z ^ (z >> 30u64)).wrapping_mul(13787848793156543929u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(10723151780598845931u64)
+    return z ^ (z >> 31u64)
+
+pub struct SipKey:
+    pub u64 k0
+    pub u64 k1
+
+    pub fn Self seeded():
+        u64 ns = 0u64
+        i32 pid = 0
+        unsafe:
+            artha_time_monotonic_ns(addr_of_mut(ns))
+            pid = artha_proc_pid()
+        u64 stack_addr = 0u64
+        unsafe:
+            stack_addr = addr_of(ns) as usize as u64
+        u64 s = ns ^ ((pid as u64).wrapping_mul(11400714819323198485u64)) ^ stack_addr
+        u64 k0 = splitmix64(s)
+        u64 k1 = splitmix64(s)
+        return SipKey(k0: k0, k1: k1)
+
+    pub fn Self fixed(u64 k0, u64 k1):
+        return SipKey(k0: k0, k1: k1)
+
+fn sip_round(inout u64 v0, inout u64 v1, inout u64 v2, inout u64 v3):
+    v0 = v0.wrapping_add(v1)
+    v1 = rotl64(v1, 13u64)
+    v1 = v1 ^ v0
+    v0 = rotl64(v0, 32u64)
+    v2 = v2.wrapping_add(v3)
+    v3 = rotl64(v3, 16u64)
+    v3 = v3 ^ v2
+    v0 = v0.wrapping_add(v3)
+    v3 = rotl64(v3, 21u64)
+    v3 = v3 ^ v0
+    v2 = v2.wrapping_add(v1)
+    v1 = rotl64(v1, 17u64)
+    v1 = v1 ^ v2
+    v2 = rotl64(v2, 32u64)
+
+pub fn u64 siphash24(SipKey key, Slice[u8] data):
+    u64 v0 = key.k0 ^ 8317987319222330741u64
+    u64 v1 = key.k1 ^ 7237128888997146477u64
+    u64 v2 = key.k0 ^ 7816392313619706465u64
+    u64 v3 = key.k1 ^ 8387220255154660723u64
+    usize blocks = data.length / 8usize
+    usize bi = 0usize
+    while(bi < blocks):
+        usize off = bi * 8usize
+        u64 m = (data[off] as u64) | ((data[off + 1usize] as u64) << 8u64) | ((data[off + 2usize] as u64) << 16u64) | ((data[off + 3usize] as u64) << 24u64) | ((data[off + 4usize] as u64) << 32u64) | ((data[off + 5usize] as u64) << 40u64) | ((data[off + 6usize] as u64) << 48u64) | ((data[off + 7usize] as u64) << 56u64)
+        v3 = v3 ^ m
+        sip_round(v0, v1, v2, v3)
+        sip_round(v0, v1, v2, v3)
+        v0 = v0 ^ m
+        bi += 1usize
+    u64 b = (data.length as u64) << 56u64
+    usize rem_off = blocks * 8usize
+    usize rem = data.length - rem_off
+    if(rem >= 7usize):
+        b = b | ((data[rem_off + 6usize] as u64) << 48u64)
+    if(rem >= 6usize):
+        b = b | ((data[rem_off + 5usize] as u64) << 40u64)
+    if(rem >= 5usize):
+        b = b | ((data[rem_off + 4usize] as u64) << 32u64)
+    if(rem >= 4usize):
+        b = b | ((data[rem_off + 3usize] as u64) << 24u64)
+    if(rem >= 3usize):
+        b = b | ((data[rem_off + 2usize] as u64) << 16u64)
+    if(rem >= 2usize):
+        b = b | ((data[rem_off + 1usize] as u64) << 8u64)
+    if(rem >= 1usize):
+        b = b | (data[rem_off] as u64)
+    v3 = v3 ^ b
+    sip_round(v0, v1, v2, v3)
+    sip_round(v0, v1, v2, v3)
+    v0 = v0 ^ b
+    v2 = v2 ^ 255u64
+    sip_round(v0, v1, v2, v3)
+    sip_round(v0, v1, v2, v3)
+    sip_round(v0, v1, v2, v3)
+    sip_round(v0, v1, v2, v3)
+    return v0 ^ v1 ^ v2 ^ v3
+
+pub fn u64 hash_u64_keyed(SipKey key, u64 val):
+    u64 x = val ^ key.k0
+    x = (x ^ (x >> 30u64)).wrapping_mul(13787848793156543929u64)
+    x = (x ^ (x >> 27u64)).wrapping_mul(10723151780598845931u64)
+    return x ^ (x >> 31u64) ^ key.k1
+
+// ---- Deque[T] (ring buffer, full Drop for non-Copy T) ----
+
+pub struct Deque[T]:
+    *mut T ptr
+    usize head
+    usize len
+    usize cap
+
+impl[T] Deque[T]:
+    pub fn Self new():
+        if(size_of::[T]() == 0usize):
+            return Self(ptr: align_of::[T]() as *mut T, head: 0usize, len: 0usize, cap: 9223372036854775807usize)
+        return Self(ptr: 0 as *mut T, head: 0usize, len: 0usize, cap: 0usize)
+
+    pub fn usize len(self):
+        return self.len
+
+    pub fn usize capacity(self):
+        return self.cap
+
+    pub fn bool is_empty(self):
+        return self.len == 0usize
+
+    fn grow(inout self):
+        usize elem_sz = size_of::[T]()
+        if(elem_sz == 0usize):
+            return
+        usize max_cap = 9223372036854775807usize / elem_sz
+        if(self.len >= max_cap):
+            unsafe:
+                abort()
+        usize new_cap = 8usize
+        if(self.cap > 0usize):
+            if(self.cap > max_cap / 2usize):
+                new_cap = max_cap
+            else:
+                new_cap = self.cap * 2usize
+        unsafe:
+            *mut u8 raw = realloc(0 as *mut u8, new_cap * elem_sz)
+            if(raw.is_null()):
+                abort()
+            *mut T np = raw as *mut T
+            usize i = 0usize
+            while(i < self.len):
+                usize old_idx = (self.head + i) % self.cap
+                T elem = ptr_read::[T](self.ptr.add(old_idx) as *const T)
+                *(np.add(i)) = move elem
+                i += 1usize
+            if(not self.ptr.is_null()):
+                free(self.ptr as *mut u8)
+            self.ptr = np
+            self.head = 0usize
+            self.cap = new_cap
+
+    pub fn push_back(inout self, sink T val):
+        if(self.len == self.cap):
+            self.grow()
+        usize idx = self.len
+        if(size_of::[T]() > 0usize):
+            idx = (self.head + self.len) % self.cap
+        unsafe:
+            *(self.ptr.add(idx)) = move val
+        self.len += 1usize
+
+    pub fn push_front(inout self, sink T val):
+        if(self.len == self.cap):
+            self.grow()
+        if(size_of::[T]() > 0usize):
+            if(self.head == 0usize):
+                self.head = self.cap - 1usize
+            else:
+                self.head -= 1usize
+            unsafe:
+                *(self.ptr.add(self.head)) = move val
+        else:
+            unsafe:
+                *(self.ptr.add(0usize)) = move val
+        self.len += 1usize
+
+    pub fn Option[T] pop_front(inout self):
+        if(self.len == 0usize):
+            return Option::[T].None
+        usize idx = 0usize
+        if(size_of::[T]() > 0usize):
+            idx = self.head
+            self.head = (self.head + 1usize) % self.cap
+        self.len -= 1usize
+        unsafe:
+            T val = ptr_read::[T](self.ptr.add(idx) as *const T)
+            return Option::[T].Some(move val)
+
+    pub fn Option[T] pop_back(inout self):
+        if(self.len == 0usize):
+            return Option::[T].None
+        self.len -= 1usize
+        usize idx = 0usize
+        if(size_of::[T]() > 0usize):
+            idx = (self.head + self.len) % self.cap
+        unsafe:
+            T val = ptr_read::[T](self.ptr.add(idx) as *const T)
+            return Option::[T].Some(move val)
+
+    // Copy accessor (rejected at compile time if T is non-Copy).
+    pub fn Option[T] get(self, usize i):
+        if(i >= self.len):
+            return Option::[T].None
+        usize idx = 0usize
+        if(size_of::[T]() > 0usize):
+            idx = (self.head + i) % self.cap
+        unsafe:
+            return Option::[T].Some(*(self.ptr.add(idx)))
+
+    pub fn clear(inout self):
+        if(needs_drop::[T]()):
+            while(self.len > 0usize):
+                usize idx = 0usize
+                if(size_of::[T]() > 0usize):
+                    idx = self.head
+                    self.head = (self.head + 1usize) % self.cap
+                self.len -= 1usize
+                unsafe:
+                    drop_in_place::[T](self.ptr.add(idx))
+        else:
+            self.len = 0usize
+            self.head = 0usize
+
+    fn drop(inout self):
+        self.clear()
+        if(size_of::[T]() > 0usize and not self.ptr.is_null()):
+            unsafe:
+                free(self.ptr as *mut u8)
+
+// ---- Queue[T] (FIFO) ----
+
+pub struct Queue[T]:
+    Deque[T] inner
+
+impl[T] Queue[T]:
+    pub fn Self new():
+        return Self(inner: Deque::[T].new())
+
+    pub fn usize len(self):
+        return self.inner.len()
+
+    pub fn bool is_empty(self):
+        return self.inner.is_empty()
+
+    pub fn push(inout self, sink T val):
+        self.inner.push_back(move val)
+
+    pub fn Option[T] pop(inout self):
+        return self.inner.pop_front()
+
+    pub fn Option[T] peek(self):
+        return self.inner.get(0usize)
+
+    pub fn clear(inout self):
+        self.inner.clear()
+
+// ---- Stack[T] (LIFO) ----
+
+pub struct Stack[T]:
+    Vec[T] inner
+
+impl[T] Stack[T]:
+    pub fn Self new():
+        return Self(inner: Vec::[T].new())
+
+    pub fn usize len(self):
+        return self.inner.len
+
+    pub fn bool is_empty(self):
+        return self.inner.len == 0usize
+
+    pub fn push(inout self, sink T val):
+        self.inner.push(move val)
+
+    pub fn Option[T] pop(inout self):
+        return self.inner.pop()
+
+    pub fn Option[T] peek(self):
+        return self.inner.last()
+
+    pub fn clear(inout self):
+        self.inner.clear()
+
+// ---- BinaryHeapI64 (min-heap or max-heap) ----
+
+pub struct BinaryHeapI64:
+    Vec[i64] data
+    bool is_min
+
+    pub fn Self new_min():
+        return BinaryHeapI64(data: Vec::[i64].new(), is_min: true)
+
+    pub fn Self new_max():
+        return BinaryHeapI64(data: Vec::[i64].new(), is_min: false)
+
+    pub fn usize len(self):
+        return self.data.len
+
+    pub fn bool is_empty(self):
+        return self.data.len == 0usize
+
+    pub fn clear(inout self):
+        self.data.clear()
+
+    fn bool higher_priority(self, i64 a, i64 b):
+        if(self.is_min):
+            return a < b
+        return a > b
+
+    pub fn push(inout self, i64 val):
+        self.data.push(val)
+        usize idx = self.data.len - 1usize
+        while(idx > 0usize):
+            usize parent = (idx - 1usize) / 2usize
+            i64 cur = 0i64
+            i64 par = 0i64
+            unsafe:
+                cur = *(self.data.ptr.add(idx))
+                par = *(self.data.ptr.add(parent))
+            if(self.higher_priority(cur, par)):
+                self.data.swap(idx, parent)
+                idx = parent
+            else:
+                break
+
+    pub fn Option[i64] peek(self):
+        return self.data.get(0usize)
+
+    pub fn Option[i64] pop(inout self):
+        if(self.data.len == 0usize):
+            return Option::[i64].None
+        Option[i64] top = self.data.swap_remove(0usize)
+        usize n = self.data.len
+        usize idx = 0usize
+        loop:
+            usize left = idx * 2usize + 1usize
+            if(left >= n):
+                break
+            usize best = left
+            usize right = left + 1usize
+            if(right < n):
+                i64 lv = 0i64
+                i64 rv = 0i64
+                unsafe:
+                    lv = *(self.data.ptr.add(left))
+                    rv = *(self.data.ptr.add(right))
+                if(self.higher_priority(rv, lv)):
+                    best = right
+            i64 iv = 0i64
+            i64 bv = 0i64
+            unsafe:
+                iv = *(self.data.ptr.add(idx))
+                bv = *(self.data.ptr.add(best))
+            if(self.higher_priority(bv, iv)):
+                self.data.swap(idx, best)
+                idx = best
+            else:
+                break
+        return top
+
+// ---- HashMapU64[V] (open addressing, backward-shift delete, full Drop) ----
+
+pub struct HashMapU64[V]:
+    *mut u8 states    // 0 = empty, 1 = occupied
+    *mut u64 keys
+    *mut V vals
+    usize len
+    usize cap
+    SipKey sip
+
+impl[V] HashMapU64[V]:
+    pub fn Self new():
+        return Self(
+            states: 0 as *mut u8,
+            keys: 0 as *mut u64,
+            vals: 0 as *mut V,
+            len: 0usize,
+            cap: 0usize,
+            sip: SipKey.seeded()
+        )
+
+    pub fn usize len(self):
+        return self.len
+
+    pub fn usize capacity(self):
+        return self.cap
+
+    pub fn bool is_empty(self):
+        return self.len == 0usize
+
+    fn rehash(inout self, usize new_cap):
+        usize vsz = size_of::[V]()
+        if(new_cap == 0usize or new_cap > 9223372036854775807usize / 8usize):
+            unsafe:
+                abort()
+        if(vsz > 0usize and new_cap > 9223372036854775807usize / vsz):
+            unsafe:
+                abort()
+        unsafe:
+            *mut u8 nstates = calloc(new_cap, 1usize)
+            *mut u64 nkeys = calloc(new_cap, 8usize) as *mut u64
+            *mut V nvals = align_of::[V]() as *mut V
+            if(vsz > 0usize):
+                *mut u8 rv = realloc(0 as *mut u8, new_cap * vsz)
+                if(rv.is_null()):
+                    free(nstates)
+                    free(nkeys as *mut u8)
+                    abort()
+                nvals = rv as *mut V
+            if(nstates.is_null() or nkeys.is_null()):
+                free(nstates)
+                free(nkeys as *mut u8)
+                if(vsz > 0usize):
+                    free(nvals as *mut u8)
+                abort()
+            usize mask = new_cap - 1usize
+            usize i = 0usize
+            while(i < self.cap):
+                if(*(self.states.add(i)) == 1u8):
+                    u64 k = *(self.keys.add(i))
+                    V v = ptr_read::[V](self.vals.add(i) as *const V)
+                    usize idx = (hash_u64_keyed(self.sip, k) as usize) & mask
+                    while(*(nstates.add(idx)) == 1u8):
+                        idx = (idx + 1usize) & mask
+                    *(nstates.add(idx)) = 1u8
+                    *(nkeys.add(idx)) = k
+                    *(nvals.add(idx)) = move v
+                i += 1usize
+            if(not self.states.is_null()):
+                free(self.states)
+            if(not self.keys.is_null()):
+                free(self.keys as *mut u8)
+            if(vsz > 0usize and not self.vals.is_null()):
+                free(self.vals as *mut u8)
+            self.states = nstates
+            self.keys = nkeys
+            self.vals = nvals
+            self.cap = new_cap
+
+    pub fn insert(inout self, u64 key, sink V val):
+        if(self.cap == 0usize):
+            self.rehash(16usize)
+        elif((self.len + 1usize) * 10usize >= self.cap * 7usize):
+            self.rehash(self.cap * 2usize)
+        usize mask = self.cap - 1usize
+        usize idx = (hash_u64_keyed(self.sip, key) as usize) & mask
+        unsafe:
+            loop:
+                if(*(self.states.add(idx)) == 0u8):
+                    *(self.states.add(idx)) = 1u8
+                    *(self.keys.add(idx)) = key
+                    *(self.vals.add(idx)) = move val
+                    self.len += 1usize
+                    return
+                if(*(self.keys.add(idx)) == key):
+                    if(needs_drop::[V]()):
+                        drop_in_place::[V](self.vals.add(idx))
+                    *(self.vals.add(idx)) = move val
+                    return
+                idx = (idx + 1usize) & mask
+
+    pub fn bool contains_key(self, u64 key):
+        if(self.len == 0usize):
+            return false
+        usize mask = self.cap - 1usize
+        usize idx = (hash_u64_keyed(self.sip, key) as usize) & mask
+        unsafe:
+            while(*(self.states.add(idx)) == 1u8):
+                if(*(self.keys.add(idx)) == key):
+                    return true
+                idx = (idx + 1usize) & mask
+        return false
+
+    // Copy accessor (rejected at compile time if V is non-Copy).
+    pub fn Option[V] get(self, u64 key):
+        if(self.len == 0usize):
+            return Option::[V].None
+        usize mask = self.cap - 1usize
+        usize idx = (hash_u64_keyed(self.sip, key) as usize) & mask
+        unsafe:
+            while(*(self.states.add(idx)) == 1u8):
+                if(*(self.keys.add(idx)) == key):
+                    return Option::[V].Some(*(self.vals.add(idx)))
+                idx = (idx + 1usize) & mask
+        return Option::[V].None
+
+    pub fn Option[V] remove(inout self, u64 key):
+        if(self.len == 0usize):
+            return Option::[V].None
+        usize mask = self.cap - 1usize
+        usize idx = (hash_u64_keyed(self.sip, key) as usize) & mask
+        unsafe:
+            while(*(self.states.add(idx)) == 1u8):
+                if(*(self.keys.add(idx)) == key):
+                    V removed = ptr_read::[V](self.vals.add(idx) as *const V)
+                    self.len -= 1usize
+                    // Backward-shift deletion avoids tombstone accumulation.
+                    usize empty = idx
+                    usize cur = (idx + 1usize) & mask
+                    while(*(self.states.add(cur)) == 1u8):
+                        u64 ck = *(self.keys.add(cur))
+                        usize ideal = (hash_u64_keyed(self.sip, ck) as usize) & mask
+                        usize dist_cur = (cur - ideal) & mask
+                        usize dist_empty = (cur - empty) & mask
+                        if(dist_cur >= dist_empty):
+                            *(self.keys.add(empty)) = ck
+                            V cv = ptr_read::[V](self.vals.add(cur) as *const V)
+                            *(self.vals.add(empty)) = move cv
+                            empty = cur
+                        cur = (cur + 1usize) & mask
+                    *(self.states.add(empty)) = 0u8
+                    return Option::[V].Some(move removed)
+                idx = (idx + 1usize) & mask
+        return Option::[V].None
+
+    pub fn clear(inout self):
+        if(self.cap == 0usize):
+            return
+        unsafe:
+            usize i = 0usize
+            while(i < self.cap):
+                if(*(self.states.add(i)) == 1u8):
+                    if(needs_drop::[V]()):
+                        drop_in_place::[V](self.vals.add(i))
+                    *(self.states.add(i)) = 0u8
+                i += 1usize
+        self.len = 0usize
+
+    fn drop(inout self):
+        self.clear()
+        unsafe:
+            if(not self.states.is_null()):
+                free(self.states)
+            if(not self.keys.is_null()):
+                free(self.keys as *mut u8)
+            if(size_of::[V]() > 0usize and not self.vals.is_null()):
+                free(self.vals as *mut u8)
+
+// ---- HashMapI64[V] ----
+
+pub struct HashMapI64[V]:
+    HashMapU64[V] inner
+
+impl[V] HashMapI64[V]:
+    pub fn Self new():
+        return Self(inner: HashMapU64::[V].new())
+
+    pub fn usize len(self):
+        return self.inner.len()
+
+    pub fn bool is_empty(self):
+        return self.inner.is_empty()
+
+    pub fn insert(inout self, i64 key, sink V val):
+        self.inner.insert(key as u64, move val)
+
+    pub fn bool contains_key(self, i64 key):
+        return self.inner.contains_key(key as u64)
+
+    pub fn Option[V] get(self, i64 key):
+        return self.inner.get(key as u64)
+
+    pub fn Option[V] remove(inout self, i64 key):
+        return self.inner.remove(key as u64)
+
+    pub fn clear(inout self):
+        self.inner.clear()
+
+// ---- HashMapStr[V] (owned UTF-8/byte keys, SipHash-2-4, full Drop) ----
+
+struct OwnedKey:
+    *mut u8 ptr
+    usize len
+
+    fn drop(inout self):
+        if(not self.ptr.is_null()):
+            unsafe:
+                free(self.ptr)
+
+fn OwnedKey clone_key(Slice[u8] src):
+    if(src.length == 0usize):
+        return OwnedKey(ptr: 0 as *mut u8, len: 0usize)
+    unsafe:
+        *mut u8 p = realloc(0 as *mut u8, src.length)
+        if(p.is_null()):
+            abort()
+        usize i = 0usize
+        while(i < src.length):
+            *(p.add(i)) = src[i]
+            i += 1usize
+        return OwnedKey(ptr: p, len: src.length)
+
+fn bool key_eq_raw(*const u8 kptr, usize klen, Slice[u8] s):
+    if(klen != s.length):
+        return false
+    usize i = 0usize
+    while(i < s.length):
+        unsafe:
+            if(*(kptr.add(i)) != s[i]):
+                return false
+        i += 1usize
+    return true
+
+fn bool owned_key_eq(*const OwnedKey kp, Slice[u8] s):
+    unsafe:
+        *const usize lenp = (kp as *const u8).add(8usize) as *const usize
+        *const u8 ptr = *((kp as *const u8) as *const *const u8)
+        return key_eq_raw(ptr, *lenp, s)
+
+pub struct HashMapStr[V]:
+    *mut u8 states
+    *mut OwnedKey keys
+    *mut u64 hashes
+    *mut V vals
+    usize len
+    usize cap
+    SipKey sip
+
+impl[V] HashMapStr[V]:
+    pub fn Self new():
+        return Self(
+            states: 0 as *mut u8,
+            keys: 0 as *mut OwnedKey,
+            hashes: 0 as *mut u64,
+            vals: 0 as *mut V,
+            len: 0usize,
+            cap: 0usize,
+            sip: SipKey.seeded()
+        )
+
+    pub fn usize len(self):
+        return self.len
+
+    pub fn bool is_empty(self):
+        return self.len == 0usize
+
+    fn rehash(inout self, usize new_cap):
+        usize ksz = size_of::[OwnedKey]()
+        usize vsz = size_of::[V]()
+        if(new_cap == 0usize or new_cap > 9223372036854775807usize / ksz):
+            unsafe:
+                abort()
+        if(vsz > 0usize and new_cap > 9223372036854775807usize / vsz):
+            unsafe:
+                abort()
+        unsafe:
+            *mut u8 nstates = calloc(new_cap, 1usize)
+            *mut OwnedKey nkeys = calloc(new_cap, ksz) as *mut OwnedKey
+            *mut u64 nhashes = calloc(new_cap, 8usize) as *mut u64
+            *mut V nvals = align_of::[V]() as *mut V
+            if(vsz > 0usize):
+                *mut u8 rv = realloc(0 as *mut u8, new_cap * vsz)
+                if(rv.is_null()):
+                    free(nstates)
+                    free(nkeys as *mut u8)
+                    free(nhashes as *mut u8)
+                    abort()
+                nvals = rv as *mut V
+            if(nstates.is_null() or nkeys.is_null() or nhashes.is_null()):
+                free(nstates)
+                free(nkeys as *mut u8)
+                free(nhashes as *mut u8)
+                if(vsz > 0usize):
+                    free(nvals as *mut u8)
+                abort()
+            usize mask = new_cap - 1usize
+            usize i = 0usize
+            while(i < self.cap):
+                if(*(self.states.add(i)) == 1u8):
+                    OwnedKey k = ptr_read::[OwnedKey](self.keys.add(i) as *const OwnedKey)
+                    u64 h = *(self.hashes.add(i))
+                    V v = ptr_read::[V](self.vals.add(i) as *const V)
+                    usize idx = (h as usize) & mask
+                    while(*(nstates.add(idx)) == 1u8):
+                        idx = (idx + 1usize) & mask
+                    *(nstates.add(idx)) = 1u8
+                    *(nkeys.add(idx)) = move k
+                    *(nhashes.add(idx)) = h
+                    *(nvals.add(idx)) = move v
+                i += 1usize
+            if(not self.states.is_null()):
+                free(self.states)
+            if(not self.keys.is_null()):
+                free(self.keys as *mut u8)
+            if(not self.hashes.is_null()):
+                free(self.hashes as *mut u8)
+            if(vsz > 0usize and not self.vals.is_null()):
+                free(self.vals as *mut u8)
+            self.states = nstates
+            self.keys = nkeys
+            self.hashes = nhashes
+            self.vals = nvals
+            self.cap = new_cap
+
+    pub fn insert_bytes(inout self, Slice[u8] key, sink V val):
+        if(self.cap == 0usize):
+            self.rehash(16usize)
+        elif((self.len + 1usize) * 10usize >= self.cap * 7usize):
+            self.rehash(self.cap * 2usize)
+        u64 h = siphash24(self.sip, key)
+        usize mask = self.cap - 1usize
+        usize idx = (h as usize) & mask
+        unsafe:
+            loop:
+                if(*(self.states.add(idx)) == 0u8):
+                    *(self.states.add(idx)) = 1u8
+                    *(self.keys.add(idx)) = clone_key(key)
+                    *(self.hashes.add(idx)) = h
+                    *(self.vals.add(idx)) = move val
+                    self.len += 1usize
+                    return
+                if(*(self.hashes.add(idx)) == h and owned_key_eq(self.keys.add(idx) as *const OwnedKey, key)):
+                    if(needs_drop::[V]()):
+                        drop_in_place::[V](self.vals.add(idx))
+                    *(self.vals.add(idx)) = move val
+                    return
+                idx = (idx + 1usize) & mask
+
+    pub fn insert(inout self, str key, sink V val):
+        self.insert_bytes(key.as_slice(), move val)
+
+    pub fn bool contains_bytes(self, Slice[u8] key):
+        if(self.len == 0usize):
+            return false
+        u64 h = siphash24(self.sip, key)
+        usize mask = self.cap - 1usize
+        usize idx = (h as usize) & mask
+        unsafe:
+            while(*(self.states.add(idx)) == 1u8):
+                if(*(self.hashes.add(idx)) == h and owned_key_eq(self.keys.add(idx) as *const OwnedKey, key)):
+                    return true
+                idx = (idx + 1usize) & mask
+        return false
+
+    pub fn bool contains_key(self, str key):
+        return self.contains_bytes(key.as_slice())
+
+    pub fn Option[V] get_bytes(self, Slice[u8] key):
+        if(self.len == 0usize):
+            return Option::[V].None
+        u64 h = siphash24(self.sip, key)
+        usize mask = self.cap - 1usize
+        usize idx = (h as usize) & mask
+        unsafe:
+            while(*(self.states.add(idx)) == 1u8):
+                if(*(self.hashes.add(idx)) == h and owned_key_eq(self.keys.add(idx) as *const OwnedKey, key)):
+                    return Option::[V].Some(*(self.vals.add(idx)))
+                idx = (idx + 1usize) & mask
+        return Option::[V].None
+
+    pub fn Option[V] get(self, str key):
+        return self.get_bytes(key.as_slice())
+
+    pub fn Option[V] remove_bytes(inout self, Slice[u8] key):
+        if(self.len == 0usize):
+            return Option::[V].None
+        u64 h = siphash24(self.sip, key)
+        usize mask = self.cap - 1usize
+        usize idx = (h as usize) & mask
+        unsafe:
+            while(*(self.states.add(idx)) == 1u8):
+                if(*(self.hashes.add(idx)) == h and owned_key_eq(self.keys.add(idx) as *const OwnedKey, key)):
+                    drop_in_place::[OwnedKey](self.keys.add(idx))
+                    V removed = ptr_read::[V](self.vals.add(idx) as *const V)
+                    self.len -= 1usize
+                    usize empty = idx
+                    usize cur = (idx + 1usize) & mask
+                    while(*(self.states.add(cur)) == 1u8):
+                        u64 ch = *(self.hashes.add(cur))
+                        usize ideal = (ch as usize) & mask
+                        usize dist_cur = (cur - ideal) & mask
+                        usize dist_empty = (cur - empty) & mask
+                        if(dist_cur >= dist_empty):
+                            OwnedKey ck = ptr_read::[OwnedKey](self.keys.add(cur) as *const OwnedKey)
+                            V cv = ptr_read::[V](self.vals.add(cur) as *const V)
+                            *(self.keys.add(empty)) = move ck
+                            *(self.hashes.add(empty)) = ch
+                            *(self.vals.add(empty)) = move cv
+                            empty = cur
+                        cur = (cur + 1usize) & mask
+                    *(self.states.add(empty)) = 0u8
+                    return Option::[V].Some(move removed)
+                idx = (idx + 1usize) & mask
+        return Option::[V].None
+
+    pub fn Option[V] remove(inout self, str key):
+        return self.remove_bytes(key.as_slice())
+
+    pub fn clear(inout self):
+        if(self.cap == 0usize):
+            return
+        unsafe:
+            usize i = 0usize
+            while(i < self.cap):
+                if(*(self.states.add(i)) == 1u8):
+                    drop_in_place::[OwnedKey](self.keys.add(i))
+                    if(needs_drop::[V]()):
+                        drop_in_place::[V](self.vals.add(i))
+                    *(self.states.add(i)) = 0u8
+                i += 1usize
+        self.len = 0usize
+
+    fn drop(inout self):
+        self.clear()
+        unsafe:
+            if(not self.states.is_null()):
+                free(self.states)
+            if(not self.keys.is_null()):
+                free(self.keys as *mut u8)
+            if(not self.hashes.is_null()):
+                free(self.hashes as *mut u8)
+            if(size_of::[V]() > 0usize and not self.vals.is_null()):
+                free(self.vals as *mut u8)
+
+// ---- HashSetU64 & HashSetStr ----
+
+pub struct HashSetU64:
+    HashMapU64[()] inner
+
+    pub fn Self new():
+        return HashSetU64(inner: HashMapU64::[()].new())
+
+    pub fn usize len(self):
+        return self.inner.len()
+
+    pub fn bool is_empty(self):
+        return self.inner.is_empty()
+
+    pub fn insert(inout self, u64 val):
+        self.inner.insert(val, ())
+
+    pub fn bool contains(self, u64 val):
+        return self.inner.contains_key(val)
+
+    pub fn bool remove(inout self, u64 val):
+        match(self.inner.remove(val)):
+            case Option.Some(_):
+                return true
+            case Option.None:
+                return false
+        return false
+
+    pub fn clear(inout self):
+        self.inner.clear()
+
+pub struct HashSetStr:
+    HashMapStr[()] inner
+
+    pub fn Self new():
+        return HashSetStr(inner: HashMapStr::[()].new())
+
+    pub fn usize len(self):
+        return self.inner.len()
+
+    pub fn bool is_empty(self):
+        return self.inner.is_empty()
+
+    pub fn insert(inout self, str val):
+        self.inner.insert(val, ())
+
+    pub fn bool contains(self, str val):
+        return self.inner.contains_key(val)
+
+    pub fn bool remove(inout self, str val):
+        match(self.inner.remove(val)):
+            case Option.Some(_):
+                return true
+            case Option.None:
+                return false
+        return false
+
+    pub fn clear(inout self):
+        self.inner.clear()
+
+// ---- Sorting & Binary Search (iterative bottom-up mergesort, O(n log n) worst case) ----
+
+pub fn sort_i64(inout Vec[i64] xs):
+    usize n = xs.len
+    if(n <= 1usize):
+        return
+    Vec[i64] tmp = Vec::[i64].with_capacity(n)
+    unsafe:
+        tmp.len = n
+    usize width = 1usize
+    while(width < n):
+        usize left = 0usize
+        while(left < n):
+            usize mid = left + width
+            if(mid > n):
+                mid = n
+            usize right = mid + width
+            if(right > n):
+                right = n
+            usize i = left
+            usize j = mid
+            usize k = left
+            unsafe:
+                while(i < mid and j < right):
+                    i64 a = *(xs.ptr.add(i))
+                    i64 b = *(xs.ptr.add(j))
+                    if(a <= b):
+                        *(tmp.ptr.add(k)) = a
+                        i += 1usize
+                    else:
+                        *(tmp.ptr.add(k)) = b
+                        j += 1usize
+                    k += 1usize
+                while(i < mid):
+                    *(tmp.ptr.add(k)) = *(xs.ptr.add(i))
+                    i += 1usize
+                    k += 1usize
+                while(j < right):
+                    *(tmp.ptr.add(k)) = *(xs.ptr.add(j))
+                    j += 1usize
+                    k += 1usize
+            left = right
+        usize c = 0usize
+        unsafe:
+            while(c < n):
+                *(xs.ptr.add(c)) = *(tmp.ptr.add(c))
+                c += 1usize
+        if(width > n / 2usize):
+            break
+        width = width * 2usize
+
+pub fn sort_u64(inout Vec[u64] xs):
+    usize n = xs.len
+    if(n <= 1usize):
+        return
+    Vec[u64] tmp = Vec::[u64].with_capacity(n)
+    unsafe:
+        tmp.len = n
+    usize width = 1usize
+    while(width < n):
+        usize left = 0usize
+        while(left < n):
+            usize mid = left + width
+            if(mid > n):
+                mid = n
+            usize right = mid + width
+            if(right > n):
+                right = n
+            usize i = left
+            usize j = mid
+            usize k = left
+            unsafe:
+                while(i < mid and j < right):
+                    u64 a = *(xs.ptr.add(i))
+                    u64 b = *(xs.ptr.add(j))
+                    if(a <= b):
+                        *(tmp.ptr.add(k)) = a
+                        i += 1usize
+                    else:
+                        *(tmp.ptr.add(k)) = b
+                        j += 1usize
+                    k += 1usize
+                while(i < mid):
+                    *(tmp.ptr.add(k)) = *(xs.ptr.add(i))
+                    i += 1usize
+                    k += 1usize
+                while(j < right):
+                    *(tmp.ptr.add(k)) = *(xs.ptr.add(j))
+                    j += 1usize
+                    k += 1usize
+            left = right
+        usize c = 0usize
+        unsafe:
+            while(c < n):
+                *(xs.ptr.add(c)) = *(tmp.ptr.add(c))
+                c += 1usize
+        if(width > n / 2usize):
+            break
+        width = width * 2usize
+
+pub fn Option[usize] binary_search_i64(Slice[i64] xs, i64 target):
+    usize lo = 0usize
+    usize hi = xs.length
+    while(lo < hi):
+        usize mid = lo + (hi - lo) / 2usize
+        i64 v = xs[mid]
+        if(v == target):
+            return Option::[usize].Some(mid)
+        elif(v < target):
+            lo = mid + 1usize
+        else:
+            hi = mid
+    return Option::[usize].None
+
+pub fn bool is_sorted_i64(Slice[i64] xs):
+    usize i = 1usize
+    while(i < xs.length):
+        if(xs[i] < xs[i - 1usize]):
+            return false
+        i += 1usize
+    return true

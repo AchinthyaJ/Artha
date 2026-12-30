@@ -1,0 +1,546 @@
+// Mathematical operations, constants, checked/saturating/wrapping integer
+// arithmetic, floating-point classification, and numerical/statistical utilities.
+// IEEE 754 semantics are preserved; no unsafe fast-math flags are enabled.
+
+import artha.core.option
+
+#[link(name = "m")]
+extern "C":
+    fn f64 sin(f64 x)
+    fn f64 cos(f64 x)
+    fn f64 tan(f64 x)
+    fn f64 asin(f64 x)
+    fn f64 acos(f64 x)
+    fn f64 atan(f64 x)
+    fn f64 atan2(f64 y, f64 x)
+    fn f64 sinh(f64 x)
+    fn f64 cosh(f64 x)
+    fn f64 tanh(f64 x)
+    fn f64 exp(f64 x)
+    fn f64 exp2(f64 x)
+    fn f64 expm1(f64 x)
+    fn f64 log(f64 x)
+    fn f64 log2(f64 x)
+    fn f64 log10(f64 x)
+    fn f64 log1p(f64 x)
+    fn f64 sqrt(f64 x)
+    fn f64 cbrt(f64 x)
+    fn f64 pow(f64 x, f64 y)
+    fn f64 hypot(f64 x, f64 y)
+    fn f64 floor(f64 x)
+    fn f64 ceil(f64 x)
+    fn f64 round(f64 x)
+    fn f64 trunc(f64 x)
+    fn f64 fabs(f64 x)
+    fn f64 fmod(f64 x, f64 y)
+    fn f64 copysign(f64 x, f64 y)
+    fn f64 fma(f64 x, f64 y, f64 z)
+
+// Mathematical constants (IEEE 754 f64 precision)
+pub const f64 PI = 3.14159265358979323846
+pub const f64 TAU = 6.28318530717958647692
+pub const f64 E = 2.71828182845904523536
+pub const f64 LN2 = 0.69314718055994530942
+pub const f64 LN10 = 2.30258509299404568402
+pub const f64 SQRT2 = 1.41421356237309504880
+pub const f64 PHI = 1.61803398874989484820
+pub const f64 EPSILON_F64 = 2.220446049250313e-16
+
+pub enum MathError:
+    DomainError
+    Overflow
+    DivisionByZero
+    EmptyInput
+
+pub fn str math_error_message(MathError e):
+    match(e):
+        case MathError.DomainError:
+            return "mathematical domain error"
+        case MathError.Overflow:
+            return "arithmetic overflow"
+        case MathError.DivisionByZero:
+            return "division by zero"
+        case MathError.EmptyInput:
+            return "input slice is empty"
+    return "math error"
+
+// Special values (IEEE 754)
+pub fn f64 nan():
+    return 0.0 / 0.0
+
+pub fn f64 infinity():
+    return 1.0 / 0.0
+
+pub fn f64 neg_infinity():
+    return -1.0 / 0.0
+
+// Floating-point classification
+pub fn bool is_nan(f64 x):
+    return x != x
+
+pub fn bool is_inf(f64 x):
+    return (x == infinity()) or (x == neg_infinity())
+
+pub fn bool is_finite(f64 x):
+    return (not is_nan(x)) and (not is_inf(x))
+
+pub fn bool is_normal(f64 x):
+    f64 a = abs_f64(x)
+    return is_finite(x) and a >= 2.2250738585072014e-308
+
+// Trigonometric functions (radians)
+pub fn f64 sin_f64(f64 x):
+    unsafe:
+        return sin(x)
+
+pub fn f64 cos_f64(f64 x):
+    unsafe:
+        return cos(x)
+
+pub fn f64 tan_f64(f64 x):
+    unsafe:
+        return tan(x)
+
+pub fn f64 asin_f64(f64 x):
+    unsafe:
+        return asin(x)
+
+pub fn f64 acos_f64(f64 x):
+    unsafe:
+        return acos(x)
+
+pub fn f64 atan_f64(f64 x):
+    unsafe:
+        return atan(x)
+
+pub fn f64 atan2_f64(f64 y, f64 x):
+    unsafe:
+        return atan2(y, x)
+
+pub fn f64 sinh_f64(f64 x):
+    unsafe:
+        return sinh(x)
+
+pub fn f64 cosh_f64(f64 x):
+    unsafe:
+        return cosh(x)
+
+pub fn f64 tanh_f64(f64 x):
+    unsafe:
+        return tanh(x)
+
+pub fn f64 to_radians(f64 deg):
+    return deg * (PI / 180.0)
+
+pub fn f64 to_degrees(f64 rad):
+    return rad * (180.0 / PI)
+
+// Exponentials & logarithms
+pub fn f64 exp_f64(f64 x):
+    unsafe:
+        return exp(x)
+
+pub fn f64 exp2_f64(f64 x):
+    unsafe:
+        return exp2(x)
+
+pub fn f64 expm1_f64(f64 x):
+    unsafe:
+        return expm1(x)
+
+pub fn f64 ln_f64(f64 x):
+    unsafe:
+        return log(x)
+
+pub fn f64 log2_f64(f64 x):
+    unsafe:
+        return log2(x)
+
+pub fn f64 log10_f64(f64 x):
+    unsafe:
+        return log10(x)
+
+pub fn f64 log1p_f64(f64 x):
+    unsafe:
+        return log1p(x)
+
+// Roots & powers
+pub fn f64 sqrt_f64(f64 x):
+    unsafe:
+        return sqrt(x)
+
+pub fn Result[f64, MathError] checked_sqrt(f64 x):
+    if(is_nan(x) or x < 0.0):
+        return Result::[f64, MathError].Err(MathError.DomainError)
+    return Result::[f64, MathError].Ok(sqrt_f64(x))
+
+pub fn Result[f64, MathError] checked_ln(f64 x):
+    if(is_nan(x) or x <= 0.0):
+        return Result::[f64, MathError].Err(MathError.DomainError)
+    return Result::[f64, MathError].Ok(ln_f64(x))
+
+pub fn f64 cbrt_f64(f64 x):
+    unsafe:
+        return cbrt(x)
+
+pub fn f64 pow_f64(f64 x, f64 y):
+    unsafe:
+        return pow(x, y)
+
+pub fn f64 hypot_f64(f64 x, f64 y):
+    unsafe:
+        return hypot(x, y)
+
+// Rounding & basic float ops
+pub fn f64 floor_f64(f64 x):
+    unsafe:
+        return floor(x)
+
+pub fn f64 ceil_f64(f64 x):
+    unsafe:
+        return ceil(x)
+
+pub fn f64 round_f64(f64 x):
+    unsafe:
+        return round(x)
+
+pub fn f64 trunc_f64(f64 x):
+    unsafe:
+        return trunc(x)
+
+pub fn f64 abs_f64(f64 x):
+    unsafe:
+        return fabs(x)
+
+pub fn f64 rem_f64(f64 x, f64 y):
+    unsafe:
+        return fmod(x, y)
+
+pub fn f64 copysign_f64(f64 x, f64 y):
+    unsafe:
+        return copysign(x, y)
+
+pub fn f64 fma_f64(f64 x, f64 y, f64 z):
+    unsafe:
+        return fma(x, y, z)
+
+pub fn f64 min_f64(f64 a, f64 b):
+    if(is_nan(a)):
+        return b
+    if(is_nan(b)):
+        return a
+    if(a < b):
+        return a
+    return b
+
+pub fn f64 max_f64(f64 a, f64 b):
+    if(is_nan(a)):
+        return b
+    if(is_nan(b)):
+        return a
+    if(a > b):
+        return a
+    return b
+
+pub fn f64 clamp_f64(f64 x, f64 lo, f64 hi):
+    if(x < lo):
+        return lo
+    if(x > hi):
+        return hi
+    return x
+
+// Checked, saturating, and wrapping integer arithmetic (zero UB in all opt modes)
+pub const i64 I64_MAX = 9223372036854775807i64
+pub const i64 I64_MIN = -9223372036854775808i64
+pub const u64 U64_MAX = 18446744073709551615u64
+
+pub fn Option[i64] checked_add_i64(i64 a, i64 b):
+    if(b > 0i64 and a > I64_MAX - b):
+        return Option::[i64].None
+    if(b < 0i64 and a < I64_MIN - b):
+        return Option::[i64].None
+    return Option::[i64].Some(a.wrapping_add(b))
+
+pub fn Option[i64] checked_sub_i64(i64 a, i64 b):
+    if(b < 0i64 and a > I64_MAX.wrapping_add(b)):
+        return Option::[i64].None
+    if(b > 0i64 and a < I64_MIN.wrapping_add(b)):
+        return Option::[i64].None
+    return Option::[i64].Some(a.wrapping_sub(b))
+
+pub fn Option[i64] checked_mul_i64(i64 a, i64 b):
+    if(a == 0i64 or b == 0i64):
+        return Option::[i64].Some(0i64)
+    if((a == I64_MIN and b == -1i64) or (b == I64_MIN and a == -1i64)):
+        return Option::[i64].None
+    i64 prod = a.wrapping_mul(b)
+    if(prod / a != b):
+        return Option::[i64].None
+    return Option::[i64].Some(prod)
+
+pub fn Option[i64] checked_div_i64(i64 a, i64 b):
+    if(b == 0i64 or (a == I64_MIN and b == -1i64)):
+        return Option::[i64].None
+    return Option::[i64].Some(a / b)
+
+pub fn i64 saturating_add_i64(i64 a, i64 b):
+    match(checked_add_i64(a, b)):
+        case Option.Some(v):
+            return v
+        case Option.None:
+            if(b > 0i64):
+                return I64_MAX
+            return I64_MIN
+    return 0i64
+
+pub fn i64 saturating_sub_i64(i64 a, i64 b):
+    match(checked_sub_i64(a, b)):
+        case Option.Some(v):
+            return v
+        case Option.None:
+            if(b < 0i64):
+                return I64_MAX
+            return I64_MIN
+    return 0i64
+
+pub fn i64 saturating_mul_i64(i64 a, i64 b):
+    match(checked_mul_i64(a, b)):
+        case Option.Some(v):
+            return v
+        case Option.None:
+            if((a > 0i64 and b > 0i64) or (a < 0i64 and b < 0i64)):
+                return I64_MAX
+            return I64_MIN
+    return 0i64
+
+pub fn Option[u64] checked_add_u64(u64 a, u64 b):
+    if(a > U64_MAX - b):
+        return Option::[u64].None
+    return Option::[u64].Some(a.wrapping_add(b))
+
+pub fn Option[u64] checked_sub_u64(u64 a, u64 b):
+    if(a < b):
+        return Option::[u64].None
+    return Option::[u64].Some(a.wrapping_sub(b))
+
+pub fn Option[u64] checked_mul_u64(u64 a, u64 b):
+    if(a == 0u64 or b == 0u64):
+        return Option::[u64].Some(0u64)
+    if(a > U64_MAX / b):
+        return Option::[u64].None
+    return Option::[u64].Some(a.wrapping_mul(b))
+
+pub fn u64 saturating_add_u64(u64 a, u64 b):
+    if(a > U64_MAX - b):
+        return U64_MAX
+    return a.wrapping_add(b)
+
+pub fn u64 saturating_sub_u64(u64 a, u64 b):
+    if(a < b):
+        return 0u64
+    return a.wrapping_sub(b)
+
+pub fn u64 saturating_mul_u64(u64 a, u64 b):
+    if(a == 0u64 or b == 0u64):
+        return 0u64
+    if(a > U64_MAX / b):
+        return U64_MAX
+    return a.wrapping_mul(b)
+
+// Integer utilities
+pub fn i64 min_i64(i64 a, i64 b):
+    if(a < b):
+        return a
+    return b
+
+pub fn i64 max_i64(i64 a, i64 b):
+    if(a > b):
+        return a
+    return b
+
+pub fn i64 clamp_i64(i64 x, i64 lo, i64 hi):
+    if(x < lo):
+        return lo
+    if(x > hi):
+        return hi
+    return x
+
+pub fn Option[i64] checked_abs_i64(i64 x):
+    if(x == I64_MIN):
+        return Option::[i64].None
+    if(x < 0i64):
+        return Option::[i64].Some(-x)
+    return Option::[i64].Some(x)
+
+pub fn u64 gcd_u64(u64 a, u64 b):
+    u64 x = a
+    u64 y = b
+    while(y != 0u64):
+        u64 t = x % y
+        x = y
+        y = t
+    return x
+
+pub fn Option[u64] lcm_u64(u64 a, u64 b):
+    if(a == 0u64 or b == 0u64):
+        return Option::[u64].Some(0u64)
+    u64 g = gcd_u64(a, b)
+    return checked_mul_u64(a / g, b)
+
+pub fn Option[u64] checked_pow_u64(u64 base, u32 exp):
+    u64 result = 1u64
+    u64 b = base
+    u32 e = exp
+    while(e > 0u32):
+        if((e & 1u32) != 0u32):
+            match(checked_mul_u64(result, b)):
+                case Option.Some(v):
+                    result = v
+                case Option.None:
+                    return Option::[u64].None
+        e = e >> 1u32
+        if(e > 0u32):
+            match(checked_mul_u64(b, b)):
+                case Option.Some(v):
+                    b = v
+                case Option.None:
+                    return Option::[u64].None
+    return Option::[u64].Some(result)
+
+pub fn bool is_power_of_two(u64 x):
+    return x != 0u64 and (x & (x - 1u64)) == 0u64
+
+pub fn Option[u64] next_power_of_two(u64 x):
+    if(x <= 1u64):
+        return Option::[u64].Some(1u64)
+    if(x > 9223372036854775808u64):
+        return Option::[u64].None
+    u64 v = x - 1u64
+    v = v | (v >> 1u64)
+    v = v | (v >> 2u64)
+    v = v | (v >> 4u64)
+    v = v | (v >> 8u64)
+    v = v | (v >> 16u64)
+    v = v | (v >> 32u64)
+    return Option::[u64].Some(v + 1u64)
+
+pub fn u32 popcount_u64(u64 x):
+    u64 v = x
+    u32 c = 0u32
+    while(v != 0u64):
+        v = v & (v - 1u64)
+        c += 1u32
+    return c
+
+pub fn u32 leading_zeros_u64(u64 x):
+    if(x == 0u64):
+        return 64u32
+    u64 v = x
+    u32 n = 0u32
+    if((v >> 32u64) == 0u64):
+        n += 32u32
+        v = v << 32u64
+    if((v >> 48u64) == 0u64):
+        n += 16u32
+        v = v << 16u64
+    if((v >> 56u64) == 0u64):
+        n += 8u32
+        v = v << 8u64
+    if((v >> 60u64) == 0u64):
+        n += 4u32
+        v = v << 4u64
+    if((v >> 62u64) == 0u64):
+        n += 2u32
+        v = v << 2u64
+    if((v >> 63u64) == 0u64):
+        n += 1u32
+    return n
+
+pub fn u32 trailing_zeros_u64(u64 x):
+    if(x == 0u64):
+        return 64u32
+    u64 v = x
+    u32 n = 0u32
+    if((v & 4294967295u64) == 0u64):
+        n += 32u32
+        v = v >> 32u64
+    if((v & 65535u64) == 0u64):
+        n += 16u32
+        v = v >> 16u64
+    if((v & 255u64) == 0u64):
+        n += 8u32
+        v = v >> 8u64
+    if((v & 15u64) == 0u64):
+        n += 4u32
+        v = v >> 4u64
+    if((v & 3u64) == 0u64):
+        n += 2u32
+        v = v >> 2u64
+    if((v & 1u64) == 0u64):
+        n += 1u32
+    return n
+
+// Vectorizable numerical & statistical utilities
+pub fn f64 sum_f64(Slice[f64] xs):
+    f64 total = 0.0
+    usize i = 0usize
+    while(i < xs.length):
+        total += xs[i]
+        i += 1usize
+    return total
+
+pub fn Result[f64, MathError] dot_f64(Slice[f64] a, Slice[f64] b):
+    if(a.length != b.length):
+        return Result::[f64, MathError].Err(MathError.DomainError)
+    f64 acc = 0.0
+    usize i = 0usize
+    while(i < a.length):
+        acc += a[i] * b[i]
+        i += 1usize
+    return Result::[f64, MathError].Ok(acc)
+
+pub fn Result[f64, MathError] mean_f64(Slice[f64] xs):
+    if(xs.length == 0usize):
+        return Result::[f64, MathError].Err(MathError.EmptyInput)
+    return Result::[f64, MathError].Ok(sum_f64(xs) / (xs.length as f64))
+
+// Sample variance (Welford's online algorithm for numerical stability).
+pub fn Result[f64, MathError] variance_f64(Slice[f64] xs):
+    if(xs.length < 2usize):
+        return Result::[f64, MathError].Err(MathError.EmptyInput)
+    f64 mean = 0.0
+    f64 m2 = 0.0
+    usize i = 0usize
+    while(i < xs.length):
+        f64 x = xs[i]
+        f64 n = (i + 1usize) as f64
+        f64 delta = x - mean
+        mean += delta / n
+        f64 delta2 = x - mean
+        m2 += delta * delta2
+        i += 1usize
+    return Result::[f64, MathError].Ok(m2 / ((xs.length - 1usize) as f64))
+
+pub fn Result[f64, MathError] stddev_f64(Slice[f64] xs):
+    f64 v = try variance_f64(xs)
+    return Result::[f64, MathError].Ok(sqrt_f64(v))
+
+pub fn Result[f64, MathError] min_slice_f64(Slice[f64] xs):
+    if(xs.length == 0usize):
+        return Result::[f64, MathError].Err(MathError.EmptyInput)
+    f64 m = xs[0usize]
+    usize i = 1usize
+    while(i < xs.length):
+        m = min_f64(m, xs[i])
+        i += 1usize
+    return Result::[f64, MathError].Ok(m)
+
+pub fn Result[f64, MathError] max_slice_f64(Slice[f64] xs):
+    if(xs.length == 0usize):
+        return Result::[f64, MathError].Err(MathError.EmptyInput)
+    f64 m = xs[0usize]
+    usize i = 1usize
+    while(i < xs.length):
+        m = max_f64(m, xs[i])
+        i += 1usize
+    return Result::[f64, MathError].Ok(m)

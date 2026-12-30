@@ -1,0 +1,302 @@
+// Compression & archive module backed by zlib (raw DEFLATE, zlib, gzip)
+// plus pure-Artha safe ZIP archive creation, listing, and extraction.
+// Security: enforces bounded decompression caps and rejects path traversal ("zip slip").
+
+import artha.core.option
+import artha.alloc.vec
+import artha.bytes
+import artha.path
+import artha.fs
+
+#[link(native = "artha_compress")]
+#[link(name = "z")]
+extern "C":
+    fn u32 artha_crc32(u32 crc, *const u8 buf, usize len)
+    fn i32 artha_compress_buf(*const u8 src, usize src_len, *mut u8 dst, usize dst_cap, *mut usize out_len, i32 level, i32 format)
+    fn i32 artha_decompress_buf(*const u8 src, usize src_len, *mut u8 dst, usize dst_cap, *mut usize out_len, i32 format)
+
+pub const i32 FORMAT_DEFLATE = 0
+pub const i32 FORMAT_ZLIB = 1
+pub const i32 FORMAT_GZIP = 2
+pub const i32 LEVEL_DEFAULT = 6
+pub const usize DEFAULT_MAX_DECOMPRESS = 134217728usize // 128 MiB cap
+
+pub enum CompressError:
+    InvalidArgument
+    OutputLimitExceeded
+    CorruptData
+    OutOfMemory
+    UnsafePath
+    IoFailed
+
+pub fn str compress_error_message(CompressError e):
+    match(e):
+        case CompressError.InvalidArgument:
+            return "invalid compression format or level"
+        case CompressError.OutputLimitExceeded:
+            return "decompressed output exceeded safety limit"
+        case CompressError.CorruptData:
+            return "compressed data or archive is corrupt"
+        case CompressError.OutOfMemory:
+            return "out of memory during compression"
+        case CompressError.UnsafePath:
+            return "archive entry path is unsafe (traversal or absolute path)"
+        case CompressError.IoFailed:
+            return "compression I/O operation failed"
+    return "compress error"
+
+fn CompressError map_comp_err(i32 rc):
+    if(rc == -1):
+        return CompressError.InvalidArgument
+    if(rc == -2):
+        return CompressError.OutputLimitExceeded
+    if(rc == -3):
+        return CompressError.CorruptData
+    if(rc == -4):
+        return CompressError.OutOfMemory
+    return CompressError.IoFailed
+
+pub fn u32 crc32(Slice[u8] data):
+    unsafe:
+        return artha_crc32(0u32, data.as_ptr(), data.length)
+
+pub fn Result[Vec[u8], CompressError] compress(Slice[u8] data, i32 format, i32 level):
+    usize cap = data.length + (data.length / 8usize) + 128usize
+    if(cap < 128usize):
+        cap = 128usize
+    Vec[u8] out = Vec::[u8].with_capacity(cap)
+    usize olen = 0usize
+    unsafe:
+        i32 rc = artha_compress_buf(data.as_ptr(), data.length, out.ptr, cap, addr_of_mut(olen), level, format)
+        if(rc != 0):
+            return Result::[Vec[u8], CompressError].Err(map_comp_err(rc))
+        out.len = olen
+    return Result::[Vec[u8], CompressError].Ok(move out)
+
+pub fn Result[Vec[u8], CompressError] decompress_bounded(Slice[u8] data, i32 format, usize max_out):
+    if(max_out == 0usize):
+        return Result::[Vec[u8], CompressError].Err(CompressError.OutputLimitExceeded)
+    Vec[u8] out = Vec::[u8].with_capacity(max_out)
+    usize olen = 0usize
+    unsafe:
+        i32 rc = artha_decompress_buf(data.as_ptr(), data.length, out.ptr, max_out, addr_of_mut(olen), format)
+        if(rc != 0):
+            return Result::[Vec[u8], CompressError].Err(map_comp_err(rc))
+        out.len = olen
+    return Result::[Vec[u8], CompressError].Ok(move out)
+
+pub fn Result[Vec[u8], CompressError] gzip_compress(Slice[u8] data, i32 level):
+    return compress(data, FORMAT_GZIP, level)
+
+pub fn Result[Vec[u8], CompressError] gzip_decompress(Slice[u8] data, usize max_out):
+    return decompress_bounded(data, FORMAT_GZIP, max_out)
+
+pub fn Result[Vec[u8], CompressError] deflate_compress(Slice[u8] data, i32 level):
+    return compress(data, FORMAT_DEFLATE, level)
+
+pub fn Result[Vec[u8], CompressError] deflate_decompress(Slice[u8] data, usize max_out):
+    return decompress_bounded(data, FORMAT_DEFLATE, max_out)
+
+// ---- Safe ZIP Archive Builder & Reader (Deflate / Store, zip-slip defense) ----
+
+struct ZipEntryMeta:
+    usize name_off
+    usize name_len
+    u32 crc
+    u32 comp_size
+    u32 uncomp_size
+    u32 local_off
+    u16 method
+
+fn push_u16_le_vec(inout Vec[u8] b, u16 v):
+    b.push((v & 255u16) as u8)
+    b.push(((v >> 8u16) & 255u16) as u8)
+
+fn push_u32_le_vec(inout Vec[u8] b, u32 v):
+    b.push((v & 255u32) as u8)
+    b.push(((v >> 8u32) & 255u32) as u8)
+    b.push(((v >> 16u32) & 255u32) as u8)
+    b.push(((v >> 24u32) & 255u32) as u8)
+
+fn u16 read_u16_le_s(Slice[u8] b, usize off):
+    return (b[off] as u16) | ((b[off + 1usize] as u16) << 8u16)
+
+fn u32 read_u32_le_s(Slice[u8] b, usize off):
+    return (b[off] as u32) | ((b[off + 1usize] as u32) << 8u32) | ((b[off + 2usize] as u32) << 16u32) | ((b[off + 3usize] as u32) << 24u32)
+
+pub struct ZipWriter:
+    Vec[u8] archive
+    Vec[u8] names
+    Vec[ZipEntryMeta] entries
+
+    pub fn Self new():
+        return ZipWriter(
+            archive: Vec::[u8].new(),
+            names: Vec::[u8].new(),
+            entries: Vec::[ZipEntryMeta].new()
+        )
+
+    pub fn Result[(), CompressError] add_file(inout self, str name, Slice[u8] data, i32 level):
+        if(not is_safe_relative(name)):
+            return Result::[(), CompressError].Err(CompressError.UnsafePath)
+        Slice[u8] ns = name.as_slice()
+        u32 crc = crc32(data)
+        Vec[u8] comp = try deflate_compress(data, level)
+        u16 method = 8u16 // DEFLATE
+        Slice[u8] payload = comp.as_slice()
+        if(comp.len >= data.length):
+            method = 0u16 // STORE if incompressible
+            payload = data
+        u32 local_off = self.archive.len as u32
+        // Local file header signature: 0x04034b50
+        push_u32_le_vec(self.archive, 67324752u32)
+        push_u16_le_vec(self.archive, 20u16)
+        push_u16_le_vec(self.archive, 0u16)
+        push_u16_le_vec(self.archive, method)
+        push_u16_le_vec(self.archive, 0u16)
+        push_u16_le_vec(self.archive, 0u16)
+        push_u32_le_vec(self.archive, crc)
+        push_u32_le_vec(self.archive, payload.length as u32)
+        push_u32_le_vec(self.archive, data.length as u32)
+        push_u16_le_vec(self.archive, ns.length as u16)
+        push_u16_le_vec(self.archive, 0u16)
+        usize i = 0usize
+        while(i < ns.length):
+            self.archive.push(ns[i])
+            i += 1usize
+        i = 0usize
+        while(i < payload.length):
+            self.archive.push(payload[i])
+            i += 1usize
+        usize noff = self.names.len
+        i = 0usize
+        while(i < ns.length):
+            self.names.push(ns[i])
+            i += 1usize
+        self.entries.push(ZipEntryMeta(
+            name_off: noff, name_len: ns.length, crc: crc,
+            comp_size: payload.length as u32, uncomp_size: data.length as u32,
+            local_off: local_off, method: method
+        ))
+        return Result::[(), CompressError].Ok(())
+
+    pub fn Vec[u8] finish(inout self):
+        u32 cd_off = self.archive.len as u32
+        usize i = 0usize
+        while(i < self.entries.len):
+            match(self.entries.get(i)):
+                case Option.Some(e):
+                    // Central directory header signature: 0x02014b50
+                    push_u32_le_vec(self.archive, 33639248u32)
+                    push_u16_le_vec(self.archive, 20u16)
+                    push_u16_le_vec(self.archive, 20u16)
+                    push_u16_le_vec(self.archive, 0u16)
+                    push_u16_le_vec(self.archive, e.method)
+                    push_u16_le_vec(self.archive, 0u16)
+                    push_u16_le_vec(self.archive, 0u16)
+                    push_u32_le_vec(self.archive, e.crc)
+                    push_u32_le_vec(self.archive, e.comp_size)
+                    push_u32_le_vec(self.archive, e.uncomp_size)
+                    push_u16_le_vec(self.archive, e.name_len as u16)
+                    push_u16_le_vec(self.archive, 0u16)
+                    push_u16_le_vec(self.archive, 0u16)
+                    push_u16_le_vec(self.archive, 0u16)
+                    push_u16_le_vec(self.archive, 0u16)
+                    push_u32_le_vec(self.archive, 0u32)
+                    push_u32_le_vec(self.archive, e.local_off)
+                    usize j = 0usize
+                    while(j < e.name_len):
+                        unsafe:
+                            self.archive.push(*(self.names.ptr.add(e.name_off + j)))
+                        j += 1usize
+                case Option.None:
+                    break
+            i += 1usize
+        u32 cd_size = (self.archive.len as u32) - cd_off
+        // End of central directory signature: 0x06054b50
+        push_u32_le_vec(self.archive, 101010256u32)
+        push_u16_le_vec(self.archive, 0u16)
+        push_u16_le_vec(self.archive, 0u16)
+        push_u16_le_vec(self.archive, self.entries.len as u16)
+        push_u16_le_vec(self.archive, self.entries.len as u16)
+        push_u32_le_vec(self.archive, cd_size)
+        push_u32_le_vec(self.archive, cd_off)
+        push_u16_le_vec(self.archive, 0u16)
+        Vec[u8] out = Vec::[u8].with_capacity(self.archive.len)
+        usize k = 0usize
+        while(k < self.archive.len):
+            unsafe:
+                out.push(*(self.archive.ptr.add(k)))
+            k += 1usize
+        self.archive.clear()
+        return move out
+
+pub struct ZipEntryInfo:
+    pub str name
+    pub u32 comp_size
+    pub u32 uncomp_size
+    pub u32 crc
+
+// Safe bounded extraction of all entries into `dest_dir`.
+// Rejects traversal (`..`), absolute paths, backslashes, CRC mismatches, and bombs.
+pub fn Result[usize, CompressError] zip_extract_safe(Slice[u8] zip_data, str dest_dir, usize max_entry_bytes):
+    usize off = 0usize
+    usize extracted = 0usize
+    while(off + 30usize <= zip_data.length):
+        u32 sig = read_u32_le_s(zip_data, off)
+        if(sig == 33639248u32 or sig == 101010256u32):
+            break
+        if(sig != 67324752u32):
+            return Result::[usize, CompressError].Err(CompressError.CorruptData)
+        u16 method = read_u16_le_s(zip_data, off + 8usize)
+        u32 expected_crc = read_u32_le_s(zip_data, off + 14usize)
+        u32 comp_size = read_u32_le_s(zip_data, off + 18usize)
+        u32 uncomp_size = read_u32_le_s(zip_data, off + 22usize)
+        u16 name_len = read_u16_le_s(zip_data, off + 26usize)
+        u16 extra_len = read_u16_le_s(zip_data, off + 28usize)
+        if((uncomp_size as usize) > max_entry_bytes):
+            return Result::[usize, CompressError].Err(CompressError.OutputLimitExceeded)
+        usize hdr_end = off + 30usize + (name_len as usize) + (extra_len as usize)
+        if(hdr_end > zip_data.length or hdr_end + (comp_size as usize) > zip_data.length):
+            return Result::[usize, CompressError].Err(CompressError.CorruptData)
+        str name = ""
+        unsafe:
+            Slice[u8] ns = slice_from_raw_parts::[u8](zip_data.as_ptr().add(off + 30usize), name_len as usize)
+            if(not is_valid_utf8(ns)):
+                return Result::[usize, CompressError].Err(CompressError.UnsafePath)
+            name = str_from_raw_utf8(ns.as_ptr(), ns.length)
+        if(not is_safe_relative(name)):
+            return Result::[usize, CompressError].Err(CompressError.UnsafePath)
+        str out_path = join(dest_dir, name)
+        str out_parent = parent(out_path)
+        if(out_parent.len() > 0usize):
+            match(create_dir_all(out_parent)):
+                case Result.Err(_):
+                    return Result::[usize, CompressError].Err(CompressError.IoFailed)
+                case Result.Ok(_):
+                    usize _ok = 0usize
+        Vec[u8] content = Vec::[u8].new()
+        unsafe:
+            Slice[u8] comp_slice = slice_from_raw_parts::[u8](zip_data.as_ptr().add(hdr_end), comp_size as usize)
+            if(method == 0u16):
+                if(comp_slice.length > max_entry_bytes):
+                    return Result::[usize, CompressError].Err(CompressError.OutputLimitExceeded)
+                usize i = 0usize
+                while(i < comp_slice.length):
+                    content.push(comp_slice[i])
+                    i += 1usize
+            elif(method == 8u16):
+                content = try deflate_decompress(comp_slice, max_entry_bytes)
+            else:
+                return Result::[usize, CompressError].Err(CompressError.CorruptData)
+        u32 actual_crc = crc32(content.as_slice())
+        if(actual_crc != expected_crc):
+            return Result::[usize, CompressError].Err(CompressError.CorruptData)
+        match(write_bytes(out_path, content.as_slice())):
+            case Result.Err(_):
+                return Result::[usize, CompressError].Err(CompressError.IoFailed)
+            case Result.Ok(_):
+                usize _ok = 0usize
+        extracted += 1usize
+        off = hdr_end + (comp_size as usize)
+    return Result::[usize, CompressError].Ok(extracted)

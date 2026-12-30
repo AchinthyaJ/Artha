@@ -1,0 +1,289 @@
+// Cross-platform path manipulation and safe confined-path resolution.
+// NOTE: Lexical normalization (`normalize`) is NEVER a security boundary against
+// symlinks or traversal. Always use `resolve_confined` for untrusted paths.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.sys
+
+pub const u8 SEP = 47u8 // '/' on POSIX
+
+pub enum PathError:
+    InvalidPath
+    NotFound
+    EscapesBase
+    BufferTooSmall
+    IoFailed
+
+pub fn str path_error_message(PathError e):
+    match(e):
+        case PathError.InvalidPath:
+            return "invalid path (empty or contains NUL byte)"
+        case PathError.NotFound:
+            return "path does not exist"
+        case PathError.EscapesBase:
+            return "resolved path escapes allowed base directory"
+        case PathError.BufferTooSmall:
+            return "path exceeds internal buffer capacity"
+        case PathError.IoFailed:
+            return "filesystem path resolution failed"
+    return "path error"
+
+pub fn bool is_sep(u8 b):
+    return b == 47u8
+
+pub fn bool is_absolute(str p):
+    Slice[u8] bs = p.as_slice()
+    return bs.length > 0usize and is_sep(bs[0usize])
+
+pub fn bool is_relative(str p):
+    return not is_absolute(p)
+
+pub fn bool has_nul(Slice[u8] bs):
+    usize i = 0usize
+    while(i < bs.length):
+        if(bs[i] == 0u8):
+            return true
+        i += 1usize
+    return false
+
+pub fn str join(str base, str child):
+    if(is_absolute(child)):
+        return clone_str(child)
+    Slice[u8] a = base.as_slice()
+    Slice[u8] b = child.as_slice()
+    if(a.length == 0usize):
+        return clone_str(child)
+    if(b.length == 0usize):
+        return clone_str(base)
+    StringBuilder sb = StringBuilder.with_capacity(a.length + b.length + 1usize)
+    sb.push_bytes(a)
+    if(not is_sep(a[a.length - 1usize])):
+        sb.push_byte(SEP)
+    sb.push_bytes(b)
+    return sb.to_str()
+
+// Lexical normalization: collapses `.`, `..`, and duplicate separators.
+// WARNING: NOT a security boundary against symlinks; use `resolve_confined`.
+pub fn str normalize(str p):
+    Slice[u8] bs = p.as_slice()
+    if(bs.length == 0usize):
+        return "."
+    bool abs = is_sep(bs[0usize])
+    Vec[StrSpan] parts = Vec::[StrSpan].new()
+    usize i = 0usize
+    while(i < bs.length):
+        while(i < bs.length and is_sep(bs[i])):
+            i += 1usize
+        if(i >= bs.length):
+            break
+        usize start = i
+        while(i < bs.length and not is_sep(bs[i])):
+            i += 1usize
+        usize end = i
+        usize seg_len = end - start
+        if(seg_len == 1usize and bs[start] == 46u8):
+            continue
+        if(seg_len == 2usize and bs[start] == 46u8 and bs[start + 1usize] == 46u8):
+            if(parts.len > 0usize):
+                match(parts.last()):
+                    case Option.Some(last):
+                        bool last_is_dd = (last.end - last.start == 2usize) and bs[last.start] == 46u8 and bs[last.start + 1usize] == 46u8
+                        if(not last_is_dd):
+                            parts.pop()
+                        elif(not abs):
+                            parts.push(StrSpan(start: start, end: end))
+                    case Option.None:
+                        if(not abs):
+                            parts.push(StrSpan(start: start, end: end))
+            elif(not abs):
+                parts.push(StrSpan(start: start, end: end))
+        else:
+            parts.push(StrSpan(start: start, end: end))
+    if(parts.len == 0usize):
+        if(abs):
+            return "/"
+        return "."
+    StringBuilder sb = StringBuilder.with_capacity(bs.length + 1usize)
+    if(abs):
+        sb.push_byte(SEP)
+    usize k = 0usize
+    while(k < parts.len):
+        if(k > 0usize):
+            sb.push_byte(SEP)
+        match(parts.get(k)):
+            case Option.Some(sp):
+                usize j = sp.start
+                while(j < sp.end):
+                    sb.push_byte(bs[j])
+                    j += 1usize
+            case Option.None:
+                break
+        k += 1usize
+    return sb.to_str()
+
+// Checks whether a relative path stays free of `..`, leading `/`, backslashes, and NUL bytes.
+// Useful as a pre-check for archive entries (ZIP/tar) before filesystem access.
+pub fn bool is_safe_relative(str p):
+    Slice[u8] bs = p.as_slice()
+    if(bs.length == 0usize):
+        return false
+    if(is_sep(bs[0usize]) or bs[0usize] == 92u8):
+        return false
+    if(has_nul(bs)):
+        return false
+    // Reject Windows drive prefix like "C:"
+    if(bs.length >= 2usize and bs[1usize] == 58u8):
+        return false
+    usize i = 0usize
+    while(i < bs.length):
+        if(bs[i] == 92u8):
+            return false
+        usize start = i
+        while(i < bs.length and not is_sep(bs[i])):
+            if(bs[i] == 92u8):
+                return false
+            i += 1usize
+        usize seg_len = i - start
+        if(seg_len == 2usize and bs[start] == 46u8 and bs[start + 1usize] == 46u8):
+            return false
+        while(i < bs.length and is_sep(bs[i])):
+            i += 1usize
+    return true
+
+pub fn str parent(str p):
+    Slice[u8] bs = p.as_slice()
+    usize end = bs.length
+    while(end > 1usize and is_sep(bs[end - 1usize])):
+        end -= 1usize
+    if(end == 0usize):
+        return ""
+    if(end == 1usize and is_sep(bs[0usize])):
+        return "/"
+    usize i = end
+    while(i > 0usize):
+        i -= 1usize
+        if(is_sep(bs[i])):
+            if(i == 0usize):
+                return "/"
+            unsafe:
+                return str_from_raw_utf8(bs.as_ptr(), i)
+    return ""
+
+pub fn str file_name(str p):
+    Slice[u8] bs = p.as_slice()
+    usize end = bs.length
+    while(end > 0usize and is_sep(bs[end - 1usize])):
+        end -= 1usize
+    if(end == 0usize):
+        return ""
+    usize i = end
+    while(i > 0usize):
+        i -= 1usize
+        if(is_sep(bs[i])):
+            unsafe:
+                return str_from_raw_utf8(bs.as_ptr().add(i + 1usize), end - (i + 1usize))
+    unsafe:
+        return str_from_raw_utf8(bs.as_ptr(), end)
+
+pub fn str extension(str p):
+    str name = file_name(p)
+    Slice[u8] bs = name.as_slice()
+    if(bs.length <= 1usize):
+        return ""
+    usize i = bs.length
+    while(i > 0usize):
+        i -= 1usize
+        if(bs[i] == 46u8):
+            if(i == 0usize):
+                return "" // leading dot like ".gitignore"
+            unsafe:
+                return str_from_raw_utf8(bs.as_ptr().add(i + 1usize), bs.length - (i + 1usize))
+    return ""
+
+pub fn str file_stem(str p):
+    str name = file_name(p)
+    Slice[u8] bs = name.as_slice()
+    if(bs.length == 0usize):
+        return ""
+    usize i = bs.length
+    while(i > 0usize):
+        i -= 1usize
+        if(bs[i] == 46u8):
+            if(i == 0usize):
+                return move name
+            unsafe:
+                return str_from_raw_utf8(bs.as_ptr(), i)
+    return move name
+
+pub fn str with_extension(str p, str ext):
+    str dir = parent(p)
+    str stem = file_stem(p)
+    StringBuilder sb = StringBuilder.new()
+    if(dir.len() > 0usize):
+        sb.push_str(dir)
+        if(not (dir == "/")):
+            sb.push_byte(SEP)
+    sb.push_str(stem)
+    if(ext.len() > 0usize):
+        sb.push_byte(46u8)
+        sb.push_str(ext)
+    return sb.to_str()
+
+// OS-level canonicalization (resolves symlinks, `.`, `..`, relative paths).
+pub fn Result[str, PathError] canonicalize(str p):
+    Slice[u8] bs = p.as_slice()
+    if(bs.length == 0usize or has_nul(bs)):
+        return Result::[str, PathError].Err(PathError.InvalidPath)
+    u8[4096] buf = [0u8; 4096]
+    usize olen = 0usize
+    unsafe:
+        i32 rc = artha_fs_realpath(bs.as_ptr(), bs.length, buf.as_mut_ptr(), 4096usize, addr_of_mut(olen))
+        if(rc == SYS_ERR_NOT_FOUND):
+            return Result::[str, PathError].Err(PathError.NotFound)
+        if(rc == SYS_ERR_TOO_LARGE):
+            return Result::[str, PathError].Err(PathError.BufferTooSmall)
+        if(rc != SYS_OK):
+            return Result::[str, PathError].Err(PathError.IoFailed)
+        return Result::[str, PathError].Ok(str_from_raw_utf8(buf.as_ptr(), olen))
+
+// Resolves `user_path` strictly inside `base_dir` using OS canonicalization.
+// Rejects symlinks or `..` segments that escape `base_dir`.
+pub fn Result[str, PathError] resolve_confined(str base_dir, str user_path):
+    if(not is_safe_relative(user_path)):
+        return Result::[str, PathError].Err(PathError.EscapesBase)
+    str base_c = try canonicalize(base_dir)
+    str combined = join(base_c, user_path)
+    str target_c = try canonicalize(combined)
+    Slice[u8] b = base_c.as_slice()
+    Slice[u8] t = target_c.as_slice()
+    if(t.length == b.length and target_c == base_c):
+        return Result::[str, PathError].Ok(move target_c)
+    if(t.length <= b.length):
+        return Result::[str, PathError].Err(PathError.EscapesBase)
+    usize i = 0usize
+    while(i < b.length):
+        if(t[i] != b[i]):
+            return Result::[str, PathError].Err(PathError.EscapesBase)
+        i += 1usize
+    if(b.length > 0usize and b[b.length - 1usize] != SEP and t[b.length] != SEP):
+        return Result::[str, PathError].Err(PathError.EscapesBase)
+    return Result::[str, PathError].Ok(move target_c)
+
+// Byte-slice helpers for non-UTF-8 filesystem names.
+pub fn Slice[u8] file_name_bytes(Slice[u8] bs):
+    usize end = bs.length
+    while(end > 0usize and is_sep(bs[end - 1usize])):
+        end -= 1usize
+    if(end == 0usize):
+        unsafe:
+            return slice_from_raw_parts::[u8](bs.as_ptr(), 0usize)
+    usize i = end
+    while(i > 0usize):
+        i -= 1usize
+        if(is_sep(bs[i])):
+            unsafe:
+                return slice_from_raw_parts::[u8](bs.as_ptr().add(i + 1usize), end - (i + 1usize))
+    unsafe:
+        return slice_from_raw_parts::[u8](bs.as_ptr(), end)

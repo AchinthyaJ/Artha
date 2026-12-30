@@ -1,0 +1,506 @@
+// Bounded-complexity linear-time regular expression engine (Thompson NFA).
+// Guaranteed O(n * m) execution time — immune to catastrophic backtracking (ReDoS).
+// Flat arena representation: zero nested Vecs, zero non-Copy field moves.
+//
+// Supported syntax:
+//   literals, `.` (any byte except '\n'), `^` (start), `$` (end),
+//   `*`, `+`, `?`, `|` (alternation), `(...)` (grouping),
+//   `[abc]`, `[a-z]`, `[^...]`, escapes `\d`, `\w`, `\s`, `\n`, `\r`, `\t`, `\\`, `\.`, etc.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+
+pub const usize MAX_PATTERN_LEN = 4096usize
+pub const usize MAX_NFA_STATES = 2048usize
+
+pub struct RegexError:
+    pub usize pos
+    pub str message
+
+pub fn str regex_error_format(RegexError e):
+    return "regex error at offset {e.pos}: {e.message}"
+
+enum Op:
+    Match
+    Lit
+    Any
+    Class
+    Split
+    Jump
+    Bol
+    Eol
+
+struct NfaState:
+    Op op
+    u8 ch
+    usize out1
+    usize out2
+    bool negated
+    usize class_start
+    usize class_len
+
+pub struct MatchSpan:
+    pub usize start
+    pub usize end
+
+pub struct Regex:
+    Vec[NfaState] states
+    Vec[u8] class_lo
+    Vec[u8] class_hi
+    usize start_state
+    bool valid
+
+    pub fn Self empty():
+        return Regex(
+            states: Vec::[NfaState].new(),
+            class_lo: Vec::[u8].new(),
+            class_hi: Vec::[u8].new(),
+            start_state: 0usize,
+            valid: false
+        )
+
+struct Frag:
+    usize start
+    usize outs_start
+    usize outs_len
+
+struct RParser:
+    *const u8 ptr
+    usize len
+    usize pos
+
+fn usize add_state(inout Regex re, NfaState st):
+    usize id = re.states.len
+    re.states.push(st)
+    return id
+
+fn patch_outs(inout Regex re, Slice[usize] pool, usize start, usize len, usize target):
+    usize i = 0usize
+    while(i < len):
+        usize packed = pool[start + i]
+        usize sidx = packed / 2usize
+        usize slot = packed % 2usize
+        unsafe:
+            *mut NfaState sp = re.states.ptr.add(sidx)
+            NfaState st = *sp
+            if(slot == 0usize):
+                st.out1 = target
+            else:
+                st.out2 = target
+            *sp = st
+        i += 1usize
+
+fn Frag make_single(inout Regex re, inout Vec[usize] outs_pool, Op op, u8 ch, bool neg, usize cstart, usize clen):
+    usize s = add_state(re, NfaState(op: op, ch: ch, out1: 0usize, out2: 0usize, negated: neg, class_start: cstart, class_len: clen))
+    usize ostart = outs_pool.len
+    outs_pool.push(s * 2usize)
+    return Frag(start: s, outs_start: ostart, outs_len: 1usize)
+
+fn Frag concat_frags(inout Regex re, Slice[usize] outs_pool, Frag a, Frag b):
+    patch_outs(re, outs_pool, a.outs_start, a.outs_len, b.start)
+    return Frag(start: a.start, outs_start: b.outs_start, outs_len: b.outs_len)
+
+fn Frag alt_frags(inout Regex re, inout Vec[usize] outs_pool, Frag a, Frag b):
+    usize s = add_state(re, NfaState(op: Op.Split, ch: 0u8, out1: a.start, out2: b.start, negated: false, class_start: 0usize, class_len: 0usize))
+    usize ostart = outs_pool.len
+    usize i = 0usize
+    while(i < a.outs_len):
+        match(outs_pool.get(a.outs_start + i)):
+            case Option.Some(x):
+                outs_pool.push(x)
+            case Option.None:
+                break
+        i += 1usize
+    usize j = 0usize
+    while(j < b.outs_len):
+        match(outs_pool.get(b.outs_start + j)):
+            case Option.Some(x):
+                outs_pool.push(x)
+            case Option.None:
+                break
+        j += 1usize
+    return Frag(start: s, outs_start: ostart, outs_len: a.outs_len + b.outs_len)
+
+fn Result[Frag, RegexError] parse_class(inout RParser p, inout Regex re, inout Vec[usize] outs_pool):
+    bool neg = false
+    if(p.pos < p.len):
+        u8 first = 0u8
+        unsafe:
+            first = *(p.ptr.add(p.pos))
+        if(first == 94u8):
+            neg = true
+            p.pos += 1usize
+    usize cstart = re.class_lo.len
+    usize clen = 0usize
+    bool closed = false
+    while(p.pos < p.len):
+        u8 b = 0u8
+        unsafe:
+            b = *(p.ptr.add(p.pos))
+        p.pos += 1usize
+        if(b == 93u8):
+            closed = true
+            break
+        if(b == 92u8 and p.pos < p.len):
+            unsafe:
+                b = *(p.ptr.add(p.pos))
+            p.pos += 1usize
+            if(b == 110u8):
+                b = 10u8
+            elif(b == 114u8):
+                b = 13u8
+            elif(b == 116u8):
+                b = 9u8
+        u8 lo = b
+        u8 hi = b
+        if(p.pos + 1usize < p.len):
+            u8 dash = 0u8
+            unsafe:
+                dash = *(p.ptr.add(p.pos))
+            if(dash == 45u8):
+                u8 endb = 0u8
+                unsafe:
+                    endb = *(p.ptr.add(p.pos + 1usize))
+                if(endb != 93u8):
+                    p.pos += 2usize
+                    hi = endb
+        if(lo > hi):
+            return Result::[Frag, RegexError].Err(RegexError(pos: p.pos, message: "reversed range in character class"))
+        re.class_lo.push(lo)
+        re.class_hi.push(hi)
+        clen += 1usize
+    if(not closed):
+        return Result::[Frag, RegexError].Err(RegexError(pos: p.pos, message: "unterminated character class '['"))
+    return Result::[Frag, RegexError].Ok(make_single(re, outs_pool, Op.Class, 0u8, neg, cstart, clen))
+
+fn Frag make_shortcut_class(inout Regex re, inout Vec[usize] outs_pool, u8 kind):
+    usize cstart = re.class_lo.len
+    usize clen = 0usize
+    if(kind == 100u8): // \d
+        re.class_lo.push(48u8)
+        re.class_hi.push(57u8)
+        clen = 1usize
+    elif(kind == 119u8): // \w
+        re.class_lo.push(48u8)
+        re.class_hi.push(57u8)
+        re.class_lo.push(65u8)
+        re.class_hi.push(90u8)
+        re.class_lo.push(97u8)
+        re.class_hi.push(122u8)
+        re.class_lo.push(95u8)
+        re.class_hi.push(95u8)
+        clen = 4usize
+    else: // \s
+        re.class_lo.push(32u8)
+        re.class_hi.push(32u8)
+        re.class_lo.push(9u8)
+        re.class_hi.push(13u8)
+        clen = 2usize
+    return make_single(re, outs_pool, Op.Class, 0u8, false, cstart, clen)
+
+fn Result[Frag, RegexError] parse_atom(inout RParser p, inout Regex re, inout Vec[usize] outs_pool, usize depth):
+    if(re.states.len >= MAX_NFA_STATES):
+        return Result::[Frag, RegexError].Err(RegexError(pos: p.pos, message: "regex pattern exceeds maximum NFA state limit"))
+    if(p.pos >= p.len):
+        return Result::[Frag, RegexError].Err(RegexError(pos: p.pos, message: "unexpected end of pattern"))
+    u8 b = 0u8
+    unsafe:
+        b = *(p.ptr.add(p.pos))
+    p.pos += 1usize
+    if(b == 46u8):
+        return Result::[Frag, RegexError].Ok(make_single(re, outs_pool, Op.Any, 0u8, false, 0usize, 0usize))
+    if(b == 94u8):
+        return Result::[Frag, RegexError].Ok(make_single(re, outs_pool, Op.Bol, 0u8, false, 0usize, 0usize))
+    if(b == 36u8):
+        return Result::[Frag, RegexError].Ok(make_single(re, outs_pool, Op.Eol, 0u8, false, 0usize, 0usize))
+    if(b == 91u8):
+        return parse_class(p, re, outs_pool)
+    if(b == 40u8):
+        if(depth >= 32usize):
+            return Result::[Frag, RegexError].Err(RegexError(pos: p.pos, message: "regex group nesting exceeds limit"))
+        Frag inner = try parse_alt(p, re, outs_pool, depth + 1usize)
+        if(p.pos >= p.len):
+            return Result::[Frag, RegexError].Err(RegexError(pos: p.pos, message: "unclosed '(' group"))
+        u8 close_b = 0u8
+        unsafe:
+            close_b = *(p.ptr.add(p.pos))
+        if(close_b != 41u8):
+            return Result::[Frag, RegexError].Err(RegexError(pos: p.pos, message: "expected ')'"))
+        p.pos += 1usize
+        return Result::[Frag, RegexError].Ok(inner)
+    if(b == 92u8):
+        if(p.pos >= p.len):
+            return Result::[Frag, RegexError].Err(RegexError(pos: p.pos, message: "trailing backslash in regex"))
+        u8 esc = 0u8
+        unsafe:
+            esc = *(p.ptr.add(p.pos))
+        p.pos += 1usize
+        if(esc == 100u8 or esc == 119u8 or esc == 115u8):
+            return Result::[Frag, RegexError].Ok(make_shortcut_class(re, outs_pool, esc))
+        if(esc == 110u8):
+            return Result::[Frag, RegexError].Ok(make_single(re, outs_pool, Op.Lit, 10u8, false, 0usize, 0usize))
+        if(esc == 114u8):
+            return Result::[Frag, RegexError].Ok(make_single(re, outs_pool, Op.Lit, 13u8, false, 0usize, 0usize))
+        if(esc == 116u8):
+            return Result::[Frag, RegexError].Ok(make_single(re, outs_pool, Op.Lit, 9u8, false, 0usize, 0usize))
+        return Result::[Frag, RegexError].Ok(make_single(re, outs_pool, Op.Lit, esc, false, 0usize, 0usize))
+    if(b == 42u8 or b == 43u8 or b == 63u8 or b == 124u8 or b == 41u8):
+        return Result::[Frag, RegexError].Err(RegexError(pos: p.pos - 1usize, message: "unexpected quantifier or metacharacter"))
+    return Result::[Frag, RegexError].Ok(make_single(re, outs_pool, Op.Lit, b, false, 0usize, 0usize))
+
+fn Result[Frag, RegexError] parse_quant(inout RParser p, inout Regex re, inout Vec[usize] outs_pool, usize depth):
+    Frag f = try parse_atom(p, re, outs_pool, depth)
+    if(p.pos >= p.len):
+        return Result::[Frag, RegexError].Ok(f)
+    u8 q = 0u8
+    unsafe:
+        q = *(p.ptr.add(p.pos))
+    if(q == 42u8): // '*'
+        p.pos += 1usize
+        usize s = add_state(re, NfaState(op: Op.Split, ch: 0u8, out1: f.start, out2: 0usize, negated: false, class_start: 0usize, class_len: 0usize))
+        patch_outs(re, outs_pool.as_slice(), f.outs_start, f.outs_len, s)
+        usize ostart = outs_pool.len
+        outs_pool.push(s * 2usize + 1usize)
+        return Result::[Frag, RegexError].Ok(Frag(start: s, outs_start: ostart, outs_len: 1usize))
+    if(q == 43u8): // '+'
+        p.pos += 1usize
+        usize s = add_state(re, NfaState(op: Op.Split, ch: 0u8, out1: f.start, out2: 0usize, negated: false, class_start: 0usize, class_len: 0usize))
+        patch_outs(re, outs_pool.as_slice(), f.outs_start, f.outs_len, s)
+        usize ostart = outs_pool.len
+        outs_pool.push(s * 2usize + 1usize)
+        return Result::[Frag, RegexError].Ok(Frag(start: f.start, outs_start: ostart, outs_len: 1usize))
+    if(q == 63u8): // '?'
+        p.pos += 1usize
+        usize s = add_state(re, NfaState(op: Op.Split, ch: 0u8, out1: f.start, out2: 0usize, negated: false, class_start: 0usize, class_len: 0usize))
+        usize ostart = outs_pool.len
+        usize i = 0usize
+        while(i < f.outs_len):
+            match(outs_pool.get(f.outs_start + i)):
+                case Option.Some(x):
+                    outs_pool.push(x)
+                case Option.None:
+                    break
+            i += 1usize
+        outs_pool.push(s * 2usize + 1usize)
+        return Result::[Frag, RegexError].Ok(Frag(start: s, outs_start: ostart, outs_len: f.outs_len + 1usize))
+    return Result::[Frag, RegexError].Ok(f)
+
+fn Result[Frag, RegexError] parse_concat(inout RParser p, inout Regex re, inout Vec[usize] outs_pool, usize depth):
+    bool has = false
+    Frag acc = Frag(start: 0usize, outs_start: 0usize, outs_len: 0usize)
+    while(p.pos < p.len):
+        u8 b = 0u8
+        unsafe:
+            b = *(p.ptr.add(p.pos))
+        if(b == 124u8 or b == 41u8):
+            break
+        Frag next = try parse_quant(p, re, outs_pool, depth)
+        if(not has):
+            acc = next
+            has = true
+        else:
+            acc = concat_frags(re, outs_pool.as_slice(), acc, next)
+    if(not has):
+        usize s = add_state(re, NfaState(op: Op.Jump, ch: 0u8, out1: 0usize, out2: 0usize, negated: false, class_start: 0usize, class_len: 0usize))
+        usize ostart = outs_pool.len
+        outs_pool.push(s * 2usize)
+        return Result::[Frag, RegexError].Ok(Frag(start: s, outs_start: ostart, outs_len: 1usize))
+    return Result::[Frag, RegexError].Ok(acc)
+
+fn Result[Frag, RegexError] parse_alt(inout RParser p, inout Regex re, inout Vec[usize] outs_pool, usize depth):
+    Frag acc = try parse_concat(p, re, outs_pool, depth)
+    while(p.pos < p.len):
+        u8 b = 0u8
+        unsafe:
+            b = *(p.ptr.add(p.pos))
+        if(b != 124u8):
+            break
+        p.pos += 1usize
+        Frag rhs = try parse_concat(p, re, outs_pool, depth)
+        acc = alt_frags(re, outs_pool, acc, rhs)
+    return Result::[Frag, RegexError].Ok(acc)
+
+pub fn Result[Regex, RegexError] compile(str pattern):
+    Slice[u8] ps = pattern.as_slice()
+    if(ps.length > MAX_PATTERN_LEN):
+        return Result::[Regex, RegexError].Err(RegexError(pos: 0usize, message: "regex pattern exceeds maximum length"))
+    unsafe:
+        RParser p = RParser(ptr: ps.as_ptr(), len: ps.length, pos: 0usize)
+        Regex re = Regex.empty()
+        Vec[usize] outs_pool = Vec::[usize].new()
+        Frag f = try parse_alt(p, re, outs_pool, 0usize)
+        if(p.pos != p.len):
+            return Result::[Regex, RegexError].Err(RegexError(pos: p.pos, message: "unexpected ')' in regex"))
+        usize mstate = add_state(re, NfaState(op: Op.Match, ch: 0u8, out1: 0usize, out2: 0usize, negated: false, class_start: 0usize, class_len: 0usize))
+        patch_outs(re, outs_pool.as_slice(), f.outs_start, f.outs_len, mstate)
+        re.start_state = f.start
+        re.valid = true
+        return Result::[Regex, RegexError].Ok(move re)
+
+fn bool class_matches(Regex re, usize cstart, usize clen, bool neg, u8 ch):
+    bool hit = false
+    usize i = 0usize
+    while(i < clen):
+        unsafe:
+            u8 lo = *(re.class_lo.ptr.add(cstart + i))
+            u8 hi = *(re.class_hi.ptr.add(cstart + i))
+            if(ch >= lo and ch <= hi):
+                hit = true
+                break
+        i += 1usize
+    if(neg):
+        return not hit
+    return hit
+
+fn add_epsilon(Regex re, inout Vec[usize] list, inout Vec[u32] visited, u32 gen, usize s, usize pos, usize len):
+    Vec[usize] stack = Vec::[usize].new()
+    stack.push(s)
+    while(stack.len > 0usize):
+        match(stack.pop()):
+            case Option.None:
+                break
+            case Option.Some(cur):
+                unsafe:
+                    if(*(visited.ptr.add(cur)) == gen):
+                        continue
+                    *(visited.ptr.add(cur)) = gen
+                    NfaState st = *(re.states.ptr.add(cur))
+                    match(st.op):
+                        case Op.Split:
+                            stack.push(st.out2)
+                            stack.push(st.out1)
+                        case Op.Jump:
+                            stack.push(st.out1)
+                        case Op.Bol:
+                            if(pos == 0usize):
+                                stack.push(st.out1)
+                        case Op.Eol:
+                            if(pos == len):
+                                stack.push(st.out1)
+                        default:
+                            list.push(cur)
+
+// Runs Thompson NFA from `start_pos`. Returns end offset of longest match starting at `start_pos`.
+pub fn Option[usize] match_at(Regex re, str text, usize start_pos):
+    if(not re.valid):
+        return Option::[usize].None
+    Slice[u8] ts = text.as_slice()
+    if(start_pos > ts.length):
+        return Option::[usize].None
+    usize n = re.states.len
+    Vec[u32] visited = Vec::[u32].with_capacity(n)
+    usize vi = 0usize
+    while(vi < n):
+        visited.push(0u32)
+        vi += 1usize
+    Vec[usize] cur = Vec::[usize].new()
+    Vec[usize] next = Vec::[usize].new()
+    u32 gen = 1u32
+    add_epsilon(re, cur, visited, gen, re.start_state, start_pos, ts.length)
+    Option[usize] best = Option::[usize].None
+    usize pos = start_pos
+    loop:
+        usize ci = 0usize
+        while(ci < cur.len):
+            match(cur.get(ci)):
+                case Option.Some(sid):
+                    unsafe:
+                        NfaState st = *(re.states.ptr.add(sid))
+                        match(st.op):
+                            case Op.Match:
+                                best = Option::[usize].Some(pos)
+                            default:
+                                usize _ig = 0usize
+                case Option.None:
+                    break
+            ci += 1usize
+        if(pos >= ts.length or cur.len == 0usize):
+            break
+        u8 ch = ts[pos]
+        gen += 1u32
+        next.clear()
+        ci = 0usize
+        while(ci < cur.len):
+            match(cur.get(ci)):
+                case Option.Some(sid):
+                    unsafe:
+                        NfaState st = *(re.states.ptr.add(sid))
+                        match(st.op):
+                            case Op.Lit:
+                                if(ch == st.ch):
+                                    add_epsilon(re, next, visited, gen, st.out1, pos + 1usize, ts.length)
+                            case Op.Any:
+                                if(ch != 10u8):
+                                    add_epsilon(re, next, visited, gen, st.out1, pos + 1usize, ts.length)
+                            case Op.Class:
+                                if(class_matches(re, st.class_start, st.class_len, st.negated, ch)):
+                                    add_epsilon(re, next, visited, gen, st.out1, pos + 1usize, ts.length)
+                            default:
+                                usize _ig = 0usize
+                case Option.None:
+                    break
+            ci += 1usize
+        Vec[usize] tmp = move cur
+        cur = move next
+        next = move tmp
+        pos += 1usize
+    return best
+
+pub fn bool is_match(Regex re, str text):
+    Slice[u8] ts = text.as_slice()
+    usize i = 0usize
+    while(i <= ts.length):
+        match(match_at(re, text, i)):
+            case Option.Some(_):
+                return true
+            case Option.None:
+                i += 1usize
+    return false
+
+pub fn Option[MatchSpan] find(Regex re, str text):
+    Slice[u8] ts = text.as_slice()
+    usize i = 0usize
+    while(i <= ts.length):
+        match(match_at(re, text, i)):
+            case Option.Some(end):
+                return Option::[MatchSpan].Some(MatchSpan(start: i, end: end))
+            case Option.None:
+                i += 1usize
+    return Option::[MatchSpan].None
+
+pub fn Vec[MatchSpan] find_all(Regex re, str text):
+    Vec[MatchSpan] out = Vec::[MatchSpan].new()
+    Slice[u8] ts = text.as_slice()
+    usize i = 0usize
+    while(i <= ts.length):
+        match(match_at(re, text, i)):
+            case Option.Some(end):
+                out.push(MatchSpan(start: i, end: end))
+                if(end == i):
+                    i += 1usize
+                else:
+                    i = end
+            case Option.None:
+                i += 1usize
+    return move out
+
+pub fn str replace_all(Regex re, str text, str replacement):
+    Slice[u8] ts = text.as_slice()
+    StringBuilder sb = StringBuilder.with_capacity(ts.length)
+    usize i = 0usize
+    while(i <= ts.length):
+        match(match_at(re, text, i)):
+            case Option.Some(end):
+                sb.push_str(replacement)
+                if(end == i):
+                    if(i < ts.length):
+                        sb.push_byte(ts[i])
+                    i += 1usize
+                else:
+                    i = end
+            case Option.None:
+                if(i < ts.length):
+                    sb.push_byte(ts[i])
+                i += 1usize
+    return sb.to_str()

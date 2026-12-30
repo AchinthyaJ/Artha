@@ -1,0 +1,611 @@
+// Comprehensive UTF-8-aware string manipulation and StringBuilder.
+// Clearly distinguishes byte offsets from Unicode scalar (char) boundaries.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.parse
+
+pub enum Utf8Error:
+    InvalidUtf8
+    InvalidBoundary
+    OutOfBounds
+
+pub fn str utf8_error_message(Utf8Error e):
+    match(e):
+        case Utf8Error.InvalidUtf8:
+            return "byte sequence is not valid UTF-8"
+        case Utf8Error.InvalidBoundary:
+            return "byte offset does not fall on a UTF-8 character boundary"
+        case Utf8Error.OutOfBounds:
+            return "byte range is out of bounds"
+    return "utf8 error"
+
+// Strictly validates RFC 3629 UTF-8 bytes and returns an owned `str`.
+pub fn Result[str, Utf8Error] from_utf8(Slice[u8] bytes):
+    if(not is_valid_utf8(bytes)):
+        return Result::[str, Utf8Error].Err(Utf8Error.InvalidUtf8)
+    unsafe:
+        return Result::[str, Utf8Error].Ok(str_from_raw_utf8(bytes.as_ptr(), bytes.length))
+
+// Converts arbitrary bytes to valid UTF-8 `str`, replacing invalid runs with U+FFFD.
+pub fn str from_utf8_lossy(Slice[u8] bytes):
+    if(is_valid_utf8(bytes)):
+        unsafe:
+            return str_from_raw_utf8(bytes.as_ptr(), bytes.length)
+    StringBuilder sb = StringBuilder.with_capacity(bytes.length)
+    usize i = 0usize
+    while(i < bytes.length):
+        u8 b0 = bytes[i]
+        if(b0 < 128u8):
+            sb.push_byte(b0)
+            i += 1usize
+        elif(b0 >= 194u8 and b0 <= 223u8 and i + 1usize < bytes.length):
+            u8 b1 = bytes[i + 1usize]
+            if(b1 >= 128u8 and b1 <= 191u8):
+                sb.push_byte(b0)
+                sb.push_byte(b1)
+                i += 2usize
+            else:
+                sb.push_byte(239u8)
+                sb.push_byte(191u8)
+                sb.push_byte(189u8)
+                i += 1usize
+        elif(b0 >= 224u8 and b0 <= 239u8 and i + 2usize < bytes.length):
+            u8 b1 = bytes[i + 1usize]
+            u8 b2 = bytes[i + 2usize]
+            bool ok = b2 >= 128u8 and b2 <= 191u8
+            if(b0 == 224u8):
+                ok = ok and b1 >= 160u8 and b1 <= 191u8
+            elif(b0 == 237u8):
+                ok = ok and b1 >= 128u8 and b1 <= 159u8
+            else:
+                ok = ok and b1 >= 128u8 and b1 <= 191u8
+            if(ok):
+                sb.push_byte(b0)
+                sb.push_byte(b1)
+                sb.push_byte(b2)
+                i += 3usize
+            else:
+                sb.push_byte(239u8)
+                sb.push_byte(191u8)
+                sb.push_byte(189u8)
+                i += 1usize
+        elif(b0 >= 240u8 and b0 <= 244u8 and i + 3usize < bytes.length):
+            u8 b1 = bytes[i + 1usize]
+            u8 b2 = bytes[i + 2usize]
+            u8 b3 = bytes[i + 3usize]
+            bool ok = b2 >= 128u8 and b2 <= 191u8 and b3 >= 128u8 and b3 <= 191u8
+            if(b0 == 240u8):
+                ok = ok and b1 >= 144u8 and b1 <= 191u8
+            elif(b0 == 244u8):
+                ok = ok and b1 >= 128u8 and b1 <= 143u8
+            else:
+                ok = ok and b1 >= 128u8 and b1 <= 191u8
+            if(ok):
+                sb.push_byte(b0)
+                sb.push_byte(b1)
+                sb.push_byte(b2)
+                sb.push_byte(b3)
+                i += 4usize
+            else:
+                sb.push_byte(239u8)
+                sb.push_byte(191u8)
+                sb.push_byte(189u8)
+                i += 1usize
+        else:
+            sb.push_byte(239u8)
+            sb.push_byte(191u8)
+            sb.push_byte(189u8)
+            i += 1usize
+    return sb.to_str()
+
+// Checked, growable UTF-8 string builder backed by `Vec[u8]`.
+pub struct StringBuilder:
+    Vec[u8] buf
+
+    pub fn Self new():
+        return StringBuilder(buf: Vec::[u8].new())
+
+    pub fn Self with_capacity(usize cap):
+        return StringBuilder(buf: Vec::[u8].with_capacity(cap))
+
+    pub fn usize len(self):
+        return self.buf.len
+
+    pub fn usize capacity(self):
+        return self.buf.capacity()
+
+    pub fn bool is_empty(self):
+        return self.buf.len == 0usize
+
+    pub fn clear(inout self):
+        self.buf.clear()
+
+    pub fn reserve(inout self, usize additional):
+        self.buf.reserve(additional)
+
+    pub fn push_byte(inout self, u8 b):
+        self.buf.push(b)
+
+    pub fn push_bytes(inout self, Slice[u8] bs):
+        if(bs.length == 0usize):
+            return
+        self.buf.reserve(bs.length)
+        usize i = 0usize
+        while(i < bs.length):
+            self.buf.push(bs[i])
+            i += 1usize
+
+    pub fn push_str(inout self, str s):
+        self.push_bytes(s.as_slice())
+
+    pub fn push_line(inout self, str s):
+        self.push_str(s)
+        self.buf.push(10u8)
+
+    pub fn push_char(inout self, char c):
+        u32 cp = c as u32
+        if(cp <= 127u32):
+            self.buf.push(cp as u8)
+        elif(cp <= 2047u32):
+            self.buf.push((192u32 | (cp >> 6u32)) as u8)
+            self.buf.push((128u32 | (cp & 63u32)) as u8)
+        elif(cp <= 65535u32):
+            self.buf.push((224u32 | (cp >> 12u32)) as u8)
+            self.buf.push((128u32 | ((cp >> 6u32) & 63u32)) as u8)
+            self.buf.push((128u32 | (cp & 63u32)) as u8)
+        else:
+            self.buf.push((240u32 | (cp >> 18u32)) as u8)
+            self.buf.push((128u32 | ((cp >> 12u32) & 63u32)) as u8)
+            self.buf.push((128u32 | ((cp >> 6u32) & 63u32)) as u8)
+            self.buf.push((128u32 | (cp & 63u32)) as u8)
+
+    pub fn push_u64(inout self, u64 val):
+        u8[32] tmp = [0u8; 32]
+        int pos = 31
+        u64 v = val
+        if(v == 0u64):
+            self.buf.push(48u8)
+            return
+        while(v > 0u64):
+            tmp[pos] = ((v % 10u64) + 48u64) as u8
+            v = v / 10u64
+            pos -= 1
+        int i = pos + 1
+        while(i < 32):
+            self.buf.push(tmp[i])
+            i += 1
+
+    pub fn push_i64(inout self, i64 val):
+        if(val >= 0i64):
+            self.push_u64(val as u64)
+            return
+        self.buf.push(45u8)
+        self.push_u64(0u64.wrapping_sub(val as u64))
+
+    pub fn push_bool(inout self, bool b):
+        if(b):
+            self.push_str("true")
+        else:
+            self.push_str("false")
+
+    pub fn Slice[u8] as_bytes(self):
+        return self.buf.as_slice()
+
+    // Returns a valid UTF-8 string copy (validates if arbitrary bytes were pushed).
+    pub fn Result[str, Utf8Error] try_to_str(self):
+        return from_utf8(self.buf.as_slice())
+
+    pub fn str to_str(self):
+        Slice[u8] bs = self.buf.as_slice()
+        if(is_valid_utf8(bs)):
+            unsafe:
+                return str_from_raw_utf8(bs.as_ptr(), bs.length)
+        return from_utf8_lossy(bs)
+
+// ---- Byte-level and UTF-8 boundary inspection ----
+
+pub fn usize byte_len(str s):
+    return s.len()
+
+pub fn bool is_empty(str s):
+    return s.len() == 0usize
+
+pub fn bool is_char_boundary(str s, usize idx):
+    Slice[u8] bs = s.as_slice()
+    if(idx > bs.length):
+        return false
+    if(idx == 0usize or idx == bs.length):
+        return true
+    // Continuation bytes have top two bits 10xxxxxx (0x80..=0xBF).
+    u8 b = bs[idx]
+    return (b & 192u8) != 128u8
+
+pub fn usize char_count(str s):
+    Slice[u8] bs = s.as_slice()
+    usize count = 0usize
+    usize i = 0usize
+    while(i < bs.length):
+        if((bs[i] & 192u8) != 128u8):
+            count += 1usize
+        i += 1usize
+    return count
+
+// Decode the Unicode scalar value starting at byte offset `idx`.
+// Returns None if `idx` is out of bounds or not a character boundary.
+pub fn Option[char] char_at_byte(str s, usize idx):
+    Slice[u8] bs = s.as_slice()
+    if(idx >= bs.length):
+        return Option::[char].None
+    u8 b0 = bs[idx]
+    if(b0 < 128u8):
+        return Option::[char].Some(b0 as char)
+    if((b0 & 192u8) == 128u8):
+        return Option::[char].None
+    if(b0 < 224u8 and idx + 1usize < bs.length):
+        u32 cp = (((b0 & 31u8) as u32) << 6u32) | ((bs[idx + 1usize] & 63u8) as u32)
+        return Option::[char].Some(cp as char)
+    if(b0 < 240u8 and idx + 2usize < bs.length):
+        u32 cp = (((b0 & 15u8) as u32) << 12u32) | (((bs[idx + 1usize] & 63u8) as u32) << 6u32) | ((bs[idx + 2usize] & 63u8) as u32)
+        return Option::[char].Some(cp as char)
+    if(idx + 3usize < bs.length):
+        u32 cp = (((b0 & 7u8) as u32) << 18u32) | (((bs[idx + 1usize] & 63u8) as u32) << 12u32) | (((bs[idx + 2usize] & 63u8) as u32) << 6u32) | ((bs[idx + 3usize] & 63u8) as u32)
+        return Option::[char].Some(cp as char)
+    return Option::[char].None
+
+pub fn Vec[char] to_chars(str s):
+    Vec[char] out = Vec::[char].new()
+    Slice[u8] bs = s.as_slice()
+    usize i = 0usize
+    while(i < bs.length):
+        u8 b0 = bs[i]
+        if(b0 < 128u8):
+            out.push(b0 as char)
+            i += 1usize
+        elif(b0 < 224u8 and i + 1usize < bs.length):
+            u32 cp = (((b0 & 31u8) as u32) << 6u32) | ((bs[i + 1usize] & 63u8) as u32)
+            out.push(cp as char)
+            i += 2usize
+        elif(b0 < 240u8 and i + 2usize < bs.length):
+            u32 cp = (((b0 & 15u8) as u32) << 12u32) | (((bs[i + 1usize] & 63u8) as u32) << 6u32) | ((bs[i + 2usize] & 63u8) as u32)
+            out.push(cp as char)
+            i += 3usize
+        elif(i + 3usize < bs.length):
+            u32 cp = (((b0 & 7u8) as u32) << 18u32) | (((bs[i + 1usize] & 63u8) as u32) << 12u32) | (((bs[i + 2usize] & 63u8) as u32) << 6u32) | ((bs[i + 3usize] & 63u8) as u32)
+            out.push(cp as char)
+            i += 4usize
+        else:
+            break
+    return move out
+
+// Slice `s` by UTF-8 byte offsets `[start, end)`. Rejects out-of-bounds or mid-char offsets.
+pub fn Result[str, Utf8Error] slice_bytes(str s, usize start, usize end):
+    Slice[u8] bs = s.as_slice()
+    if(start > end or end > bs.length):
+        return Result::[str, Utf8Error].Err(Utf8Error.OutOfBounds)
+    if(not is_char_boundary(s, start) or not is_char_boundary(s, end)):
+        return Result::[str, Utf8Error].Err(Utf8Error.InvalidBoundary)
+    unsafe:
+        return Result::[str, Utf8Error].Ok(str_from_raw_utf8(bs.as_ptr().add(start), end - start))
+
+// ---- Comparison, search, prefix/suffix ----
+
+pub fn bool eq(str a, str b):
+    return a == b
+
+pub fn bool starts_with(str s, str prefix):
+    Slice[u8] a = s.as_slice()
+    Slice[u8] p = prefix.as_slice()
+    if(p.length > a.length):
+        return false
+    usize i = 0usize
+    while(i < p.length):
+        if(a[i] != p[i]):
+            return false
+        i += 1usize
+    return true
+
+pub fn bool ends_with(str s, str suffix):
+    Slice[u8] a = s.as_slice()
+    Slice[u8] p = suffix.as_slice()
+    if(p.length > a.length):
+        return false
+    usize off = a.length - p.length
+    usize i = 0usize
+    while(i < p.length):
+        if(a[off + i] != p[i]):
+            return false
+        i += 1usize
+    return true
+
+pub fn Option[usize] find_byte(str s, u8 needle):
+    Slice[u8] bs = s.as_slice()
+    usize i = 0usize
+    while(i < bs.length):
+        if(bs[i] == needle):
+            return Option::[usize].Some(i)
+        i += 1usize
+    return Option::[usize].None
+
+pub fn Option[usize] rfind_byte(str s, u8 needle):
+    Slice[u8] bs = s.as_slice()
+    usize i = bs.length
+    while(i > 0usize):
+        i -= 1usize
+        if(bs[i] == needle):
+            return Option::[usize].Some(i)
+    return Option::[usize].None
+
+pub fn Option[usize] find(str haystack, str needle):
+    Slice[u8] h = haystack.as_slice()
+    Slice[u8] n = needle.as_slice()
+    if(n.length == 0usize):
+        return Option::[usize].Some(0usize)
+    if(n.length > h.length):
+        return Option::[usize].None
+    usize limit = h.length - n.length
+    usize i = 0usize
+    while(i <= limit):
+        if(h[i] == n[0usize]):
+            bool matched = true
+            usize j = 1usize
+            while(j < n.length):
+                if(h[i + j] != n[j]):
+                    matched = false
+                    break
+                j += 1usize
+            if(matched):
+                return Option::[usize].Some(i)
+        i += 1usize
+    return Option::[usize].None
+
+pub fn Option[usize] rfind(str haystack, str needle):
+    Slice[u8] h = haystack.as_slice()
+    Slice[u8] n = needle.as_slice()
+    if(n.length == 0usize):
+        return Option::[usize].Some(h.length)
+    if(n.length > h.length):
+        return Option::[usize].None
+    usize i = h.length - n.length + 1usize
+    while(i > 0usize):
+        i -= 1usize
+        if(h[i] == n[0usize]):
+            bool matched = true
+            usize j = 1usize
+            while(j < n.length):
+                if(h[i + j] != n[j]):
+                    matched = false
+                    break
+                j += 1usize
+            if(matched):
+                return Option::[usize].Some(i)
+    return Option::[usize].None
+
+pub fn bool contains(str haystack, str needle):
+    match(find(haystack, needle)):
+        case Option.Some(_):
+            return true
+        case Option.None:
+            return false
+    return false
+
+pub fn usize count(str haystack, str needle):
+    Slice[u8] h = haystack.as_slice()
+    Slice[u8] n = needle.as_slice()
+    if(n.length == 0usize or n.length > h.length):
+        return 0usize
+    usize total = 0usize
+    usize i = 0usize
+    usize limit = h.length - n.length
+    while(i <= limit):
+        bool matched = true
+        usize j = 0usize
+        while(j < n.length):
+            if(h[i + j] != n[j]):
+                matched = false
+                break
+            j += 1usize
+        if(matched):
+            total += 1usize
+            i += n.length
+        else:
+            i += 1usize
+    return total
+
+// ---- Trimming, case conversion, repeat, replace ----
+
+fn bool is_ascii_ws(u8 b):
+    return b == 32u8 or b == 9u8 or b == 10u8 or b == 13u8 or b == 11u8 or b == 12u8
+
+pub fn str trim_start(str s):
+    Slice[u8] bs = s.as_slice()
+    usize start = 0usize
+    while(start < bs.length and is_ascii_ws(bs[start])):
+        start += 1usize
+    unsafe:
+        return str_from_raw_utf8(bs.as_ptr().add(start), bs.length - start)
+
+pub fn str trim_end(str s):
+    Slice[u8] bs = s.as_slice()
+    usize end = bs.length
+    while(end > 0usize and is_ascii_ws(bs[end - 1usize])):
+        end -= 1usize
+    unsafe:
+        return str_from_raw_utf8(bs.as_ptr(), end)
+
+pub fn str trim(str s):
+    Slice[u8] bs = s.as_slice()
+    usize start = 0usize
+    while(start < bs.length and is_ascii_ws(bs[start])):
+        start += 1usize
+    usize end = bs.length
+    while(end > start and is_ascii_ws(bs[end - 1usize])):
+        end -= 1usize
+    unsafe:
+        return str_from_raw_utf8(bs.as_ptr().add(start), end - start)
+
+pub fn str to_ascii_lower(str s):
+    Slice[u8] bs = s.as_slice()
+    StringBuilder sb = StringBuilder.with_capacity(bs.length)
+    usize i = 0usize
+    while(i < bs.length):
+        u8 b = bs[i]
+        if(b >= 65u8 and b <= 90u8):
+            sb.push_byte(b + 32u8)
+        else:
+            sb.push_byte(b)
+        i += 1usize
+    return sb.to_str()
+
+pub fn str to_ascii_upper(str s):
+    Slice[u8] bs = s.as_slice()
+    StringBuilder sb = StringBuilder.with_capacity(bs.length)
+    usize i = 0usize
+    while(i < bs.length):
+        u8 b = bs[i]
+        if(b >= 97u8 and b <= 122u8):
+            sb.push_byte(b - 32u8)
+        else:
+            sb.push_byte(b)
+        i += 1usize
+    return sb.to_str()
+
+pub fn str repeat(str s, usize n):
+    Slice[u8] bs = s.as_slice()
+    if(n == 0usize or bs.length == 0usize):
+        return ""
+    if(n > 9223372036854775807usize / bs.length):
+        return ""
+    StringBuilder sb = StringBuilder.with_capacity(bs.length * n)
+    usize k = 0usize
+    while(k < n):
+        sb.push_bytes(bs)
+        k += 1usize
+    return sb.to_str()
+
+pub fn str clone_str(str s):
+    Slice[u8] bs = s.as_slice()
+    unsafe:
+        return str_from_raw_utf8(bs.as_ptr(), bs.length)
+
+pub fn str replace(str s, str from, str to):
+    Slice[u8] h = s.as_slice()
+    Slice[u8] f = from.as_slice()
+    Slice[u8] t = to.as_slice()
+    if(f.length == 0usize or f.length > h.length):
+        return clone_str(s)
+    StringBuilder sb = StringBuilder.with_capacity(h.length)
+    usize i = 0usize
+    while(i < h.length):
+        bool matched = false
+        if(i + f.length <= h.length and h[i] == f[0usize]):
+            matched = true
+            usize j = 1usize
+            while(j < f.length):
+                if(h[i + j] != f[j]):
+                    matched = false
+                    break
+                j += 1usize
+        if(matched):
+            sb.push_bytes(t)
+            i += f.length
+        else:
+            sb.push_byte(h[i])
+            i += 1usize
+    return sb.to_str()
+
+pub fn str concat(str a, str b):
+    return a + b
+
+// ---- Splitting & joining ----
+
+pub struct StrSpan:
+    pub usize start
+    pub usize end
+
+// Returns byte spans for each part separated by `delim` (zero string allocations).
+pub fn Vec[StrSpan] split_spans(str s, str delim):
+    Vec[StrSpan] out = Vec::[StrSpan].new()
+    Slice[u8] h = s.as_slice()
+    Slice[u8] d = delim.as_slice()
+    if(d.length == 0usize):
+        out.push(StrSpan(start: 0usize, end: h.length))
+        return move out
+    usize start = 0usize
+    usize i = 0usize
+    while(i + d.length <= h.length):
+        bool matched = true
+        usize j = 0usize
+        while(j < d.length):
+            if(h[i + j] != d[j]):
+                matched = false
+                break
+            j += 1usize
+        if(matched):
+            out.push(StrSpan(start: start, end: i))
+            i += d.length
+            start = i
+        else:
+            i += 1usize
+    out.push(StrSpan(start: start, end: h.length))
+    return move out
+
+pub fn Vec[StrSpan] split_line_spans(str s):
+    Vec[StrSpan] out = Vec::[StrSpan].new()
+    Slice[u8] h = s.as_slice()
+    usize start = 0usize
+    usize i = 0usize
+    while(i < h.length):
+        if(h[i] == 10u8):
+            usize end = i
+            if(end > start and h[end - 1usize] == 13u8):
+                end -= 1usize
+            out.push(StrSpan(start: start, end: end))
+            i += 1usize
+            start = i
+        else:
+            i += 1usize
+    if(start < h.length):
+        usize end = h.length
+        if(end > start and h[end - 1usize] == 13u8):
+            end -= 1usize
+        out.push(StrSpan(start: start, end: end))
+    return move out
+
+pub fn str substr_span(str s, StrSpan sp):
+    Slice[u8] bs = s.as_slice()
+    if(sp.start >= sp.end or sp.end > bs.length):
+        return ""
+    unsafe:
+        return str_from_raw_utf8(bs.as_ptr().add(sp.start), sp.end - sp.start)
+
+pub fn str join_spans(str source, Slice[StrSpan] parts, str sep):
+    StringBuilder sb = StringBuilder.new()
+    usize i = 0usize
+    while(i < parts.length):
+        if(i > 0usize):
+            sb.push_str(sep)
+        StrSpan sp = parts[i]
+        sb.push_str(substr_span(source, sp))
+        i += 1usize
+    return sb.to_str()
+
+// ---- Numeric parsing conveniences (recoverable errors) ----
+
+pub fn Result[i64, ParseError] to_i64(str s):
+    return parse_i64(s)
+
+pub fn Result[i32, ParseError] to_i32(str s):
+    return parse_i32(s)
+
+pub fn Result[u64, ParseError] to_u64(str s):
+    return parse_u64(s)
+
+pub fn Result[u32, ParseError] to_u32(str s):
+    return parse_u32(s)
+
+pub fn Result[f64, ParseError] to_f64(str s):
+    return parse_f64(s)
+
+pub fn Result[bool, ParseError] to_bool(str s):
+    return parse_bool(s)

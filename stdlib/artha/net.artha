@@ -1,17 +1,10 @@
-// Safe TCP networking foundation for Linux x86-64 (POSIX sockets).
+// Safe IPv4/IPv6 TCP & UDP networking, DNS resolution, timeouts, non-blocking
+// mode, and event polling built over `artha.sys`.
+// For TLS 1.2/1.3 client connections, import `artha.tls`.
 
 import artha.core.option
-
-extern "C":
-    fn int socket(int domain, int sock_type, int protocol)
-    fn int setsockopt(int sockfd, int level, int optname, *const u8 optval, u32 optlen)
-    fn int bind(int sockfd, *const u8 addr, u32 addrlen)
-    fn int listen(int sockfd, int backlog)
-    fn int accept(int sockfd, *mut u8 addr, *mut u32 addrlen)
-    fn int connect(int sockfd, *const u8 addr, u32 addrlen)
-    fn isize send(int sockfd, *const u8 buf, usize len, int flags)
-    fn isize recv(int sockfd, *mut u8 buf, usize len, int flags)
-    fn int close(int fd)
+import artha.string
+import artha.sys
 
 pub enum NetError:
     SocketFailed
@@ -19,7 +12,23 @@ pub enum NetError:
     ListenFailed
     ConnectFailed
     AcceptFailed
+    DnsFailed
+    TimedOut
+    WouldBlock
     IoFailed
+
+pub fn NetError net_err_from_sys(i32 code):
+    if(code == SYS_ERR_DNS):
+        return NetError.DnsFailed
+    if(code == SYS_ERR_TIMEOUT):
+        return NetError.TimedOut
+    if(code == SYS_ERR_WOULD_BLOCK):
+        return NetError.WouldBlock
+    if(code == SYS_ERR_CONN_REFUSED):
+        return NetError.ConnectFailed
+    if(code == SYS_ERR_ADDR_IN_USE):
+        return NetError.BindFailed
+    return NetError.IoFailed
 
 pub fn str net_error_message(NetError e):
     match(e):
@@ -33,86 +42,226 @@ pub fn str net_error_message(NetError e):
             return "failed to connect to remote host"
         case NetError.AcceptFailed:
             return "failed to accept incoming connection"
+        case NetError.DnsFailed:
+            return "DNS hostname resolution failed"
+        case NetError.TimedOut:
+            return "network operation timed out"
+        case NetError.WouldBlock:
+            return "socket operation would block"
         case NetError.IoFailed:
             return "socket read/write operation failed"
     return "network error"
 
-#[repr(C)]
-struct SockAddrIn:
-    u16 sin_family
-    u16 sin_port
-    u32 sin_addr
-    u8[8] sin_zero
-
-fn SockAddrIn make_loopback_addr(u16 port):
-    u16 net_port = ((port & 255u16) << 8u16) | ((port >> 8u16) & 255u16)
-    return SockAddrIn(
-        sin_family: 2u16,
-        sin_port: net_port,
-        sin_addr: 16777343u32,
-        sin_zero: [0u8; 8]
-    )
-
 pub struct TcpListener:
-    int fd
+    pub i32 fd
+
+    pub fn Result[Self, NetError] bind(str host, u16 port, i32 backlog):
+        Slice[u8] hs = host.as_slice()
+        i32 fd = -1
+        unsafe:
+            i32 rc = artha_net_tcp_listen(hs.as_ptr(), hs.length, port, backlog, addr_of_mut(fd))
+            if(rc != SYS_OK):
+                return Result::[Self, NetError].Err(NetError.BindFailed)
+        return Result::[Self, NetError].Ok(TcpListener(fd: fd))
+
+    pub fn Result[u16, NetError] local_port(self):
+        u16 port = 0u16
+        unsafe:
+            if(artha_net_local_port(self.fd, addr_of_mut(port)) != SYS_OK):
+                return Result::[u16, NetError].Err(NetError.IoFailed)
+        return Result::[u16, NetError].Ok(port)
+
+    pub fn Result[(), NetError] set_nonblocking(self, bool enabled):
+        i32 v = 0
+        if(enabled):
+            v = 1
+        unsafe:
+            if(artha_net_set_nonblocking(self.fd, v) != SYS_OK):
+                return Result::[(), NetError].Err(NetError.IoFailed)
+        return Result::[(), NetError].Ok(())
 
     pub fn Result[TcpStream, NetError] accept(self):
-        match(tcp_accept(self.fd)):
-            case Result.Ok(cfd):
-                return Result::[TcpStream, NetError].Ok(TcpStream(fd: cfd))
-            case Result.Err(e):
-                return Result::[TcpStream, NetError].Err(e)
+        i32 cfd = -1
+        u16 pport = 0u16
+        unsafe:
+            i32 rc = artha_net_tcp_accept(self.fd, 0 as *mut u8, 0usize, 0 as *mut usize, addr_of_mut(pport), addr_of_mut(cfd))
+            if(rc != SYS_OK):
+                if(rc == SYS_ERR_WOULD_BLOCK):
+                    return Result::[TcpStream, NetError].Err(NetError.WouldBlock)
+                return Result::[TcpStream, NetError].Err(NetError.AcceptFailed)
+        return Result::[TcpStream, NetError].Ok(TcpStream(fd: cfd))
 
     pub fn close_now(inout self):
         if(self.fd >= 0):
             unsafe:
-                close(self.fd)
+                artha_fd_close(self.fd)
             self.fd = -1
 
     fn drop(inout self):
         if(self.fd >= 0):
             unsafe:
-                close(self.fd)
+                artha_fd_close(self.fd)
             self.fd = -1
 
 pub struct TcpStream:
-    int fd
+    pub i32 fd
+
+    pub fn Result[Self, NetError] connect(str host, u16 port):
+        return TcpStream.connect_timeout(host, port, 0)
+
+    pub fn Result[Self, NetError] connect_timeout(str host, u16 port, i32 timeout_ms):
+        Slice[u8] hs = host.as_slice()
+        i32 fd = -1
+        unsafe:
+            i32 rc = artha_net_tcp_connect(hs.as_ptr(), hs.length, port, timeout_ms, addr_of_mut(fd))
+            if(rc != SYS_OK):
+                return Result::[Self, NetError].Err(net_err_from_sys(rc))
+        return Result::[Self, NetError].Ok(TcpStream(fd: fd))
 
     pub fn Result[usize, NetError] write_all(self, Slice[u8] data):
         return tcp_write_all(self.fd, data)
 
+    pub fn Result[usize, NetError] write_str(self, str text):
+        return tcp_write_all(self.fd, text.as_slice())
+
     pub fn Result[usize, NetError] read_some(self, MutSlice[u8] buf):
         return tcp_read_some(self.fd, buf)
+
+    pub fn Result[(), NetError] set_nodelay(self, bool enabled):
+        i32 v = 0
+        if(enabled):
+            v = 1
+        unsafe:
+            if(artha_net_set_nodelay(self.fd, v) != SYS_OK):
+                return Result::[(), NetError].Err(NetError.IoFailed)
+        return Result::[(), NetError].Ok(())
+
+    pub fn Result[(), NetError] set_nonblocking(self, bool enabled):
+        i32 v = 0
+        if(enabled):
+            v = 1
+        unsafe:
+            if(artha_net_set_nonblocking(self.fd, v) != SYS_OK):
+                return Result::[(), NetError].Err(NetError.IoFailed)
+        return Result::[(), NetError].Ok(())
+
+    pub fn Result[(), NetError] set_read_timeout_ms(self, i32 timeout_ms):
+        unsafe:
+            if(artha_net_set_timeout_ms(self.fd, 1, timeout_ms) != SYS_OK):
+                return Result::[(), NetError].Err(NetError.IoFailed)
+        return Result::[(), NetError].Ok(())
+
+    pub fn Result[(), NetError] set_write_timeout_ms(self, i32 timeout_ms):
+        unsafe:
+            if(artha_net_set_timeout_ms(self.fd, 0, timeout_ms) != SYS_OK):
+                return Result::[(), NetError].Err(NetError.IoFailed)
+        return Result::[(), NetError].Ok(())
+
+    pub fn Result[(), NetError] shutdown_write(self):
+        unsafe:
+            if(artha_net_shutdown(self.fd, 1) != SYS_OK):
+                return Result::[(), NetError].Err(NetError.IoFailed)
+        return Result::[(), NetError].Ok(())
 
     pub fn close_now(inout self):
         if(self.fd >= 0):
             unsafe:
-                close(self.fd)
+                artha_fd_close(self.fd)
             self.fd = -1
 
     fn drop(inout self):
         if(self.fd >= 0):
             unsafe:
-                close(self.fd)
+                artha_fd_close(self.fd)
             self.fd = -1
 
-pub fn Result[int, NetError] tcp_listen_loopback(u16 port):
+pub struct UdpSocket:
+    pub i32 fd
+
+    pub fn Result[Self, NetError] bind(str host, u16 port):
+        Slice[u8] hs = host.as_slice()
+        i32 fd = -1
+        unsafe:
+            i32 rc = artha_net_udp_bind(hs.as_ptr(), hs.length, port, addr_of_mut(fd))
+            if(rc != SYS_OK):
+                return Result::[Self, NetError].Err(NetError.BindFailed)
+        return Result::[Self, NetError].Ok(UdpSocket(fd: fd))
+
+    pub fn Result[u16, NetError] local_port(self):
+        u16 port = 0u16
+        unsafe:
+            if(artha_net_local_port(self.fd, addr_of_mut(port)) != SYS_OK):
+                return Result::[u16, NetError].Err(NetError.IoFailed)
+        return Result::[u16, NetError].Ok(port)
+
+    pub fn Result[usize, NetError] send_to(self, Slice[u8] data, str host, u16 port):
+        Slice[u8] hs = host.as_slice()
+        i32 err = 0
+        i64 n = 0i64
+        unsafe:
+            n = artha_net_udp_sendto(self.fd, data.as_ptr(), data.length, hs.as_ptr(), hs.length, port, addr_of_mut(err))
+        if(n < 0i64):
+            return Result::[usize, NetError].Err(net_err_from_sys(err))
+        return Result::[usize, NetError].Ok(n as usize)
+
+    pub fn Result[usize, NetError] recv_from(self, MutSlice[u8] buf):
+        i32 err = 0
+        u16 port = 0u16
+        i64 n = 0i64
+        unsafe:
+            n = artha_net_udp_recvfrom(self.fd, buf.as_mut_ptr(), buf.length, 0 as *mut u8, 0usize, 0 as *mut usize, addr_of_mut(port), addr_of_mut(err))
+        if(n < 0i64):
+            return Result::[usize, NetError].Err(net_err_from_sys(err))
+        return Result::[usize, NetError].Ok(n as usize)
+
+    pub fn close_now(inout self):
+        if(self.fd >= 0):
+            unsafe:
+                artha_fd_close(self.fd)
+            self.fd = -1
+
+    fn drop(inout self):
+        if(self.fd >= 0):
+            unsafe:
+                artha_fd_close(self.fd)
+            self.fd = -1
+
+// ---- DNS resolution & event polling ----
+
+pub fn Result[str, NetError] resolve_host(str host, bool prefer_ipv6):
+    Slice[u8] hs = host.as_slice()
+    u8[64] out = [0u8; 64]
+    usize olen = 0usize
+    i32 v6 = 0
+    if(prefer_ipv6):
+        v6 = 1
     unsafe:
-        int fd = socket(2, 1, 0)
-        if(fd < 0):
-            return Result::[int, NetError].Err(NetError.SocketFailed)
-        int one = 1
-        if(setsockopt(fd, 1, 2, addr_of(one) as *const u8, 4u32) != 0):
-            close(fd)
+        i32 rc = artha_net_resolve(hs.as_ptr(), hs.length, v6, out.as_mut_ptr(), 64usize, addr_of_mut(olen))
+        if(rc != SYS_OK):
+            return Result::[str, NetError].Err(NetError.DnsFailed)
+        return Result::[str, NetError].Ok(str_from_raw_utf8(out.as_ptr(), olen))
+
+// Poll event bitflags: 1 = readable, 2 = writable, 4 = error, 8 = hangup.
+pub fn Result[i32, NetError] poll_fds(MutSlice[i32] fds, MutSlice[i32] events, MutSlice[i32] revents, i32 timeout_ms):
+    if(fds.length != events.length or fds.length != revents.length):
+        return Result::[i32, NetError].Err(NetError.IoFailed)
+    unsafe:
+        i32 rc = artha_net_poll(fds.as_mut_ptr(), events.as_mut_ptr(), revents.as_mut_ptr(), fds.length as i32, timeout_ms)
+        if(rc < 0):
+            return Result::[i32, NetError].Err(net_err_from_sys(rc))
+        return Result::[i32, NetError].Ok(rc)
+
+// ---- Backwards-compatible helpers ----
+
+pub fn Result[int, NetError] tcp_listen_loopback(u16 port):
+    i32 fd = -1
+    unsafe:
+        str host = "127.0.0.1"
+        Slice[u8] hs = host.as_slice()
+        i32 rc = artha_net_tcp_listen(hs.as_ptr(), hs.length, port, 128, addr_of_mut(fd))
+        if(rc != SYS_OK):
             return Result::[int, NetError].Err(NetError.BindFailed)
-        SockAddrIn sa = make_loopback_addr(port)
-        if(bind(fd, addr_of(sa) as *const u8, 16u32) != 0):
-            close(fd)
-            return Result::[int, NetError].Err(NetError.BindFailed)
-        if(listen(fd, 16) != 0):
-            close(fd)
-            return Result::[int, NetError].Err(NetError.ListenFailed)
-        return Result::[int, NetError].Ok(fd)
+    return Result::[int, NetError].Ok(fd)
 
 pub fn Result[TcpListener, NetError] tcp_listener_loopback(u16 port):
     match(tcp_listen_loopback(port)):
@@ -122,53 +271,51 @@ pub fn Result[TcpListener, NetError] tcp_listener_loopback(u16 port):
             return Result::[TcpListener, NetError].Err(e)
 
 pub fn Result[TcpStream, NetError] tcp_stream_connect_loopback(u16 port):
-    match(tcp_connect_loopback(port)):
-        case Result.Ok(fd):
-            return Result::[TcpStream, NetError].Ok(TcpStream(fd: fd))
-        case Result.Err(e):
-            return Result::[TcpStream, NetError].Err(e)
+    return TcpStream.connect("127.0.0.1", port)
 
 pub fn Result[int, NetError] tcp_accept(int listener_fd):
+    i32 cfd = -1
+    u16 pport = 0u16
     unsafe:
-        int cfd = accept(listener_fd, 0 as *mut u8, 0 as *mut u32)
-        if(cfd < 0):
+        i32 rc = artha_net_tcp_accept(listener_fd, 0 as *mut u8, 0usize, 0 as *mut usize, addr_of_mut(pport), addr_of_mut(cfd))
+        if(rc != SYS_OK):
             return Result::[int, NetError].Err(NetError.AcceptFailed)
-        return Result::[int, NetError].Ok(cfd)
+    return Result::[int, NetError].Ok(cfd)
 
 pub fn Result[int, NetError] tcp_connect_loopback(u16 port):
+    i32 fd = -1
     unsafe:
-        int fd = socket(2, 1, 0)
-        if(fd < 0):
-            return Result::[int, NetError].Err(NetError.SocketFailed)
-        SockAddrIn sa = make_loopback_addr(port)
-        if(connect(fd, addr_of(sa) as *const u8, 16u32) != 0):
-            close(fd)
+        str host = "127.0.0.1"
+        Slice[u8] hs = host.as_slice()
+        i32 rc = artha_net_tcp_connect(hs.as_ptr(), hs.length, port, 0, addr_of_mut(fd))
+        if(rc != SYS_OK):
             return Result::[int, NetError].Err(NetError.ConnectFailed)
-        return Result::[int, NetError].Ok(fd)
+    return Result::[int, NetError].Ok(fd)
 
 pub fn Result[usize, NetError] tcp_write_all(int fd, Slice[u8] data):
-    unsafe:
-        usize sent = 0usize
-        while(sent < data.length):
-            *const u8 p = data.as_ptr().add(sent)
-            // MSG_NOSIGNAL (0x4000 = 16384 on Linux): return EPIPE instead of killing process.
-            isize n = send(fd, p, data.length - sent, 16384)
-            if(n <= 0isize):
-                return Result::[usize, NetError].Err(NetError.IoFailed)
-            sent += n as usize
-        return Result::[usize, NetError].Ok(sent)
+    usize sent = 0usize
+    while(sent < data.length):
+        i32 err = 0
+        i64 n = 0i64
+        unsafe:
+            n = artha_net_send(fd, data.as_ptr().add(sent), data.length - sent, addr_of_mut(err))
+        if(n <= 0i64):
+            return Result::[usize, NetError].Err(net_err_from_sys(err))
+        sent += n as usize
+    return Result::[usize, NetError].Ok(sent)
 
 pub fn Result[usize, NetError] tcp_read_some(int fd, MutSlice[u8] buf):
     if(buf.length == 0usize):
         return Result::[usize, NetError].Ok(0usize)
+    i32 err = 0
+    i64 n = 0i64
     unsafe:
-        *mut u8 p = buf.as_mut_ptr()
-        isize n = recv(fd, p, buf.length, 0)
-        if(n < 0isize):
-            return Result::[usize, NetError].Err(NetError.IoFailed)
-        return Result::[usize, NetError].Ok(n as usize)
+        n = artha_net_recv(fd, buf.as_mut_ptr(), buf.length, addr_of_mut(err))
+    if(n < 0i64):
+        return Result::[usize, NetError].Err(net_err_from_sys(err))
+    return Result::[usize, NetError].Ok(n as usize)
 
 pub fn tcp_close(int fd):
     if(fd >= 0):
         unsafe:
-            close(fd)
+            artha_fd_close(fd)

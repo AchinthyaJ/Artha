@@ -8,6 +8,7 @@ extern "C":
     fn free(*mut u8 ptr)
     fn abort()
 
+#[unsafe_send]
 pub struct Vec[T]:
     pub *mut T ptr
     pub usize len
@@ -169,6 +170,79 @@ impl[T] Vec[T]:
             T b = ptr_read::[T](self.ptr.add(j) as *const T)
             *(self.ptr.add(i)) = move b
             *(self.ptr.add(j)) = move a
+
+    pub fn usize capacity(self):
+        return self.cap
+
+    pub fn Slice[T] as_slice(self):
+        unsafe:
+            return slice_from_raw_parts::[T](self.ptr as *const T, self.len)
+
+    pub fn MutSlice[T] as_mut_slice(inout self):
+        unsafe:
+            return mut_slice_from_raw_parts::[T](self.ptr, self.len)
+
+    pub fn Option[T] first(self):
+        return self.get(0usize)
+
+    pub fn Option[T] last(self):
+        if(self.len == 0usize):
+            return Option::[T].None
+        return self.get(self.len - 1usize)
+
+    pub fn truncate(inout self, usize new_len):
+        if(new_len >= self.len):
+            return
+        if(needs_drop::[T]()):
+            while(self.len > new_len):
+                self.len -= 1usize
+                unsafe:
+                    drop_in_place::[T](self.ptr.add(self.len))
+        else:
+            self.len = new_len
+
+    pub fn insert(inout self, usize idx, sink T val):
+        if(idx > self.len):
+            unsafe:
+                abort()
+        if(self.len == self.cap):
+            self.reserve(1usize)
+        unsafe:
+            usize i = self.len
+            while(i > idx):
+                T elem = ptr_read::[T](self.ptr.add(i - 1usize) as *const T)
+                *(self.ptr.add(i)) = move elem
+                i -= 1usize
+            *(self.ptr.add(idx)) = move val
+        self.len += 1usize
+
+    pub fn reverse(inout self):
+        if(self.len <= 1usize):
+            return
+        usize i = 0usize
+        usize j = self.len - 1usize
+        while(i < j):
+            self.swap(i, j)
+            i += 1usize
+            j -= 1usize
+
+    pub fn shrink_to_fit(inout self):
+        usize elem_sz = size_of::[T]()
+        if(elem_sz == 0usize or self.len == self.cap):
+            return
+        if(self.len == 0usize):
+            unsafe:
+                if(not self.ptr.is_null()):
+                    free(self.ptr as *mut u8)
+            self.ptr = 0 as *mut T
+            self.cap = 0usize
+            return
+        usize bytes = self.len * elem_sz
+        unsafe:
+            *mut u8 raw = realloc(self.ptr as *mut u8, bytes)
+            if(not raw.is_null()):
+                self.ptr = raw as *mut T
+                self.cap = self.len
 
     pub fn clear(inout self):
         if(needs_drop::[T]()):

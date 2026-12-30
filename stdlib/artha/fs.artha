@@ -1,101 +1,660 @@
-// Safe filesystem foundation for Linux x86-64.
+// Comprehensive safe filesystem module built over `artha.sys`.
+// Supports binary & UTF-8 text I/O, deterministic FD cleanup, streaming large
+// files, metadata/timestamps, directories/traversal, copy/move/rename/delete,
+// temp files & directories, atomic file replacement, symlinks, and permissions.
 
 import artha.core.option
-
-extern "C":
-    fn *mut u8 malloc(usize size)
-    fn free(*mut u8 ptr)
-    fn int access(*const u8 pathname, int mode)
-    fn *mut u8 fopen(*const u8 pathname, *const u8 mode)
-    fn usize fwrite(*const u8 ptr, usize size, usize nmemb, *mut u8 stream)
-    fn usize fread(*mut u8 ptr, usize size, usize nmemb, *mut u8 stream)
-    fn int ferror(*mut u8 stream)
-    fn int fclose(*mut u8 stream)
+import artha.alloc.vec
+import artha.string
+import artha.path
+import artha.sys
 
 pub enum IoError:
     InvalidPath
+    NotFound
+    PermissionDenied
+    AlreadyExists
+    NotDirectory
+    IsDirectory
     OpenFailed
+    InvalidUtf8
+    TooLarge
     IoFailed
+
+pub fn IoError io_err_from_sys(i32 code):
+    if(code == SYS_ERR_INVALID):
+        return IoError.InvalidPath
+    if(code == SYS_ERR_NOT_FOUND):
+        return IoError.NotFound
+    if(code == SYS_ERR_PERM):
+        return IoError.PermissionDenied
+    if(code == SYS_ERR_EXISTS):
+        return IoError.AlreadyExists
+    if(code == SYS_ERR_NOT_DIR):
+        return IoError.NotDirectory
+    if(code == SYS_ERR_IS_DIR):
+        return IoError.IsDirectory
+    if(code == SYS_ERR_TOO_LARGE):
+        return IoError.TooLarge
+    return IoError.IoFailed
 
 pub fn str io_error_message(IoError e):
     match(e):
         case IoError.InvalidPath:
             return "invalid path (empty, too long, or contains embedded NUL)"
+        case IoError.NotFound:
+            return "file or directory not found"
+        case IoError.PermissionDenied:
+            return "permission denied"
+        case IoError.AlreadyExists:
+            return "file or directory already exists"
+        case IoError.NotDirectory:
+            return "expected a directory"
+        case IoError.IsDirectory:
+            return "expected a file, found a directory"
         case IoError.OpenFailed:
             return "failed to open file"
+        case IoError.InvalidUtf8:
+            return "file contents are not valid UTF-8"
+        case IoError.TooLarge:
+            return "file or buffer exceeds limit"
         case IoError.IoFailed:
             return "input/output operation failed"
     return "io error"
 
-fn *mut u8 to_cstr_checked(str path):
-    Slice[u8] s = path.as_slice()
-    if(s.length >= 9223372036854775807usize):
-        return 0 as *mut u8
-    unsafe:
-        *mut u8 buf = malloc(s.length + 1usize)
-        if(buf.is_null()):
-            return 0 as *mut u8
-        usize i = 0usize
-        while(i < s.length):
-            u8 b = s[i]
-            if(b == 0u8):
-                free(buf)
-                return 0 as *mut u8
-            *(buf.add(i)) = b
-            i += 1usize
-        *(buf.add(s.length)) = 0u8
-        return buf
+pub enum FileType:
+    Unknown
+    File
+    Dir
+    Symlink
+    Other
+
+pub struct Metadata:
+    pub u64 size
+    pub i64 mtime_sec
+    pub i64 mtime_nsec
+    pub i64 atime_sec
+    pub i64 atime_nsec
+    pub i64 ctime_sec
+    pub i64 ctime_nsec
+    pub u32 mode
+    pub FileType file_type
+
+    pub fn bool is_file(self):
+        match(self.file_type):
+            case FileType.File:
+                return true
+            default:
+                return false
+        return false
+
+    pub fn bool is_dir(self):
+        match(self.file_type):
+            case FileType.Dir:
+                return true
+            default:
+                return false
+        return false
+
+    pub fn bool is_symlink(self):
+        match(self.file_type):
+            case FileType.Symlink:
+                return true
+            default:
+                return false
+        return false
+
+fn Metadata metadata_from_raw(RawStat rs):
+    FileType ft = FileType.Unknown
+    if(rs.file_type == FT_FILE):
+        ft = FileType.File
+    elif(rs.file_type == FT_DIR):
+        ft = FileType.Dir
+    elif(rs.file_type == FT_SYMLINK):
+        ft = FileType.Symlink
+    elif(rs.file_type == FT_OTHER):
+        ft = FileType.Other
+    return Metadata(
+        size: rs.size,
+        mtime_sec: rs.mtime_sec,
+        mtime_nsec: rs.mtime_nsec,
+        atime_sec: rs.atime_sec,
+        atime_nsec: rs.atime_nsec,
+        ctime_sec: rs.ctime_sec,
+        ctime_nsec: rs.ctime_nsec,
+        mode: rs.mode,
+        file_type: ft
+    )
+
+pub enum SeekFrom:
+    Start
+    Current
+    End
+
+// Owning file handle with deterministic close on drop.
+pub struct File:
+    pub i32 fd
+
+    pub fn Result[Self, IoError] open_flags(str path, u32 flags, u32 mode):
+        Slice[u8] ps = path.as_slice()
+        if(ps.length == 0usize or has_nul(ps)):
+            return Result::[Self, IoError].Err(IoError.InvalidPath)
+        i32 fd = -1
+        unsafe:
+            i32 rc = artha_fd_open(ps.as_ptr(), ps.length, flags, mode, addr_of_mut(fd))
+            if(rc != SYS_OK):
+                return Result::[Self, IoError].Err(io_err_from_sys(rc))
+        return Result::[Self, IoError].Ok(File(fd: fd))
+
+    pub fn Result[Self, IoError] open(str path):
+        return File.open_flags(path, OPEN_READ, 420u32)
+
+    pub fn Result[Self, IoError] create(str path):
+        return File.open_flags(path, OPEN_WRITE | OPEN_CREATE | OPEN_TRUNC, 420u32)
+
+    pub fn Result[Self, IoError] open_append(str path):
+        return File.open_flags(path, OPEN_WRITE | OPEN_CREATE | OPEN_APPEND, 420u32)
+
+    pub fn Result[Self, IoError] open_rw(str path):
+        return File.open_flags(path, OPEN_READ | OPEN_WRITE | OPEN_CREATE, 420u32)
+
+    pub fn Result[usize, IoError] read_some(self, MutSlice[u8] buf):
+        if(self.fd < 0):
+            return Result::[usize, IoError].Err(IoError.OpenFailed)
+        if(buf.length == 0usize):
+            return Result::[usize, IoError].Ok(0usize)
+        i32 err = 0
+        i64 n = 0i64
+        unsafe:
+            n = artha_fd_read(self.fd, buf.as_mut_ptr(), buf.length, addr_of_mut(err))
+        if(n < 0i64):
+            return Result::[usize, IoError].Err(io_err_from_sys(err))
+        return Result::[usize, IoError].Ok(n as usize)
+
+    pub fn Result[usize, IoError] write_all(self, Slice[u8] data):
+        if(self.fd < 0):
+            return Result::[usize, IoError].Err(IoError.OpenFailed)
+        usize total = 0usize
+        while(total < data.length):
+            i32 err = 0
+            i64 n = 0i64
+            unsafe:
+                n = artha_fd_write(self.fd, data.as_ptr().add(total), data.length - total, addr_of_mut(err))
+            if(n < 0i64):
+                return Result::[usize, IoError].Err(io_err_from_sys(err))
+            if(n == 0i64):
+                return Result::[usize, IoError].Err(IoError.IoFailed)
+            total += n as usize
+        return Result::[usize, IoError].Ok(total)
+
+    pub fn Result[usize, IoError] write_str(self, str text):
+        return self.write_all(text.as_slice())
+
+    pub fn Result[i64, IoError] seek(self, i64 offset, SeekFrom origin):
+        if(self.fd < 0):
+            return Result::[i64, IoError].Err(IoError.OpenFailed)
+        i32 w = SEEK_SET_VAL
+        match(origin):
+            case SeekFrom.Start:
+                w = SEEK_SET_VAL
+            case SeekFrom.Current:
+                w = SEEK_CUR_VAL
+            case SeekFrom.End:
+                w = SEEK_END_VAL
+        i32 err = 0
+        i64 pos = 0i64
+        unsafe:
+            pos = artha_fd_seek(self.fd, offset, w, addr_of_mut(err))
+        if(pos < 0i64):
+            return Result::[i64, IoError].Err(io_err_from_sys(err))
+        return Result::[i64, IoError].Ok(pos)
+
+    pub fn Result[(), IoError] flush(self):
+        if(self.fd < 0):
+            return Result::[(), IoError].Err(IoError.OpenFailed)
+        unsafe:
+            i32 rc = artha_fd_flush(self.fd)
+            if(rc != SYS_OK):
+                return Result::[(), IoError].Err(io_err_from_sys(rc))
+        return Result::[(), IoError].Ok(())
+
+    pub fn Result[(), IoError] truncate(self, u64 size):
+        if(self.fd < 0):
+            return Result::[(), IoError].Err(IoError.OpenFailed)
+        unsafe:
+            i32 rc = artha_fd_truncate(self.fd, size)
+            if(rc != SYS_OK):
+                return Result::[(), IoError].Err(io_err_from_sys(rc))
+        return Result::[(), IoError].Ok(())
+
+    pub fn Result[Metadata, IoError] metadata(self):
+        if(self.fd < 0):
+            return Result::[Metadata, IoError].Err(IoError.OpenFailed)
+        RawStat rs = RawStat(size: 0u64, mtime_sec: 0i64, mtime_nsec: 0i64, atime_sec: 0i64, atime_nsec: 0i64, ctime_sec: 0i64, ctime_nsec: 0i64, mode: 0u32, file_type: 0u32)
+        unsafe:
+            i32 rc = artha_fd_stat(self.fd, addr_of_mut(rs))
+            if(rc != SYS_OK):
+                return Result::[Metadata, IoError].Err(io_err_from_sys(rc))
+        return Result::[Metadata, IoError].Ok(metadata_from_raw(rs))
+
+    pub fn Result[(), IoError] close_now(inout self):
+        if(self.fd >= 0):
+            i32 rc = 0
+            unsafe:
+                rc = artha_fd_close(self.fd)
+            self.fd = -1
+            if(rc != SYS_OK):
+                return Result::[(), IoError].Err(io_err_from_sys(rc))
+        return Result::[(), IoError].Ok(())
+
+    fn drop(inout self):
+        if(self.fd >= 0):
+            unsafe:
+                artha_fd_close(self.fd)
+            self.fd = -1
+
+// ---- Convenience whole-file helpers ----
 
 pub fn bool exists(str path):
+    Slice[u8] ps = path.as_slice()
+    if(ps.length == 0usize or has_nul(ps)):
+        return false
     unsafe:
-        *mut u8 cpath = to_cstr_checked(path)
-        if(cpath.is_null()):
-            return false
-        int rc = access(cpath as *const u8, 0)
-        free(cpath)
-        return rc == 0
+        return artha_fs_exists(ps.as_ptr(), ps.length, 1) == 1
+
+pub fn bool exists_no_follow(str path):
+    Slice[u8] ps = path.as_slice()
+    if(ps.length == 0usize or has_nul(ps)):
+        return false
+    unsafe:
+        return artha_fs_exists(ps.as_ptr(), ps.length, 0) == 1
+
+pub fn Result[Metadata, IoError] metadata(str path):
+    Slice[u8] ps = path.as_slice()
+    if(ps.length == 0usize or has_nul(ps)):
+        return Result::[Metadata, IoError].Err(IoError.InvalidPath)
+    RawStat rs = RawStat(size: 0u64, mtime_sec: 0i64, mtime_nsec: 0i64, atime_sec: 0i64, atime_nsec: 0i64, ctime_sec: 0i64, ctime_nsec: 0i64, mode: 0u32, file_type: 0u32)
+    unsafe:
+        i32 rc = artha_fs_stat(ps.as_ptr(), ps.length, 1, addr_of_mut(rs))
+        if(rc != SYS_OK):
+            return Result::[Metadata, IoError].Err(io_err_from_sys(rc))
+    return Result::[Metadata, IoError].Ok(metadata_from_raw(rs))
+
+pub fn Result[Metadata, IoError] symlink_metadata(str path):
+    Slice[u8] ps = path.as_slice()
+    if(ps.length == 0usize or has_nul(ps)):
+        return Result::[Metadata, IoError].Err(IoError.InvalidPath)
+    RawStat rs = RawStat(size: 0u64, mtime_sec: 0i64, mtime_nsec: 0i64, atime_sec: 0i64, atime_nsec: 0i64, ctime_sec: 0i64, ctime_nsec: 0i64, mode: 0u32, file_type: 0u32)
+    unsafe:
+        i32 rc = artha_fs_stat(ps.as_ptr(), ps.length, 0, addr_of_mut(rs))
+        if(rc != SYS_OK):
+            return Result::[Metadata, IoError].Err(io_err_from_sys(rc))
+    return Result::[Metadata, IoError].Ok(metadata_from_raw(rs))
 
 pub fn Result[usize, IoError] write_bytes(str path, Slice[u8] data):
-    unsafe:
-        *mut u8 cpath = to_cstr_checked(path)
-        if(cpath.is_null()):
-            return Result::[usize, IoError].Err(IoError.InvalidPath)
-        *mut u8 f = fopen(cpath as *const u8, "wb")
-        free(cpath)
-        if(f.is_null()):
-            return Result::[usize, IoError].Err(IoError.OpenFailed)
-        usize total = 0usize
-        if(data.length > 0usize):
-            *const u8 dp = data.as_ptr()
-            total = fwrite(dp, 1usize, data.length, f)
-        int crc = fclose(f)
-        if(total != data.length or crc != 0):
-            return Result::[usize, IoError].Err(IoError.IoFailed)
-        return Result::[usize, IoError].Ok(total)
+    File f = try File.create(path)
+    return f.write_all(data)
 
+pub fn Result[usize, IoError] write(str path, str content):
+    return write_bytes(path, content.as_slice())
+
+pub fn Result[usize, IoError] append_bytes(str path, Slice[u8] data):
+    File f = try File.open_append(path)
+    return f.write_all(data)
+
+pub fn Result[usize, IoError] append_str(str path, str content):
+    return append_bytes(path, content.as_slice())
+
+// Fast chunked read into a Vec[u8] (64 KiB read buffer, no byte-by-byte syscalls).
+pub fn Result[Vec[u8], IoError] read_bytes(str path):
+    File f = try File.open(path)
+    Vec[u8] out = Vec::[u8].new()
+    match(f.metadata()):
+        case Result.Ok(md):
+            if(md.is_dir()):
+                return Result::[Vec[u8], IoError].Err(IoError.IsDirectory)
+            if(md.size > 0u64 and md.size < 268435456u64):
+                out.reserve(md.size as usize)
+        case Result.Err(_):
+            usize _ignore = 0usize
+    usize chunk_sz = 65536usize
+    Vec[u8] scratch = Vec::[u8].with_capacity(chunk_sz)
+    loop:
+        i32 err = 0
+        i64 n = 0i64
+        unsafe:
+            n = artha_fd_read(f.fd, scratch.ptr, chunk_sz, addr_of_mut(err))
+        if(n < 0i64):
+            return Result::[Vec[u8], IoError].Err(io_err_from_sys(err))
+        if(n == 0i64):
+            return Result::[Vec[u8], IoError].Ok(move out)
+        usize count = n as usize
+        out.reserve(count)
+        usize i = 0usize
+        while(i < count):
+            unsafe:
+                out.push(*(scratch.ptr.add(i)))
+            i += 1usize
+
+// Backwards-compatible helper used by existing tests.
 pub fn Result[usize, IoError] read_into(str path, inout u8[] out):
     out.clear()
+    Vec[u8] data = try read_bytes(path)
+    usize i = 0usize
+    while(i < data.len):
+        unsafe:
+            out.add(*(data.ptr.add(i)))
+        i += 1usize
+    return Result::[usize, IoError].Ok(data.len)
+
+pub fn Result[str, IoError] read(str path):
+    Vec[u8] data = try read_bytes(path)
+    match(from_utf8(data.as_slice())):
+        case Result.Ok(s):
+            return Result::[str, IoError].Ok(move s)
+        case Result.Err(_):
+            return Result::[str, IoError].Err(IoError.InvalidUtf8)
+
+// ---- Atomic replacement & temporary files/directories ----
+
+pub struct TempFile:
+    pub str path
+    pub File file
+
+pub fn Result[TempFile, IoError] create_temp_file(str dir, str prefix):
+    Slice[u8] ds = dir.as_slice()
+    Slice[u8] ps = prefix.as_slice()
+    if(has_nul(ds) or has_nul(ps)):
+        return Result::[TempFile, IoError].Err(IoError.InvalidPath)
+    u8[4096] buf = [0u8; 4096]
+    usize olen = 0usize
+    i32 fd = -1
     unsafe:
-        *mut u8 cpath = to_cstr_checked(path)
-        if(cpath.is_null()):
-            return Result::[usize, IoError].Err(IoError.InvalidPath)
-        *mut u8 f = fopen(cpath as *const u8, "rb")
-        free(cpath)
-        if(f.is_null()):
-            return Result::[usize, IoError].Err(IoError.OpenFailed)
-        u8[1024] chunk = [0u8; 1024]
-        usize total = 0usize
-        loop:
-            usize n = fread(chunk.as_mut_ptr(), 1usize, 1024usize, f)
-            if(n == 0usize):
-                break
+        i32 rc = artha_fs_mkstemp(ds.as_ptr(), ds.length, ps.as_ptr(), ps.length, buf.as_mut_ptr(), 4096usize, addr_of_mut(olen), addr_of_mut(fd))
+        if(rc != SYS_OK):
+            return Result::[TempFile, IoError].Err(io_err_from_sys(rc))
+        str p = str_from_raw_utf8(buf.as_ptr(), olen)
+        return Result::[TempFile, IoError].Ok(TempFile(path: p, file: File(fd: fd)))
+
+pub fn Result[str, IoError] create_temp_dir(str dir, str prefix):
+    Slice[u8] ds = dir.as_slice()
+    Slice[u8] ps = prefix.as_slice()
+    if(has_nul(ds) or has_nul(ps)):
+        return Result::[str, IoError].Err(IoError.InvalidPath)
+    u8[4096] buf = [0u8; 4096]
+    usize olen = 0usize
+    unsafe:
+        i32 rc = artha_fs_mkdtemp(ds.as_ptr(), ds.length, ps.as_ptr(), ps.length, buf.as_mut_ptr(), 4096usize, addr_of_mut(olen))
+        if(rc != SYS_OK):
+            return Result::[str, IoError].Err(io_err_from_sys(rc))
+        return Result::[str, IoError].Ok(str_from_raw_utf8(buf.as_ptr(), olen))
+
+// Writes data to a sibling temp file, fsyncs it, closes it, and atomically renames over `path`.
+pub fn Result[usize, IoError] atomic_write_bytes(str path, Slice[u8] data):
+    str dir = parent(path)
+    if(dir.len() == 0usize):
+        dir = "."
+    TempFile tf = try create_temp_file(dir, ".artha_tmp_")
+    str tmp_path = clone_str(tf.path)
+    match(tf.file.write_all(data)):
+        case Result.Err(e):
+            tf.file.close_now()
+            remove_file(tmp_path)
+            return Result::[usize, IoError].Err(e)
+        case Result.Ok(_):
+            usize _ok = 0usize
+    match(tf.file.flush()):
+        case Result.Err(e):
+            tf.file.close_now()
+            remove_file(tmp_path)
+            return Result::[usize, IoError].Err(e)
+        case Result.Ok(_):
+            usize _ok = 0usize
+    tf.file.close_now()
+    match(rename(tmp_path, path)):
+        case Result.Err(e):
+            remove_file(tmp_path)
+            return Result::[usize, IoError].Err(e)
+        case Result.Ok(_):
+            return Result::[usize, IoError].Ok(data.length)
+    return Result::[usize, IoError].Ok(data.length)
+
+pub fn Result[usize, IoError] atomic_write(str path, str content):
+    return atomic_write_bytes(path, content.as_slice())
+
+// ---- Directory, link, permission, and copy/move operations ----
+
+pub fn Result[(), IoError] create_dir(str path):
+    Slice[u8] ps = path.as_slice()
+    if(ps.length == 0usize or has_nul(ps)):
+        return Result::[(), IoError].Err(IoError.InvalidPath)
+    unsafe:
+        i32 rc = artha_fs_mkdir(ps.as_ptr(), ps.length, 493u32) // 0755
+        if(rc != SYS_OK):
+            return Result::[(), IoError].Err(io_err_from_sys(rc))
+    return Result::[(), IoError].Ok(())
+
+pub fn Result[(), IoError] create_dir_all(str path):
+    if(path.len() == 0usize):
+        return Result::[(), IoError].Err(IoError.InvalidPath)
+    if(exists(path)):
+        Metadata md = try metadata(path)
+        if(md.is_dir()):
+            return Result::[(), IoError].Ok(())
+        return Result::[(), IoError].Err(IoError.NotDirectory)
+    str par = parent(path)
+    if(par.len() > 0usize and not (par == path)):
+        try create_dir_all(par)
+    match(create_dir(path)):
+        case Result.Ok(_):
+            return Result::[(), IoError].Ok(())
+        case Result.Err(e):
+            match(e):
+                case IoError.AlreadyExists:
+                    return Result::[(), IoError].Ok(())
+                default:
+                    return Result::[(), IoError].Err(e)
+    return Result::[(), IoError].Ok(())
+
+pub fn Result[(), IoError] remove_dir(str path):
+    Slice[u8] ps = path.as_slice()
+    if(ps.length == 0usize or has_nul(ps)):
+        return Result::[(), IoError].Err(IoError.InvalidPath)
+    unsafe:
+        i32 rc = artha_fs_rmdir(ps.as_ptr(), ps.length)
+        if(rc != SYS_OK):
+            return Result::[(), IoError].Err(io_err_from_sys(rc))
+    return Result::[(), IoError].Ok(())
+
+pub fn Result[(), IoError] remove_file(str path):
+    Slice[u8] ps = path.as_slice()
+    if(ps.length == 0usize or has_nul(ps)):
+        return Result::[(), IoError].Err(IoError.InvalidPath)
+    unsafe:
+        i32 rc = artha_fs_unlink(ps.as_ptr(), ps.length)
+        if(rc != SYS_OK):
+            return Result::[(), IoError].Err(io_err_from_sys(rc))
+    return Result::[(), IoError].Ok(())
+
+pub fn Result[(), IoError] rename(str old_path, str new_path):
+    Slice[u8] op = old_path.as_slice()
+    Slice[u8] np = new_path.as_slice()
+    if(op.length == 0usize or np.length == 0usize or has_nul(op) or has_nul(np)):
+        return Result::[(), IoError].Err(IoError.InvalidPath)
+    unsafe:
+        i32 rc = artha_fs_rename(op.as_ptr(), op.length, np.as_ptr(), np.length)
+        if(rc != SYS_OK):
+            return Result::[(), IoError].Err(io_err_from_sys(rc))
+    return Result::[(), IoError].Ok(())
+
+pub fn Result[u64, IoError] copy_file(str src, str dst):
+    File rf = try File.open(src)
+    File wf = try File.create(dst)
+    Vec[u8] chunk = Vec::[u8].with_capacity(65536usize)
+    u64 total = 0u64
+    loop:
+        i32 rerr = 0
+        i64 n = 0i64
+        unsafe:
+            n = artha_fd_read(rf.fd, chunk.ptr, 65536usize, addr_of_mut(rerr))
+        if(n < 0i64):
+            return Result::[u64, IoError].Err(io_err_from_sys(rerr))
+        if(n == 0i64):
+            return Result::[u64, IoError].Ok(total)
+        unsafe:
+            Slice[u8] view = slice_from_raw_parts::[u8](chunk.ptr as *const u8, n as usize)
+            usize _w = try wf.write_all(view)
+        total += n as u64
+
+pub fn Result[(), IoError] symlink(str target, str link_path):
+    Slice[u8] tp = target.as_slice()
+    Slice[u8] lp = link_path.as_slice()
+    if(tp.length == 0usize or lp.length == 0usize or has_nul(tp) or has_nul(lp)):
+        return Result::[(), IoError].Err(IoError.InvalidPath)
+    unsafe:
+        i32 rc = artha_fs_symlink(tp.as_ptr(), tp.length, lp.as_ptr(), lp.length)
+        if(rc != SYS_OK):
+            return Result::[(), IoError].Err(io_err_from_sys(rc))
+    return Result::[(), IoError].Ok(())
+
+pub fn Result[str, IoError] read_link(str path):
+    Slice[u8] ps = path.as_slice()
+    if(ps.length == 0usize or has_nul(ps)):
+        return Result::[str, IoError].Err(IoError.InvalidPath)
+    u8[4096] buf = [0u8; 4096]
+    usize olen = 0usize
+    unsafe:
+        i32 rc = artha_fs_readlink(ps.as_ptr(), ps.length, buf.as_mut_ptr(), 4096usize, addr_of_mut(olen))
+        if(rc != SYS_OK):
+            return Result::[str, IoError].Err(io_err_from_sys(rc))
+        return Result::[str, IoError].Ok(str_from_raw_utf8(buf.as_ptr(), olen))
+
+pub fn Result[(), IoError] set_permissions(str path, u32 mode):
+    Slice[u8] ps = path.as_slice()
+    if(ps.length == 0usize or has_nul(ps)):
+        return Result::[(), IoError].Err(IoError.InvalidPath)
+    unsafe:
+        i32 rc = artha_fs_chmod(ps.as_ptr(), ps.length, mode)
+        if(rc != SYS_OK):
+            return Result::[(), IoError].Err(io_err_from_sys(rc))
+    return Result::[(), IoError].Ok(())
+
+pub fn Result[str, IoError] getcwd():
+    u8[4096] buf = [0u8; 4096]
+    usize olen = 0usize
+    unsafe:
+        i32 rc = artha_fs_getcwd(buf.as_mut_ptr(), 4096usize, addr_of_mut(olen))
+        if(rc != SYS_OK):
+            return Result::[str, IoError].Err(io_err_from_sys(rc))
+        return Result::[str, IoError].Ok(str_from_raw_utf8(buf.as_ptr(), olen))
+
+pub fn Result[(), IoError] chdir(str path):
+    Slice[u8] ps = path.as_slice()
+    if(ps.length == 0usize or has_nul(ps)):
+        return Result::[(), IoError].Err(IoError.InvalidPath)
+    unsafe:
+        i32 rc = artha_fs_chdir(ps.as_ptr(), ps.length)
+        if(rc != SYS_OK):
+            return Result::[(), IoError].Err(io_err_from_sys(rc))
+    return Result::[(), IoError].Ok(())
+
+// Deterministic directory iterator handle.
+pub struct DirIter:
+    *mut u8 handle
+
+    pub fn Result[Self, IoError] open(str path):
+        Slice[u8] ps = path.as_slice()
+        if(ps.length == 0usize or has_nul(ps)):
+            return Result::[Self, IoError].Err(IoError.InvalidPath)
+        i32 err = 0
+        unsafe:
+            *mut u8 h = artha_dir_open(ps.as_ptr(), ps.length, addr_of_mut(err))
+            if(h.is_null()):
+                return Result::[Self, IoError].Err(io_err_from_sys(err))
+            return Result::[Self, IoError].Ok(DirIter(handle: h))
+
+    pub fn Result[Option[str], IoError] next_name(inout self):
+        if(self.handle.is_null()):
+            return Result::[Option[str], IoError].Ok(Option::[str].None)
+        u8[1024] buf = [0u8; 1024]
+        usize olen = 0usize
+        u32 ft = 0u32
+        unsafe:
+            i32 rc = artha_dir_next(self.handle, buf.as_mut_ptr(), 1024usize, addr_of_mut(olen), addr_of_mut(ft))
+            if(rc == 0):
+                return Result::[Option[str], IoError].Ok(Option::[str].None)
+            if(rc < 0):
+                return Result::[Option[str], IoError].Err(io_err_from_sys(rc))
+            Slice[u8] view = slice_from_raw_parts::[u8](buf.as_ptr(), olen)
+            if(not is_valid_utf8(view)):
+                return Result::[Option[str], IoError].Err(IoError.InvalidUtf8)
+            return Result::[Option[str], IoError].Ok(Option::[str].Some(str_from_raw_utf8(buf.as_ptr(), olen)))
+
+    pub fn Result[Option[Vec[u8]], IoError] next_name_bytes(inout self):
+        if(self.handle.is_null()):
+            return Result::[Option[Vec[u8]], IoError].Ok(Option::[Vec[u8]].None)
+        u8[1024] buf = [0u8; 1024]
+        usize olen = 0usize
+        u32 ft = 0u32
+        unsafe:
+            i32 rc = artha_dir_next(self.handle, buf.as_mut_ptr(), 1024usize, addr_of_mut(olen), addr_of_mut(ft))
+            if(rc == 0):
+                return Result::[Option[Vec[u8]], IoError].Ok(Option::[Vec[u8]].None)
+            if(rc < 0):
+                return Result::[Option[Vec[u8]], IoError].Err(io_err_from_sys(rc))
+            Vec[u8] out = Vec::[u8].with_capacity(olen)
             usize i = 0usize
-            while(i < n):
-                out.add(chunk[i as int])
+            while(i < olen):
+                out.push(buf[i as int])
                 i += 1usize
-            total += n
-        int ferr = ferror(f)
-        int crc = fclose(f)
-        if(ferr != 0 or crc != 0):
-            return Result::[usize, IoError].Err(IoError.IoFailed)
-        return Result::[usize, IoError].Ok(total)
+            return Result::[Option[Vec[u8]], IoError].Ok(Option::[Vec[u8]].Some(move out))
+
+    fn drop(inout self):
+        if(not self.handle.is_null()):
+            unsafe:
+                artha_dir_close(self.handle)
+            self.handle = 0 as *mut u8
+
+// Recursive directory removal (never follows symlinks!).
+pub fn Result[(), IoError] remove_dir_all(str path):
+    Metadata md = try symlink_metadata(path)
+    if(not md.is_dir()):
+        return remove_file(path)
+    DirIter it = try DirIter.open(path)
+    Vec[u8] packed = Vec::[u8].new()
+    Vec[usize] starts = Vec::[usize].new()
+    Vec[usize] lens = Vec::[usize].new()
+    loop:
+        Option[Vec[u8]] next = try it.next_name_bytes()
+        match(next):
+            case Option.None:
+                break
+            case Option.Some(nb):
+                starts.push(packed.len)
+                lens.push(nb.len)
+                usize j = 0usize
+                while(j < nb.len):
+                    unsafe:
+                        packed.push(*(nb.ptr.add(j)))
+                    j += 1usize
+    usize i = 0usize
+    while(i < starts.len):
+        usize st = 0usize
+        usize ln = 0usize
+        match(starts.get(i)):
+            case Option.Some(x):
+                st = x
+            case Option.None:
+                break
+        match(lens.get(i)):
+            case Option.Some(x):
+                ln = x
+            case Option.None:
+                break
+        str name = ""
+        unsafe:
+            name = str_from_raw_utf8(packed.ptr.add(st) as *const u8, ln)
+        str child = join(path, name)
+        try remove_dir_all(child)
+        i += 1usize
+    return remove_dir(path)

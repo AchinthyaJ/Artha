@@ -1,0 +1,185 @@
+// Audited cryptographic primitives backed by OpenSSL libcrypto.
+// Zero custom cryptographic algorithms or protocols.
+// Secure defaults: AES-256-GCM (AEAD), SHA-256/512, HMAC-SHA256,
+// PBKDF2-HMAC-SHA256 (>= 210_000 recommended), Ed25519, CSPRNG, constant-time eq.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+
+#[link(native = "artha_crypto")]
+#[link(name = "crypto")]
+extern "C":
+    fn i32 artha_crypto_random_bytes(*mut u8 buf, usize len)
+    fn i32 artha_crypto_ct_eq(*const u8 a, *const u8 b, usize len)
+    fn artha_crypto_zeroize(*mut u8 buf, usize len)
+    fn i32 artha_crypto_sha256(*const u8 data, usize len, *mut u8 out32)
+    fn i32 artha_crypto_sha512(*const u8 data, usize len, *mut u8 out64)
+    fn i32 artha_crypto_hmac_sha256(*const u8 key, usize key_len, *const u8 data, usize data_len, *mut u8 out32)
+    fn i32 artha_crypto_aead_seal(*const u8 key32, *const u8 nonce12, *const u8 aad, usize aad_len, *const u8 pt, usize pt_len, *mut u8 ct_out, *mut u8 tag16_out)
+    fn i32 artha_crypto_aead_open(*const u8 key32, *const u8 nonce12, *const u8 aad, usize aad_len, *const u8 ct, usize ct_len, *const u8 tag16, *mut u8 pt_out)
+    fn i32 artha_crypto_pbkdf2_sha256(*const u8 password, usize pass_len, *const u8 salt, usize salt_len, u32 iterations, *mut u8 out_key, usize key_len)
+    fn i32 artha_crypto_ed25519_keygen(*mut u8 priv32, *mut u8 pub32)
+    fn i32 artha_crypto_ed25519_sign(*const u8 priv32, *const u8 msg, usize msg_len, *mut u8 sig64)
+    fn i32 artha_crypto_ed25519_verify(*const u8 pub32, *const u8 msg, usize msg_len, *const u8 sig64)
+
+pub const u32 DEFAULT_PBKDF2_ITERS = 210000u32
+
+pub enum CryptoError:
+    InvalidArgument
+    Failed
+    AuthenticationFailed
+
+pub fn str crypto_error_message(CryptoError e):
+    match(e):
+        case CryptoError.InvalidArgument:
+            return "invalid key, nonce, or buffer length"
+        case CryptoError.Failed:
+            return "cryptographic operation failed"
+        case CryptoError.AuthenticationFailed:
+            return "authentication tag or signature verification failed"
+    return "crypto error"
+
+pub fn Result[Vec[u8], CryptoError] random_bytes(usize len):
+    Vec[u8] buf = Vec::[u8].with_capacity(len)
+    unsafe:
+        if(artha_crypto_random_bytes(buf.ptr, len) != 0):
+            return Result::[Vec[u8], CryptoError].Err(CryptoError.Failed)
+        buf.len = len
+    return Result::[Vec[u8], CryptoError].Ok(move buf)
+
+// Constant-time byte slice equality (prevents timing side-channels).
+pub fn bool constant_time_eq(Slice[u8] a, Slice[u8] b):
+    if(a.length != b.length):
+        return false
+    unsafe:
+        return artha_crypto_ct_eq(a.as_ptr(), b.as_ptr(), a.length) == 1
+
+pub fn zeroize(inout MutSlice[u8] buf):
+    unsafe:
+        artha_crypto_zeroize(buf.as_mut_ptr(), buf.length)
+
+pub fn str to_hex(Slice[u8] data):
+    StringBuilder sb = StringBuilder.with_capacity(data.length * 2usize)
+    usize i = 0usize
+    while(i < data.length):
+        u8 b = data[i]
+        u8 hi = b >> 4u8
+        u8 lo = b & 15u8
+        if(hi < 10u8):
+            sb.push_byte(48u8 + hi)
+        else:
+            sb.push_byte(87u8 + hi)
+        if(lo < 10u8):
+            sb.push_byte(48u8 + lo)
+        else:
+            sb.push_byte(87u8 + lo)
+        i += 1usize
+    return sb.to_str()
+
+pub fn Result[u8[32], CryptoError] sha256(Slice[u8] data):
+    u8[32] out = [0u8; 32]
+    unsafe:
+        if(artha_crypto_sha256(data.as_ptr(), data.length, out.as_mut_ptr()) != 0):
+            return Result::[u8[32], CryptoError].Err(CryptoError.Failed)
+    return Result::[u8[32], CryptoError].Ok(out)
+
+pub fn Result[u8[64], CryptoError] sha512(Slice[u8] data):
+    u8[64] out = [0u8; 64]
+    unsafe:
+        if(artha_crypto_sha512(data.as_ptr(), data.length, out.as_mut_ptr()) != 0):
+            return Result::[u8[64], CryptoError].Err(CryptoError.Failed)
+    return Result::[u8[64], CryptoError].Ok(out)
+
+pub fn Result[u8[32], CryptoError] hmac_sha256(Slice[u8] key, Slice[u8] data):
+    u8[32] out = [0u8; 32]
+    unsafe:
+        if(artha_crypto_hmac_sha256(key.as_ptr(), key.length, data.as_ptr(), data.length, out.as_mut_ptr()) != 0):
+            return Result::[u8[32], CryptoError].Err(CryptoError.Failed)
+    return Result::[u8[32], CryptoError].Ok(out)
+
+// AES-256-GCM authenticated encryption: returns ciphertext || 16-byte tag.
+pub fn Result[Vec[u8], CryptoError] aead_encrypt(Slice[u8] key32, Slice[u8] nonce12, Slice[u8] aad, Slice[u8] plaintext):
+    if(key32.length != 32usize or nonce12.length != 12usize):
+        return Result::[Vec[u8], CryptoError].Err(CryptoError.InvalidArgument)
+    if(plaintext.length > 9223372036854775807usize - 16usize):
+        return Result::[Vec[u8], CryptoError].Err(CryptoError.InvalidArgument)
+    Vec[u8] out = Vec::[u8].with_capacity(plaintext.length + 16usize)
+    unsafe:
+        i32 rc = artha_crypto_aead_seal(
+            key32.as_ptr(), nonce12.as_ptr(),
+            aad.as_ptr(), aad.length,
+            plaintext.as_ptr(), plaintext.length,
+            out.ptr, out.ptr.add(plaintext.length)
+        )
+        if(rc != 0):
+            return Result::[Vec[u8], CryptoError].Err(CryptoError.Failed)
+        out.len = plaintext.length + 16usize
+    return Result::[Vec[u8], CryptoError].Ok(move out)
+
+// AES-256-GCM authenticated decryption: expects ciphertext || 16-byte tag.
+pub fn Result[Vec[u8], CryptoError] aead_decrypt(Slice[u8] key32, Slice[u8] nonce12, Slice[u8] aad, Slice[u8] ct_with_tag):
+    if(key32.length != 32usize or nonce12.length != 12usize or ct_with_tag.length < 16usize):
+        return Result::[Vec[u8], CryptoError].Err(CryptoError.InvalidArgument)
+    usize ct_len = ct_with_tag.length - 16usize
+    Vec[u8] pt = Vec::[u8].with_capacity(ct_len)
+    unsafe:
+        i32 rc = artha_crypto_aead_open(
+            key32.as_ptr(), nonce12.as_ptr(),
+            aad.as_ptr(), aad.length,
+            ct_with_tag.as_ptr(), ct_len,
+            ct_with_tag.as_ptr().add(ct_len),
+            pt.ptr
+        )
+        if(rc == -3):
+            return Result::[Vec[u8], CryptoError].Err(CryptoError.AuthenticationFailed)
+        if(rc != 0):
+            return Result::[Vec[u8], CryptoError].Err(CryptoError.Failed)
+        pt.len = ct_len
+    return Result::[Vec[u8], CryptoError].Ok(move pt)
+
+// Password hashing via PBKDF2-HMAC-SHA256 (default >= 210_000 iterations).
+pub fn Result[Vec[u8], CryptoError] pbkdf2_sha256(Slice[u8] password, Slice[u8] salt, u32 iterations, usize out_len):
+    if(iterations == 0u32 or out_len == 0usize):
+        return Result::[Vec[u8], CryptoError].Err(CryptoError.InvalidArgument)
+    Vec[u8] dk = Vec::[u8].with_capacity(out_len)
+    unsafe:
+        if(artha_crypto_pbkdf2_sha256(password.as_ptr(), password.length, salt.as_ptr(), salt.length, iterations, dk.ptr, out_len) != 0):
+            return Result::[Vec[u8], CryptoError].Err(CryptoError.Failed)
+        dk.len = out_len
+    return Result::[Vec[u8], CryptoError].Ok(move dk)
+
+// Ed25519 key generation, signing, and verification.
+pub struct Ed25519Keypair:
+    pub u8[32] secret
+    pub u8[32] public
+
+    pub fn Result[Self, CryptoError] generate():
+        u8[32] sk = [0u8; 32]
+        u8[32] pk = [0u8; 32]
+        unsafe:
+            if(artha_crypto_ed25519_keygen(sk.as_mut_ptr(), pk.as_mut_ptr()) != 0):
+                return Result::[Self, CryptoError].Err(CryptoError.Failed)
+        return Result::[Self, CryptoError].Ok(Ed25519Keypair(secret: sk, public: pk))
+
+    pub fn Result[u8[64], CryptoError] sign(self, Slice[u8] msg):
+        u8[32] sk = self.secret
+        u8[64] sig = [0u8; 64]
+        unsafe:
+            i32 rc = artha_crypto_ed25519_sign(sk.as_ptr(), msg.as_ptr(), msg.length, sig.as_mut_ptr())
+            artha_crypto_zeroize(sk.as_mut_ptr(), 32usize)
+            if(rc != 0):
+                return Result::[u8[64], CryptoError].Err(CryptoError.Failed)
+        return Result::[u8[64], CryptoError].Ok(sig)
+
+    fn drop(inout self):
+        int i = 0
+        while(i < 32):
+            self.secret[i] = 0u8
+            i += 1
+
+pub fn bool ed25519_verify(Slice[u8] pub32, Slice[u8] msg, Slice[u8] sig64):
+    if(pub32.length != 32usize or sig64.length != 64usize):
+        return false
+    unsafe:
+        return artha_crypto_ed25519_verify(pub32.as_ptr(), msg.as_ptr(), msg.length, sig64.as_ptr()) == 0

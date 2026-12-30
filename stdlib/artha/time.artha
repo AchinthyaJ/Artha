@@ -1,0 +1,275 @@
+// Monotonic clocks, wall-clock timestamps, durations, deadlines, sleeping,
+// UTC date/time conversion, and high-resolution benchmarking helpers.
+// Strictly distinguishes monotonic `Instant` from wall-clock `SystemTime`.
+
+import artha.core.option
+import artha.sys
+
+pub enum TimeError:
+    ClockFailed
+    InvalidDateTime
+    Overflow
+
+pub fn str time_error_message(TimeError e):
+    match(e):
+        case TimeError.ClockFailed:
+            return "operating system clock query failed"
+        case TimeError.InvalidDateTime:
+            return "invalid calendar date or time component"
+        case TimeError.Overflow:
+            return "time calculation overflowed"
+    return "time error"
+
+pub struct Duration:
+    pub u64 secs
+    pub u32 nanos
+
+    pub fn Self from_secs(u64 secs):
+        return Duration(secs: secs, nanos: 0u32)
+
+    pub fn Self from_millis(u64 ms):
+        return Duration(secs: ms / 1000u64, nanos: ((ms % 1000u64) * 1000000u64) as u32)
+
+    pub fn Self from_micros(u64 us):
+        return Duration(secs: us / 1000000u64, nanos: ((us % 1000000u64) * 1000u64) as u32)
+
+    pub fn Self from_nanos(u64 ns):
+        return Duration(secs: ns / 1000000000u64, nanos: (ns % 1000000000u64) as u32)
+
+    pub fn u64 as_nanos(self):
+        return self.secs * 1000000000u64 + (self.nanos as u64)
+
+    pub fn u64 as_micros(self):
+        return self.secs * 1000000u64 + ((self.nanos / 1000u32) as u64)
+
+    pub fn u64 as_millis(self):
+        return self.secs * 1000u64 + ((self.nanos / 1000000u32) as u64)
+
+    pub fn f64 as_secs_f64(self):
+        return (self.secs as f64) + ((self.nanos as f64) / 1000000000.0)
+
+    pub fn Self add_saturating(self, Duration other):
+        u64 nsum = (self.nanos as u64) + (other.nanos as u64)
+        u64 carry = nsum / 1000000000u64
+        u32 nrem = (nsum % 1000000000u64) as u32
+        if(self.secs > 18446744073709551615u64 - other.secs):
+            return Duration(secs: 18446744073709551615u64, nanos: 999999999u32)
+        u64 s = self.secs + other.secs
+        if(s > 18446744073709551615u64 - carry):
+            return Duration(secs: 18446744073709551615u64, nanos: 999999999u32)
+        return Duration(secs: s + carry, nanos: nrem)
+
+    pub fn Self sub_saturating(self, Duration other):
+        if(self.secs < other.secs or (self.secs == other.secs and self.nanos <= other.nanos)):
+            return Duration(secs: 0u64, nanos: 0u32)
+        u64 s = self.secs - other.secs
+        i64 n = (self.nanos as i64) - (other.nanos as i64)
+        if(n < 0i64):
+            s -= 1u64
+            n += 1000000000i64
+        return Duration(secs: s, nanos: n as u32)
+
+// Monotonic clock instant (safe for elapsed-time & deadlines; never jumps backwards).
+pub struct Instant:
+    u64 ns
+
+    pub fn Result[Self, TimeError] try_now():
+        u64 out = 0u64
+        unsafe:
+            if(artha_time_monotonic_ns(addr_of_mut(out)) != SYS_OK):
+                return Result::[Self, TimeError].Err(TimeError.ClockFailed)
+        return Result::[Self, TimeError].Ok(Instant(ns: out))
+
+    pub fn Self now():
+        u64 out = 0u64
+        unsafe:
+            artha_time_monotonic_ns(addr_of_mut(out))
+        return Instant(ns: out)
+
+    pub fn u64 as_nanos(self):
+        return self.ns
+
+    pub fn Duration elapsed(self):
+        Instant n = Instant.now()
+        if(n.ns <= self.ns):
+            return Duration.from_nanos(0u64)
+        return Duration.from_nanos(n.ns - self.ns)
+
+    pub fn Duration duration_since(self, Instant earlier):
+        if(self.ns <= earlier.ns):
+            return Duration.from_nanos(0u64)
+        return Duration.from_nanos(self.ns - earlier.ns)
+
+    pub fn bool is_after(self, Instant other):
+        return self.ns > other.ns
+
+// Monotonic deadline helper.
+pub struct Deadline:
+    u64 end_ns
+
+    pub fn Self after(Duration d):
+        Instant now = Instant.now()
+        u64 dns = d.as_nanos()
+        if(now.ns > 18446744073709551615u64 - dns):
+            return Deadline(end_ns: 18446744073709551615u64)
+        return Deadline(end_ns: now.ns + dns)
+
+    pub fn bool is_expired(self):
+        return Instant.now().ns >= self.end_ns
+
+    pub fn Duration remaining(self):
+        u64 now = Instant.now().ns
+        if(now >= self.end_ns):
+            return Duration.from_nanos(0u64)
+        return Duration.from_nanos(self.end_ns - now)
+
+// Wall-clock timestamp (Unix epoch seconds + nanoseconds; may jump on NTP sync).
+pub struct SystemTime:
+    pub i64 secs
+    pub u32 nanos
+
+    pub fn Result[Self, TimeError] try_now():
+        i64 s = 0i64
+        i64 ns = 0i64
+        unsafe:
+            if(artha_time_realtime_ns(addr_of_mut(s), addr_of_mut(ns)) != SYS_OK):
+                return Result::[Self, TimeError].Err(TimeError.ClockFailed)
+        return Result::[Self, TimeError].Ok(SystemTime(secs: s, nanos: ns as u32))
+
+    pub fn Self now():
+        i64 s = 0i64
+        i64 ns = 0i64
+        unsafe:
+            artha_time_realtime_ns(addr_of_mut(s), addr_of_mut(ns))
+        return SystemTime(secs: s, nanos: ns as u32)
+
+    pub fn i64 unix_secs(self):
+        return self.secs
+
+    pub fn i64 unix_millis(self):
+        return self.secs * 1000i64 + ((self.nanos / 1000000u32) as i64)
+
+    pub fn Result[DateTime, TimeError] to_utc(self):
+        RawDateTime raw = RawDateTime(year: 0, month: 0, day: 0, hour: 0, minute: 0, second: 0, weekday: 0, yearday: 0)
+        unsafe:
+            if(artha_time_epoch_to_utc(self.secs, addr_of_mut(raw)) != SYS_OK):
+                return Result::[DateTime, TimeError].Err(TimeError.InvalidDateTime)
+        return Result::[DateTime, TimeError].Ok(DateTime(
+            year: raw.year,
+            month: raw.month,
+            day: raw.day,
+            hour: raw.hour,
+            minute: raw.minute,
+            second: raw.second,
+            weekday: raw.weekday,
+            yearday: raw.yearday
+        ))
+
+pub struct DateTime:
+    pub i32 year
+    pub i32 month
+    pub i32 day
+    pub i32 hour
+    pub i32 minute
+    pub i32 second
+    pub i32 weekday
+    pub i32 yearday
+
+    pub fn Result[i64, TimeError] to_unix_secs(self):
+        RawDateTime raw = RawDateTime(
+            year: self.year,
+            month: self.month,
+            day: self.day,
+            hour: self.hour,
+            minute: self.minute,
+            second: self.second,
+            weekday: self.weekday,
+            yearday: self.yearday
+        )
+        i64 sec = 0i64
+        unsafe:
+            if(artha_time_utc_to_epoch(addr_of(raw), addr_of_mut(sec)) != SYS_OK):
+                return Result::[i64, TimeError].Err(TimeError.InvalidDateTime)
+        return Result::[i64, TimeError].Ok(sec)
+
+    pub fn str to_iso8601(self):
+        u8[20] buf = [0u8; 20]
+        i32 y = self.year
+        if(y < 0):
+            y = 0
+        if(y > 9999):
+            y = 9999
+        buf[0] = (48 + (y / 1000) % 10) as u8
+        buf[1] = (48 + (y / 100) % 10) as u8
+        buf[2] = (48 + (y / 10) % 10) as u8
+        buf[3] = (48 + y % 10) as u8
+        buf[4] = 45u8 // '-'
+        buf[5] = (48 + (self.month / 10) % 10) as u8
+        buf[6] = (48 + self.month % 10) as u8
+        buf[7] = 45u8 // '-'
+        buf[8] = (48 + (self.day / 10) % 10) as u8
+        buf[9] = (48 + self.day % 10) as u8
+        buf[10] = 84u8 // 'T'
+        buf[11] = (48 + (self.hour / 10) % 10) as u8
+        buf[12] = (48 + self.hour % 10) as u8
+        buf[13] = 58u8 // ':'
+        buf[14] = (48 + (self.minute / 10) % 10) as u8
+        buf[15] = (48 + self.minute % 10) as u8
+        buf[16] = 58u8 // ':'
+        buf[17] = (48 + (self.second / 10) % 10) as u8
+        buf[18] = (48 + self.second % 10) as u8
+        buf[19] = 90u8 // 'Z'
+        unsafe:
+            return str_from_raw_utf8(buf.as_ptr(), 20usize)
+
+pub fn u64 monotonic_ns():
+    return Instant.now().as_nanos()
+
+pub fn sleep(Duration d):
+    unsafe:
+        artha_time_sleep_ns(d.as_nanos())
+
+pub fn sleep_ms(u64 ms):
+    unsafe:
+        artha_time_sleep_ns(ms * 1000000u64)
+
+pub fn sleep_ns(u64 ns):
+    unsafe:
+        artha_time_sleep_ns(ns)
+
+// High-resolution monotonic benchmark timer helper.
+pub struct Stopwatch:
+    u64 start_ns
+    u64 accum_ns
+    bool running
+
+    pub fn Self start():
+        return Stopwatch(start_ns: monotonic_ns(), accum_ns: 0u64, running: true)
+
+    pub fn Self paused():
+        return Stopwatch(start_ns: 0u64, accum_ns: 0u64, running: false)
+
+    pub fn resume(inout self):
+        if(not self.running):
+            self.start_ns = monotonic_ns()
+            self.running = true
+
+    pub fn stop(inout self):
+        if(self.running):
+            u64 now = monotonic_ns()
+            if(now > self.start_ns):
+                self.accum_ns += now - self.start_ns
+            self.running = false
+
+    pub fn reset(inout self):
+        self.accum_ns = 0u64
+        if(self.running):
+            self.start_ns = monotonic_ns()
+
+    pub fn Duration elapsed(self):
+        u64 total = self.accum_ns
+        if(self.running):
+            u64 now = monotonic_ns()
+            if(now > self.start_ns):
+                total += now - self.start_ns
+        return Duration.from_nanos(total)
