@@ -6,10 +6,10 @@ struct Timespec:
     i64 nsec
 
 extern "C":
-    fn i32 clock_gettime(i32 clk_id, *mut Timespec tp)
+    fn i32 clock_gettime(i32 clk_id, *mut u8 tp)
 
 pub fn u64 monotonic_ns():
     ts = Timespec(sec: 0i64, nsec: 0i64)
     unsafe:
-        clock_gettime(1, addr_of_mut(ts))
+        clock_gettime(1, addr_of_mut(ts) as *mut u8)
     return (ts.sec as u64) * 1000000000u64 + (ts.nsec as u64)

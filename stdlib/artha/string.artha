@@ -131,10 +131,15 @@ pub struct StringBuilder:
         if(bs.length == 0usize):
             return
         self.buf.reserve(bs.length)
+        usize base = self.buf.len
         usize i = 0usize
-        while(i < bs.length):
-            self.buf.push(bs[i])
-            i += 1usize
+        unsafe:
+            *mut u8 dst = self.buf.ptr.add(base)
+            *const u8 src = bs.as_ptr()
+            while(i < bs.length):
+                *(dst.add(i)) = *(src.add(i))
+                i += 1usize
+        self.buf.len = base + bs.length
 
     pub fn push_str(inout self, str s):
         self.push_bytes(s.as_slice())
@@ -161,20 +166,27 @@ pub struct StringBuilder:
             self.buf.push((128u32 | (cp & 63u32)) as u8)
 
     pub fn push_u64(inout self, u64 val):
-        u8[32] tmp = [0u8; 32]
-        int pos = 31
-        u64 v = val
-        if(v == 0u64):
+        if(val == 0u64):
             self.buf.push(48u8)
             return
+        self.buf.reserve(20usize)
+        u8[20] tmp = [0u8; 20]
+        usize pos = 20usize
+        u64 v = val
         while(v > 0u64):
-            tmp[pos] = ((v % 10u64) + 48u64) as u8
-            v = v / 10u64
-            pos -= 1
-        int i = pos + 1
-        while(i < 32):
-            self.buf.push(tmp[i])
-            i += 1
+            pos -= 1usize
+            u64 q = v / 10u64
+            tmp[pos] = ((v - q * 10u64) + 48u64) as u8
+            v = q
+        usize n = 20usize - pos
+        usize base = self.buf.len
+        usize i = 0usize
+        unsafe:
+            *mut u8 dst = self.buf.ptr.add(base)
+            while(i < n):
+                *(dst.add(i)) = tmp[pos + i]
+                i += 1usize
+        self.buf.len = base + n
 
     pub fn push_i64(inout self, i64 val):
         if(val >= 0i64):

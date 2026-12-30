@@ -466,9 +466,16 @@ fn u8 next_b(inout Parser p):
 
 fn skip_ws(inout Parser p):
     while(p.pos < p.len):
-        u8 b = peek_b(p)
-        if(b == 32u8 or b == 9u8 or b == 10u8 or b == 13u8):
-            next_b(p)
+        u8 b = 0u8
+        unsafe:
+            b = *(p.ptr.add(p.pos))
+        if(b == 32u8 or b == 9u8 or b == 13u8):
+            p.pos += 1usize
+            p.col += 1usize
+        elif(b == 10u8):
+            p.pos += 1usize
+            p.line += 1usize
+            p.col = 1usize
         else:
             break
 
@@ -522,6 +529,30 @@ fn Result[SpanRes, JsonError] parse_string_into(inout Parser p, inout JsonDoc do
     next_b(p)
     usize start = doc.text.len
     while(p.pos < p.len):
+        // Fast path: scan unescaped ASCII/UTF-8 run and bulk-copy in one shot.
+        usize run_start = p.pos
+        while(p.pos < p.len):
+            u8 rb = 0u8
+            unsafe:
+                rb = *(p.ptr.add(p.pos))
+            if(rb == 34u8 or rb == 92u8 or rb < 32u8):
+                break
+            p.pos += 1usize
+        usize run_len = p.pos - run_start
+        if(run_len > 0usize):
+            p.col += run_len
+            doc.text.reserve(run_len)
+            usize base = doc.text.len
+            usize ri = 0usize
+            unsafe:
+                *mut u8 dst = doc.text.ptr.add(base)
+                *const u8 src = p.ptr.add(run_start)
+                while(ri < run_len):
+                    *(dst.add(ri)) = *(src.add(ri))
+                    ri += 1usize
+            doc.text.len = base + run_len
+        if(p.pos >= p.len):
+            break
         u8 b = next_b(p)
         if(b == 34u8):
             return Result::[SpanRes, JsonError].Ok(SpanRes(start: start, len: doc.text.len - start))
@@ -605,8 +636,12 @@ fn bool entry_key_eq(JsonDoc doc, usize s1, usize l1, usize s2, usize l2):
 
 fn Result[usize, JsonError] parse_number(inout Parser p, inout JsonDoc doc):
     usize start = p.pos
+    bool neg = false
     bool is_float = false
+    bool int_overflow = false
+    u64 acc = 0u64
     if(p.pos < p.len and peek_b(p) == 45u8):
+        neg = true
         next_b(p)
     if(p.pos >= p.len):
         return Result::[usize, JsonError].Err(make_err(p, JsonErrorKind.InvalidNumber, "expected digit in number"))
@@ -616,8 +651,20 @@ fn Result[usize, JsonError] parse_number(inout Parser p, inout JsonDoc doc):
         if(p.pos < p.len and peek_b(p) >= 48u8 and peek_b(p) <= 57u8):
             return Result::[usize, JsonError].Err(make_err(p, JsonErrorKind.InvalidNumber, "leading zeros are forbidden in JSON"))
     elif(first >= 49u8 and first <= 57u8):
-        while(p.pos < p.len and peek_b(p) >= 48u8 and peek_b(p) <= 57u8):
-            next_b(p)
+        while(p.pos < p.len):
+            u8 d = 0u8
+            unsafe:
+                d = *(p.ptr.add(p.pos))
+            if(d < 48u8 or d > 57u8):
+                break
+            u64 digit = (d - 48u8) as u64
+            if(not int_overflow):
+                if(acc > 922337203685477580u64 or (acc == 922337203685477580u64 and ((not neg and digit > 7u64) or (neg and digit > 8u64)))):
+                    int_overflow = true
+                else:
+                    acc = acc * 10u64 + digit
+            p.pos += 1usize
+            p.col += 1usize
     else:
         return Result::[usize, JsonError].Err(make_err(p, JsonErrorKind.InvalidNumber, "expected digit in number"))
     if(p.pos < p.len and peek_b(p) == 46u8):
@@ -640,25 +687,30 @@ fn Result[usize, JsonError] parse_number(inout Parser p, inout JsonDoc doc):
             expd += 1
         if(expd == 0):
             return Result::[usize, JsonError].Err(make_err(p, JsonErrorKind.InvalidNumber, "expected digit in exponent"))
+    // Zero-allocation fast path for exact i64 integers.
+    if(not is_float and not int_overflow):
+        i64 iv = 0i64
+        if(neg):
+            if(acc == 9223372036854775808u64):
+                iv = -9223372036854775807i64 - 1i64
+            else:
+                iv = 0i64 - (acc as i64)
+        else:
+            iv = acc as i64
+        return Result::[usize, JsonError].Ok(push_node(doc, JsonNode(
+            kind: JsonKind.Number,
+            bool_val: false,
+            num_val: iv as f64,
+            int_val: iv,
+            is_int: true,
+            str_start: 0usize,
+            str_len: 0usize,
+            child_start: 0usize,
+            child_len: 0usize
+        )))
     usize slen = p.pos - start
     unsafe:
         str nstr = str_from_raw_utf8(p.ptr.add(start), slen)
-        if(not is_float):
-            match(parse_i64(nstr)):
-                case Result.Ok(iv):
-                    return Result::[usize, JsonError].Ok(push_node(doc, JsonNode(
-                        kind: JsonKind.Number,
-                        bool_val: false,
-                        num_val: iv as f64,
-                        int_val: iv,
-                        is_int: true,
-                        str_start: 0usize,
-                        str_len: 0usize,
-                        child_start: 0usize,
-                        child_len: 0usize
-                    )))
-                case Result.Err(_):
-                    is_float = true
         match(parse_f64(nstr)):
             case Result.Ok(fv):
                 return Result::[usize, JsonError].Ok(push_node(doc, JsonNode(
@@ -825,6 +877,15 @@ pub fn Result[JsonDoc, JsonError] parse_bytes_with_options(Slice[u8] input, Json
             opts: opts
         )
         JsonDoc doc = JsonDoc.empty()
+        if(input.length >= 64usize):
+            usize est_nodes = input.length / 8usize
+            if(est_nodes > 131072usize):
+                est_nodes = 131072usize
+            doc.nodes.reserve(est_nodes)
+            usize est_text = input.length / 2usize
+            if(est_text > 1048576usize):
+                est_text = 1048576usize
+            doc.text.reserve(est_text)
         usize root = try parse_value(p, doc, 0usize)
         skip_ws(p)
         if(p.pos != p.len):

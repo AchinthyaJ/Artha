@@ -166,11 +166,18 @@ pub struct BufReader:
             usize end = self.pos
             if(found_nl):
                 end -= 1usize
-            usize i = start
-            while(i < end):
+            usize chunk_len = end - start
+            if(chunk_len > 0usize):
+                line.reserve(chunk_len)
+                usize base = line.len
+                usize i = 0usize
                 unsafe:
-                    line.push(*(self.buf.ptr.add(i)))
-                i += 1usize
+                    *mut u8 dst = line.ptr.add(base)
+                    *const u8 src = self.buf.ptr.add(start) as *const u8
+                    while(i < chunk_len):
+                        *(dst.add(i)) = *(src.add(i))
+                        i += 1usize
+                line.len = base + chunk_len
             if(found_nl):
                 if(line.len > 0usize):
                     match(line.last()):
@@ -205,11 +212,15 @@ pub struct BufReader:
             if(max_bytes > 0usize and out.len + avail > max_bytes):
                 return Result::[Vec[u8], StreamError].Err(StreamError.InvalidData)
             out.reserve(avail)
+            usize base = out.len
             usize i = 0usize
-            while(i < avail):
-                unsafe:
-                    out.push(*(self.buf.ptr.add(self.pos + i)))
-                i += 1usize
+            unsafe:
+                *mut u8 dst = out.ptr.add(base)
+                *const u8 src = self.buf.ptr.add(self.pos) as *const u8
+                while(i < avail):
+                    *(dst.add(i)) = *(src.add(i))
+                    i += 1usize
+            out.len = base + avail
             self.pos = self.filled
 
     pub fn close_now(inout self):

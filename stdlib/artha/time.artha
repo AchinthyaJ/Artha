@@ -5,6 +5,14 @@
 import artha.core.option
 import artha.sys
 
+#[repr(C)]
+struct PosixTimespec:
+    i64 sec
+    i64 nsec
+
+extern "C":
+    fn i32 clock_gettime(i32 clk_id, *mut u8 tp)
+
 pub enum TimeError:
     ClockFailed
     InvalidDateTime
@@ -74,17 +82,17 @@ pub struct Instant:
     u64 ns
 
     pub fn Result[Self, TimeError] try_now():
-        u64 out = 0u64
+        PosixTimespec ts = PosixTimespec(sec: 0i64, nsec: 0i64)
         unsafe:
-            if(artha_time_monotonic_ns(addr_of_mut(out)) != SYS_OK):
+            if(clock_gettime(1, addr_of_mut(ts) as *mut u8) != 0):
                 return Result::[Self, TimeError].Err(TimeError.ClockFailed)
-        return Result::[Self, TimeError].Ok(Instant(ns: out))
+        return Result::[Self, TimeError].Ok(Instant(ns: (ts.sec as u64) * 1000000000u64 + (ts.nsec as u64)))
 
     pub fn Self now():
-        u64 out = 0u64
+        PosixTimespec ts = PosixTimespec(sec: 0i64, nsec: 0i64)
         unsafe:
-            artha_time_monotonic_ns(addr_of_mut(out))
-        return Instant(ns: out)
+            clock_gettime(1, addr_of_mut(ts) as *mut u8)
+        return Instant(ns: (ts.sec as u64) * 1000000000u64 + (ts.nsec as u64))
 
     pub fn u64 as_nanos(self):
         return self.ns
@@ -129,19 +137,17 @@ pub struct SystemTime:
     pub u32 nanos
 
     pub fn Result[Self, TimeError] try_now():
-        i64 s = 0i64
-        i64 ns = 0i64
+        PosixTimespec ts = PosixTimespec(sec: 0i64, nsec: 0i64)
         unsafe:
-            if(artha_time_realtime_ns(addr_of_mut(s), addr_of_mut(ns)) != SYS_OK):
+            if(clock_gettime(0, addr_of_mut(ts) as *mut u8) != 0):
                 return Result::[Self, TimeError].Err(TimeError.ClockFailed)
-        return Result::[Self, TimeError].Ok(SystemTime(secs: s, nanos: ns as u32))
+        return Result::[Self, TimeError].Ok(SystemTime(secs: ts.sec, nanos: ts.nsec as u32))
 
     pub fn Self now():
-        i64 s = 0i64
-        i64 ns = 0i64
+        PosixTimespec ts = PosixTimespec(sec: 0i64, nsec: 0i64)
         unsafe:
-            artha_time_realtime_ns(addr_of_mut(s), addr_of_mut(ns))
-        return SystemTime(secs: s, nanos: ns as u32)
+            clock_gettime(0, addr_of_mut(ts) as *mut u8)
+        return SystemTime(secs: ts.sec, nanos: ts.nsec as u32)
 
     pub fn i64 unix_secs(self):
         return self.secs

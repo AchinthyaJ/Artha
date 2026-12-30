@@ -318,23 +318,18 @@ pub fn Result[Vec[u8], IoError] read_bytes(str path):
         case Result.Err(_):
             usize _ignore = 0usize
     usize chunk_sz = 65536usize
-    Vec[u8] scratch = Vec::[u8].with_capacity(chunk_sz)
     loop:
+        out.reserve(chunk_sz)
+        usize avail = out.capacity() - out.len
         i32 err = 0
         i64 n = 0i64
         unsafe:
-            n = artha_fd_read(f.fd, scratch.ptr, chunk_sz, addr_of_mut(err))
+            n = artha_fd_read(f.fd, out.ptr.add(out.len), avail, addr_of_mut(err))
         if(n < 0i64):
             return Result::[Vec[u8], IoError].Err(io_err_from_sys(err))
         if(n == 0i64):
             return Result::[Vec[u8], IoError].Ok(move out)
-        usize count = n as usize
-        out.reserve(count)
-        usize i = 0usize
-        while(i < count):
-            unsafe:
-                out.push(*(scratch.ptr.add(i)))
-            i += 1usize
+        out.len += n as usize
 
 // Backwards-compatible helper used by existing tests.
 pub fn Result[usize, IoError] read_into(str path, inout u8[] out):

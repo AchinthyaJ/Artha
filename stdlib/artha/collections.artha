@@ -4,13 +4,19 @@
 
 import artha.core.option
 import artha.alloc.vec
-import artha.sys
+
+#[repr(C)]
+struct ColTimespec:
+    i64 sec
+    i64 nsec
 
 extern "C":
     fn *mut u8 realloc(*mut u8 ptr, usize size)
     fn *mut u8 calloc(usize nmemb, usize size)
     fn free(*mut u8 ptr)
     fn abort()
+    fn i32 clock_gettime(i32 clk_id, *mut u8 tp)
+    fn i32 getpid()
 
 // ---- Randomized SipHash-2-4 (collision-flooding resistant) ----
 
@@ -29,11 +35,12 @@ pub struct SipKey:
     pub u64 k1
 
     pub fn Self seeded():
-        u64 ns = 0u64
+        ColTimespec ts = ColTimespec(sec: 0i64, nsec: 0i64)
         i32 pid = 0
         unsafe:
-            artha_time_monotonic_ns(addr_of_mut(ns))
-            pid = artha_proc_pid()
+            clock_gettime(1, addr_of_mut(ts) as *mut u8)
+            pid = getpid()
+        u64 ns = (ts.sec as u64) * 1000000000u64 + (ts.nsec as u64)
         u64 stack_addr = 0u64
         unsafe:
             stack_addr = addr_of(ns) as usize as u64
@@ -394,6 +401,17 @@ impl[V] HashMapU64[V]:
             sip: SipKey.seeded()
         )
 
+    pub fn Self with_capacity(usize cap):
+        m = Self.new()
+        if(cap > 0usize):
+            usize p = 16usize
+            while(p < cap and p < 4611686018427387904usize):
+                p = p * 2usize
+            if((p * 7usize) / 10usize < cap and p < 4611686018427387904usize):
+                p = p * 2usize
+            m.rehash(p)
+        return move m
+
     pub fn usize len(self):
         return self.len
 
@@ -413,7 +431,7 @@ impl[V] HashMapU64[V]:
                 abort()
         unsafe:
             *mut u8 nstates = calloc(new_cap, 1usize)
-            *mut u64 nkeys = calloc(new_cap, 8usize) as *mut u64
+            *mut u64 nkeys = realloc(0 as *mut u8, new_cap * 8usize) as *mut u64
             *mut V nvals = align_of::[V]() as *mut V
             if(vsz > 0usize):
                 *mut u8 rv = realloc(0 as *mut u8, new_cap * vsz)
@@ -454,7 +472,7 @@ impl[V] HashMapU64[V]:
 
     pub fn insert(inout self, u64 key, sink V val):
         if(self.cap == 0usize):
-            self.rehash(16usize)
+            self.rehash(64usize)
         elif((self.len + 1usize) * 10usize >= self.cap * 7usize):
             self.rehash(self.cap * 2usize)
         usize mask = self.cap - 1usize
@@ -643,6 +661,17 @@ impl[V] HashMapStr[V]:
             sip: SipKey.seeded()
         )
 
+    pub fn Self with_capacity(usize cap):
+        m = Self.new()
+        if(cap > 0usize):
+            usize p = 16usize
+            while(p < cap and p < 4611686018427387904usize):
+                p = p * 2usize
+            if((p * 7usize) / 10usize < cap and p < 4611686018427387904usize):
+                p = p * 2usize
+            m.rehash(p)
+        return move m
+
     pub fn usize len(self):
         return self.len
 
@@ -661,7 +690,7 @@ impl[V] HashMapStr[V]:
         unsafe:
             *mut u8 nstates = calloc(new_cap, 1usize)
             *mut OwnedKey nkeys = calloc(new_cap, ksz) as *mut OwnedKey
-            *mut u64 nhashes = calloc(new_cap, 8usize) as *mut u64
+            *mut u64 nhashes = realloc(0 as *mut u8, new_cap * 8usize) as *mut u64
             *mut V nvals = align_of::[V]() as *mut V
             if(vsz > 0usize):
                 *mut u8 rv = realloc(0 as *mut u8, new_cap * vsz)
