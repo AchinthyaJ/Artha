@@ -1,0 +1,55 @@
+// Real-world Acceptance App 4: Process supervisor with explicit argv, timeout
+// detection, stdout/stderr capture, and deterministic cleanup.
+// Demonstrates: artha.process, artha.time, artha.string.
+
+import artha.core.option
+import artha.process
+import artha.string
+import artha.time
+
+fn int main():
+    // 1. Run a normal command without shell interpretation.
+    Command c1 = Command.new("/bin/echo")
+    c1.arg("supervisor-ok; $(never-executed)")
+    c1.capture_stdout(true)
+    match(c1.spawn()):
+        case Result.Err(e):
+            output("spawn err:", process_error_message(e))
+            return 1
+        case Result.Ok(ch_ro):
+            Child ch = move ch_ro
+            match(ch.read_stdout()):
+                case Result.Ok(bs):
+                    match(from_utf8(bs.as_slice())):
+                        case Result.Ok(s):
+                            output("child1:", trim(s))
+                        case Result.Err(_):
+                            return 1
+                case Result.Err(_):
+                    return 1
+            match(ch.wait_timeout(2000)):
+                case Result.Ok(st):
+                    output("child1 status: ok={st.success()} code={st.code}")
+                case Result.Err(_):
+                    return 1
+
+    // 2. Supervise a slow child with a short timeout and kill its process group.
+    Command c2 = Command.new("/bin/sleep")
+    c2.arg("10")
+    match(c2.spawn()):
+        case Result.Err(e):
+            output("sleep err:", process_error_message(e))
+            return 1
+        case Result.Ok(ch2_ro):
+            Child ch2 = move ch2_ro
+            Instant t0 = Instant.now()
+            match(ch2.wait_timeout(40)):
+                case Result.Ok(st):
+                    if(st.timed_out):
+                        ch2.kill_group(9)
+                        ch2.wait()
+                        output("child2 timed out cleanly after >=30ms:", t0.elapsed().as_millis() >= 30u64)
+                        return 0
+                case Result.Err(_):
+                    return 1
+    return 1

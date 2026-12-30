@@ -1,0 +1,39 @@
+// Real-world Acceptance App 5: Safe ZIP archive utility.
+// Demonstrates: artha.compress, artha.fs, artha.path (zip-slip defense).
+
+import artha.core.option
+import artha.alloc.vec
+import artha.compress
+import artha.fs
+import artha.path
+
+fn int main():
+    match(create_temp_dir("/tmp", "artha_ziputil_")):
+        case Result.Err(e):
+            output("tmpdir err:", io_error_message(e))
+            return 1
+        case Result.Ok(dir):
+            str body = "Artha ZIP utility payload. Safe extraction, CRC-32 verified, bounded decompression."
+            ZipWriter zw = ZipWriter.new()
+            zw.add_file("docs/readme.txt", body.as_slice(), LEVEL_DEFAULT)
+            bool rejected_traversal = false
+            match(zw.add_file("../../etc/passwd", body.as_slice(), LEVEL_DEFAULT)):
+                case Result.Err(_):
+                    rejected_traversal = true
+                case Result.Ok(_):
+                    rejected_traversal = false
+            Vec[u8] archive = zw.finish()
+            str zpath = join(dir, "bundle.zip")
+            write_bytes(zpath, archive.as_slice())
+            str out_dir = join(dir, "out")
+            match(zip_extract_safe(archive.as_slice(), out_dir, 1048576usize)):
+                case Result.Err(e):
+                    output("extract err:", compress_error_message(e))
+                    remove_dir_all(dir)
+                    return 1
+                case Result.Ok(n):
+                    bool ex = exists(join(out_dir, "docs/readme.txt"))
+                    output("extracted={n} traversal_blocked={rejected_traversal} exists={ex}")
+            remove_dir_all(dir)
+            return 0
+    return 1

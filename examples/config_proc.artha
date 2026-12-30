@@ -1,0 +1,74 @@
+// Real-world Acceptance App 2: JSON & TOML configuration processor.
+// Demonstrates: artha.toml, artha.json (parse + JsonWriter), strict validation.
+
+import artha.core.option
+import artha.toml as toml
+import artha.json
+
+fn int main():
+    str cfg = "app = \"artha-svc\"\n[server]\nhost = \"127.0.0.1\"\nport = 8_080\ntls = true\n[[routes]]\npath = \"/health\"\n[[routes]]\npath = \"/metrics\"\n"
+    match(toml.parse(cfg)):
+        case Result.Err(e):
+            output(toml.toml_error_format(e))
+            return 1
+        case Result.Ok(td):
+            str app_name = ""
+            str host = ""
+            i64 port = 0i64
+            bool tls = false
+            match(td.get_path("app")):
+                case Option.Some(i):
+                    match(td.as_str(i)):
+                        case Option.Some(s):
+                            app_name = move s
+                        case Option.None:
+                            return 1
+                case Option.None:
+                    return 1
+            match(td.get_path("server.host")):
+                case Option.Some(i):
+                    match(td.as_str(i)):
+                        case Option.Some(s):
+                            host = move s
+                        case Option.None:
+                            return 1
+                case Option.None:
+                    return 1
+            match(td.get_path("server.port")):
+                case Option.Some(i):
+                    match(td.as_i64(i)):
+                        case Option.Some(v):
+                            port = v
+                        case Option.None:
+                            return 1
+                case Option.None:
+                    return 1
+            match(td.get_path("server.tls")):
+                case Option.Some(i):
+                    match(td.as_bool(i)):
+                        case Option.Some(b):
+                            tls = b
+                        case Option.None:
+                            return 1
+                case Option.None:
+                    return 1
+            JsonWriter jw = JsonWriter.new()
+            jw.begin_object()
+            jw.key("app")
+            jw.val_str(app_name)
+            jw.key("host")
+            jw.val_str(host)
+            jw.key("port")
+            jw.val_i64(port)
+            jw.key("tls")
+            jw.val_bool(tls)
+            jw.end_object()
+            str rendered = jw.finish()
+            match(parse(rendered)):
+                case Result.Err(e):
+                    output(json_error_format(e))
+                    return 1
+                case Result.Ok(jdoc):
+                    output(jdoc.stringify(jdoc.root))
+                    return 0
+    return 1

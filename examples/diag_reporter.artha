@@ -1,0 +1,66 @@
+// Real-world Acceptance App 6: Diagnostic bundle reporter (Aurora Replay-style).
+// Demonstrates replacing Python tooling in pure Artha using:
+//   artha.time, artha.crypto (SHA-256), artha.json (JsonWriter),
+//   artha.compress (ZipWriter), artha.fs, artha.path, artha.process.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.time
+import artha.crypto
+import artha.json
+import artha.compress
+import artha.fs
+import artha.path
+import artha.process
+
+fn int main():
+    match(create_temp_dir("/tmp", "artha_diag_")):
+        case Result.Err(e):
+            output("tmpdir err:", io_error_message(e))
+            return 1
+        case Result.Ok(dir):
+            str trace = "event=frame_end frame=1042 gpu_ms=4.12 status=ok\n"
+            str hash_hex = ""
+            match(sha256(trace.as_slice())):
+                case Result.Ok(d):
+                    hash_hex = to_hex(d.as_slice())
+                case Result.Err(e):
+                    output("hash err:", crypto_error_message(e))
+                    remove_dir_all(dir)
+                    return 1
+
+            str timestamp = ""
+            match(SystemTime.now().to_utc()):
+                case Result.Ok(dt):
+                    timestamp = dt.to_iso8601()
+                case Result.Err(_):
+                    timestamp = "1970-01-01T00:00:00Z"
+
+            JsonWriter jw = JsonWriter.new()
+            jw.begin_object()
+            jw.key("schema")
+            jw.val_str("artha.diag/v1")
+            jw.key("timestamp")
+            jw.val_str(timestamp)
+            jw.key("pid")
+            jw.val_i64(current_pid() as i64)
+            jw.key("trace_sha256")
+            jw.val_str(hash_hex)
+            jw.end_object()
+            str manifest = jw.finish()
+
+            ZipWriter zw = ZipWriter.new()
+            zw.add_file("manifest.json", manifest.as_slice(), LEVEL_DEFAULT)
+            zw.add_file("trace.log", trace.as_slice(), LEVEL_DEFAULT)
+            Vec[u8] bundle = zw.finish()
+            str bundle_path = join(dir, "diagnostic_report.zip")
+            match(atomic_write_bytes(bundle_path, bundle.as_slice())):
+                case Result.Err(e):
+                    output("write err:", io_error_message(e))
+                    remove_dir_all(dir)
+                    return 1
+                case Result.Ok(written):
+                    output("bundle_bytes={written} manifest_bytes={manifest.len()} hash_len={hash_hex.len()}")
+            remove_dir_all(dir)
+            return 0
+    return 1
