@@ -34,7 +34,7 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             ca-certificates curl gnupg git build-essential python3 \
             clang lld binutils xz-utils tar \
-            zlib1g-dev libzstd-dev libxml2-dev liblzma-dev libicu-dev \
+            zlib1g-dev libssl-dev libzstd-dev libxml2-dev liblzma-dev libicu-dev \
             libncurses-dev libedit-dev libffi-dev libz3-dev
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
             | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg

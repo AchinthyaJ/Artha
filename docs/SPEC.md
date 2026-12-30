@@ -1,25 +1,34 @@
 # Artha Language Specification (`SPEC.md`)
 
-> **Status summary:** **`ADR-017`** (Artha v0.2 type-first beginner-friendly syntax, superseding `ADR-016` and `ADR-007`) and **`ADR-006`** (MVS Option B) are **`ACCEPTED`**.
-> - **Currently `IMPLEMENTED` on `main` (`3312160`, pre-`ADR-017` migration):** scalars, structs (`#[repr(C)]`/`#[repr(artha)]`), `extern "C"`, `const`/mutable vars, `if`/`elif`/`else`, `while`/`loop`/`for..in`, `print`/`println`, `Dev` overflow/shift traps, fixed arrays `[T; N]`, `enum` + exhaustive `match`, non-escaping `Slice[T]`/`MutSlice[T]`, `unsafe` raw pointers, saturating `float as int`, inherent `impl` methods, deterministic `Drop` + explicit `move` (`E0401`), demand-driven deduplicated generics (`[T]`/`::[T]`, `impl[T]`, `size_of`/`align_of`), multi-file `import`, minimal `stdlib/`, parallel multi-CGU LLVM 23 codegen, and bidirectional SysV AMD64 C interop.
-> - **Newly `ACCEPTED` (`ADR-017`, migrating in Phase B/C):** type-first `int x = 10` / `int x:i8 = 10` overrides, `fn add(int a, int b):` (inferred return) / `fn int add(...)`, `output()`/`input()`, `if(cond):`/`while(cond):`, unified `for i in (n, i += 2):` (replacing `..`/`..=`), `int[5]`/`int[]`/`int[16][16][16]`, methods inside `struct`, `match(x): case ...: default:`, `import artha.* as alias`, `str` interpolation, `Map`/`Set`, `interface`/`implements`, `try`, `type` aliases, and human-readable diagnostics (`--verbose-errors`, `--diagnostics-json`).
+> **Status summary (`v0.3.0`):** **`ADR-017`** (Artha v0.2/v0.3 type-first beginner-friendly syntax, superseding `ADR-016` and `ADR-007`) and **`ADR-006`** (MVS Option B) are **`ACCEPTED`** and **`IMPLEMENTED`** on `main`.
+> - **`IMPLEMENTED` on `main` (`v0.3.0`):** type-first `int x = 10` / `int x:i8 = 10` overrides, `fn add(int a, int b):` (inferred return) / `fn int add(...)`, `output()` / `input()`, `if(cond):` / `elif(cond):` / `else:` / `while(cond):` / `loop:` / unified `for i in (n, i += 2):`, fixed `T[N]` / growable `int[]` / `T[]`, non-escaping `Slice[T]` / `MutSlice[T]`, structs with inline methods and `#[repr(C)]` / `#[repr(artha)]` / `#[unsafe_send]`, tagged enums with exhaustive value-producing `match(x): case ...: default:`, prefix `try expr` error propagation on `Result`/`Option`, inherent `impl` / `impl[T]` methods, deterministic reverse-order `Drop` + explicit `move` (`E0401`), demand-driven deduplicated generics (`[T]` / `::[T]`), `size_of::[T]()` / `align_of::[T]()` / `needs_drop::[T]()` / `is_copy::[T]()` / `is_send::[T]()`, `unsafe` raw pointers and `fn_addr(fn_name)`, `extern "C"` with `#[link(name = "...")]` / `#[link(native = "...")]` and `#[no_mangle]`, standalone interpolated `str` (`"hello {name}"`, escape `{{`/`}}`), multi-file `import` with aliases (`as`) and selective imports (`import mod (a, b as c)`), `type` aliases, top-level `const` folding, comprehensive `stdlib/` (15+ modules), transitive HIR dead-code elimination, selective native/system linking, content-addressed SHA-256 shim/CGU caching (`--no-cache`), parallel multi-CGU LLVM 23 codegen, sanitizers (`--sanitize=address|undefined|thread`), and bidirectional SysV AMD64 C interop.
+> - **Still `DEFERRED`:** `interface`/`implements` dynamic/static dispatch, `comptime` interpreter, `async`/`await`, closures/lambdas, and `simd[T; N]`.
 
-### Hosted ADR-017 subset (`IMPLEMENTED`, ADR-018)
+### Hosted v0.3.0 language highlights (`IMPLEMENTED`)
 
-- `input()` and `input(prompt)` return owned UTF-8 `str`. The prompt is flushed without adding a newline. Input consumes one line, strips LF or CRLF, and returns the remaining bytes at EOF. Immediate EOF yields an empty string. Invalid UTF-8 aborts.
-- `output("XP: {self.experience}/100")` evaluates embedded expressions once, left to right. Only separate arguments get spaces. Each call ends with a newline. Building a standalone interpolated string is `DEFERRED`.
-- An `int[]` annotation gives a list literal growable storage. `add`, `clear`, `contains`, `.length`, checked reads and iteration over a local array work. Moving or mutating the array during iteration is rejected. Other element types, indexed writes and `remove` are `DEFERRED`.
-- Run [the player example](../tests/run/player.artha) with `cargo run -p artha-cli -- tests/run/player.artha --run --verify-ir -o target/player`. For bare output filenames, `--run` executes the newly linked file in the working directory.
+- `input()` and `input(prompt)` return owned UTF-8 `str`. The prompt is flushed without adding a newline; input consumes one line, strips LF or CRLF, and returns remaining bytes at EOF (empty string on immediate EOF; invalid UTF-8 aborts).
+- Interpolated strings (`"XP: {self.experience}/100"`) work both as direct `output(...)` arguments and as standalone owned `str` values (`str msg = "hi {name}"`). Literal braces are escaped as `{{` and `}}`. Embedded expressions evaluate once, left to right.
+- Prefix `try expr` propagates `Result[T, E]::Err` and `Option[T]::None`, dropping live locals in reverse scope order on early return.
+- `match(expr):` supports exhaustive matching over enums (including payload extraction), booleans, and integers, and works as a value-producing expression (`case ...:` / `default:`). Wildcard arms drop unbound `Drop` payloads safely; rvalue scrutinees are drop-flagged and cleaned up automatically.
+- `import` supports module paths (`import artha.fs`), module aliases (`import artha.toml as tmod`), and selective imports (`import artha.math (sin, cos as cosine)`), with private-by-default visibility (`pub`) and ambiguity checks.
+- Native linking attributes `#[link(name = "z")]` and `#[link(native = "artha_compress")]` attach to the declaring file; transitive dead-code elimination skips compiling and linking any native shim or system library whose `extern "C"` symbols are unreachable.
+- Thread-safety intrinsics: `#[unsafe_send]` opts a struct into `Send` after manual audit, and `is_send::[T]()` queries sendability statically (alongside `needs_drop::[T]()`, `is_copy::[T]()`, `size_of::[T]()`, and `align_of::[T]()`). Non-atomic reference-counted `str` is rejected across thread boundaries.
+- Run [the player example](../tests/run/player.artha) with `arthac tests/run/player.artha --run --verify-ir -o target/player` (or `cargo run -p artha-cli -- tests/run/player.artha --run --verify-ir -o target/player`).
 
 ---
 
-## 0. Artha v0.2 Grammar Summary (`ACCEPTED`, ADR-017)
+## 0. Artha v0.3 Grammar Summary (`IMPLEMENTED`, ADR-017 / v0.3.0)
 
 ```ebnf
 program     = { item } EOF ;
 item        = { attr } [ "pub" ] ( fn_decl | struct_decl | enum_decl | iface_decl
                                  | impl_decl | extern_block | import_decl | const_decl | type_alias ) ;
-import_decl = "import" ident { "." ident } [ "as" ident ] NEWLINE ;
+attr        = "#" "[" ( "no_mangle" | "unsafe_send"
+                      | "repr" "(" ( "C" | "artha" ) ")"
+                      | "link" "(" ( "name" | "native" ) "=" str_lit ")" ) "]" ;
+import_decl = "import" ident { "." ident }
+              [ "as" ident | "(" import_item { "," import_item } ")" ] NEWLINE ;
+import_item = ident [ "as" ident ] ;
 type_alias  = "type" ident "=" type NEWLINE ;
 fn_decl     = "fn" [ type ] ident [ type_params ] "(" [ param_list ] ")" ( ":" block | NEWLINE ) ;
 param       = [ "let" | "inout" | "sink" ] ( "self" [ ":" type ] | type ident ) ;
@@ -40,17 +49,23 @@ for_spec    = expr                                 (* single count 0..n OR colle
 for_step    = ident ( "++" | "--" | ( "+=" | "-=" ) expr ) ;
 match_stmt  = "match" "(" expr ")" ":" NEWLINE INDENT
               { ( "case" pattern | "default" ) ":" block } DEDENT ;
+try_expr    = "try" expr ;                         (* prefix propagation on Result / Option *)
 type        = ( prim_or_alias | ident ) [ "[" type_list "]" ] { "[" [ int_lit ] "]" }
             | "*" ( "const" | "mut" ) type | "Slice" "[" type "]" | "MutSlice" "[" type "]" ;
 ```
 
-**Edge cases ratified in `ADR-017`:**
+**Implemented syntax rules & gotchas:**
 - `int`=`i32`, `uint`=`u32`, `float`=`f64`. Width overrides must match family (`int`→signed ints, `uint`→unsigned ints, `float`→floats) and literal bounds.
 - `for i in (10, i--):` is rejected (ambiguous start) with hint `for i in (10, 0, i--):`. Zero step and wrong-direction literal step rejected statically.
 - `continue` inside `for` ALWAYS runs the loop update clause.
-- Recursive/mutual-recursive/`extern "C"` functions require explicit `fn T name(...)` (no global return-type inference).
-- Braces `{}` appear **only** in map literals (`{"k": v}`) and string interpolation (`"{expr}"`).
-- `output()`/`input()` parse as normal function calls (no parser statement keyword!).
+- Recursive/mutual-recursive/`extern "C"` functions require explicit `fn T name(...)`.
+- Braces `{}` appear **only** in map literals (`{"k": v}`) and string interpolation (`"{expr}"`; escape literal braces as `{{`/`}}`).
+- Prefix `try expr` unwraps `Result.Ok(v)` / `Option.Some(v)` or returns `Err` / `None` early with deterministic `Drop`.
+- Pass `inout` arguments without a call-site keyword (`obj.method(x)`, not `obj.method(inout x)`).
+- Match-bound locals are immutable; move into a local binding to call `inout self` methods. Nested enum patterns use nested `match` statements.
+- `output()`/`input()` parse as normal function calls (no parser statement keyword).
+- `unsafe` builtins: `fn_addr(fn_name)` (returns raw function pointer), `addr_of(x)`, `addr_of_mut(x)`, `ptr_read::[T](p)`, `drop_in_place::[T](p)`. Compile-time queries: `size_of::[T]()`, `align_of::[T]()`, `needs_drop::[T]()`, `is_copy::[T]()`, `is_send::[T]()`.
+- Standalone `let _ = expr` is rejected (`E0014`); invoke discarded expressions directly as statements.
 
 ---
 > Cross-references: [TYPE_SYSTEM.md](TYPE_SYSTEM.md), [MEMORY_MODEL.md](MEMORY_MODEL.md), [ABI.md](ABI.md), [STDLIB.md](STDLIB.md), [DECISIONS.md](DECISIONS.md).
@@ -131,9 +146,9 @@ Key multi-character punctuation includes `::` (used for `::[T]` explicit generic
 
 ### Keywords
 
-- **Core (`ACCEPTED` ADR-016 / `PROPOSED`):** `fn`, `const`, `let` (parameter mode only), `inout`, `sink`, `move`, `type`, `struct`, `enum`, `interface`, `impl`, `if`, `elif`, `else`, `match`, `while`, `for`, `in`, `loop`, `break`, `continue`, `return`, `import`, `pub`, `as`, `and`, `or`, `not`, `true`, `false`, `unsafe`, `extern`, `where`, `Self`, `self`.
+- **Core (`IMPLEMENTED`):** `fn`, `const`, `let` (parameter mode), `inout`, `sink`, `move`, `type`, `struct`, `enum`, `impl`, `if`, `elif`, `else`, `match`, `case`, `default`, `while`, `for`, `in`, `loop`, `break`, `continue`, `return`, `import`, `pub`, `as`, `and`, `or`, `not`, `true`, `false`, `unsafe`, `extern`, `try`, `Self`, `self`.
 - **Removed from v0.1 (`legacy-v0.1 only`):** `ans`, `class`, `namespace` (not keywords in the new compiler; treated as normal identifiers or rejected cleanly if misused).
-- **Reserved / `DEFERRED`:** `comptime`, `async`, `await`, `try`, `defer`, `region`.
+- **Reserved / `DEFERRED`:** `interface`, `implements`, `where`, `comptime`, `async`, `await`, `defer`, `region`.
 
 ---
 
@@ -258,17 +273,16 @@ Full representation, compatibility, and layout rules live in [TYPE_SYSTEM.md](TY
 
 ---
 
-## 6. Variables, Mutability, Explicit Moves & Shadowing (`ACCEPTED` ADR-006 / `PROPOSED`)
+## 6. Variables, Mutability, Explicit Moves & Shadowing (`IMPLEMENTED`, ADR-006 / ADR-017)
 
-- Variables are **immutable by default**: `let x = 10;` (inferred `i32`). Mutability requires `let mut y = 0;`.
-- `const` requires explicit type annotation: `const MAX_CHUNKS: usize = 4096;`.
+- Declarations are **type-first and mutable by default**: `int x = 10` (explicit width override: `int h:i16 = 100`), or immutable with `const int MAX = 4096` / `const MAX = 4096`.
 - **Explicit moves (`ACCEPTED`, ADR-006):**
   - `Copy` types (trivial POD scalars and opted-in POD structs/arrays) copy bitwise implicitly.
-  - Non-`Copy` types (`Box[T]`, `Vec[T]`, `String`, owning structs) **never implicitly deep-copy**.
+  - Non-`Copy` types (`Box[T]`, `Vec[T]`, `str`, owning structs/collections) **never implicitly deep-copy** (note: `str` is reference-counted and non-`Send`).
   - Rvalues/temporaries (e.g., `Vec::[i32].new()`) move directly into their destination.
-  - **Lvalues of non-`Copy` type require explicit `move x`** when transferred into a `sink` parameter, reassigned, stored in a struct/enum/container, or rebound (`let b = move a;`). Using `a` after `move a` is a compile error (`E0401`). Returning a local non-`Copy` binding requires `return move x;` (or explicit `move x` tail expression) — zero hidden ownership transfers!
-- **Explicit call-site mutation:** Passing an argument to an `inout` parameter requires `inout` at the call site: `push(inout buf, 42)`.
-- Lexical block scoping; shadowing allowed; reading uninitialized bindings rejected statically.
+  - **Lvalues of non-`Copy` type require explicit `move x`** when transferred into a `sink` parameter, reassigned, stored in a struct/enum/container, or rebound (`Vec[i32] b = move a`). Using `a` after `move a` is a compile error (`E0401`). Returning a local non-`Copy` binding uses `return move x`.
+- **Call-site `inout`:** Parameters declared `inout` mutate the caller's binding directly without repeating `inout` at the call site (`player.gain_xp(reward)`).
+- Lexical block scoping; reading uninitialized bindings is rejected statically.
 - **Assignment is a statement, not an expression.**
 
 ---
@@ -315,37 +329,37 @@ Full representation, compatibility, and layout rules live in [TYPE_SYSTEM.md](TY
 
 ---
 
-## 8. Control Flow (`ACCEPTED` ADR-007 / `PROPOSED`)
+## 8. Control Flow (`IMPLEMENTED`, ADR-017)
 
-- `if`/`elif`/`else` are expressions when all branches share a compatible type; conditions must be `bool`; **parentheses optional, braces mandatory**. Fixes the v0.1 independent-statement bug.
-- `while cond { ... }`, `loop { ... }`, `for pat in iter { ... }` (range `0..n` / `0..=n` lowers to counted loops). Mandatory braces.
-- `break` may yield a value from `loop`; `break`/`continue` outside loops is a compile error.
-- `match` requires **exhaustive** coverage over enums, bools, and integer ranges (`_` wildcard) with mandatory outer braces.
+- `if(cond): ... elif(cond): ... else: ...` — colon opens an indented block; conditions must be `bool`. Fixes the v0.1 independent-statement bug.
+- `while(cond): ...`, `loop: ...`, `for i in (n): ...`, `for i in (start, end, step): ...`, and `for item in (collection): ...` (with `continue` always executing the step update).
+- `break` and `continue` outside loops are compile errors.
+- `match(expr):` requires **exhaustive** coverage over enums, bools, and integers (`case ...:` / `default:`), and can be used as a value-producing expression.
 
 ---
 
-## 9. Structs, Enums, Pattern Matching & Generics (`ACCEPTED` ADR-007/012 / `PROPOSED`)
+## 9. Structs, Enums, Pattern Matching & Generics (`IMPLEMENTED` core; interfaces `DEFERRED`)
 
-- `struct`: named value fields, deterministic layout ([ABI.md](ABI.md)), **no safe stored projections/references**, no inheritance.
+- `struct`: named value fields, deterministic layout ([ABI.md](ABI.md)), inline or `impl` methods, `#[repr(C)]`/`#[repr(artha)]`/`#[unsafe_send]`, **no safe stored projections/references**, no inheritance.
 - `enum`: tagged unions; unit-only enums act as C-compatible discriminants.
-- Generics: `[T: Bound]` declarations, `::[T]` explicit call-site args, body type-checked **once** against bounds, **demand-driven canonical-deduplicated monomorphization** (`ADR-012`).
-- `interface` and `impl`: static dispatch default; dynamic dispatch (`dyn Interface`) `DEFERRED`.
+- Generics: `[T]` declarations, `::[T]` explicit call-site args, **demand-driven canonical-deduplicated monomorphization** (`ADR-012`), plus `size_of::[T]()`, `align_of::[T]()`, `needs_drop::[T]()`, `is_copy::[T]()`, and `is_send::[T]()`.
+- `interface` and `implements`: `DEFERRED`.
 
 ---
 
-## 10. Modules & Visibility (`PROPOSED`)
+## 10. Modules & Visibility (`IMPLEMENTED`)
 
-- One file maps to one module (`foo.artha` or `dir/mod.artha`).
-- Private by default; `pub` exports. Forward top-level references allowed across/within modules; circular `const` value cycles rejected.
-- Explicit imports (`import core.mem;`, `import std.io;`).
+- One file maps to one module (`foo.artha` or `dir/mod.artha`), with module-scoped symbol tables.
+- Private by default; `pub` exports. Circular imports are deduplicated; ambiguous unqualified imports are rejected statically.
+- Import forms: `import artha.fs`, `import artha.toml as tmod`, and selective `import artha.math (sin, cos as cosine)`.
 
 ---
 
-## 11. Error Handling (`ACCEPTED` ADR-014; `Result`/`?` `PROPOSED`)
+## 11. Error Handling (`IMPLEMENTED`, ADR-014 / Phase D)
 
-- **Prototype & default:** **`panic=abort`** — unrecoverable errors (bounds trap, div-by-zero, debug overflow, failed `assert`) call the panic handler and abort (`nounwind` on LLVM functions, omitting unwind landing-pad tables; ELF64 `.eh_frame` CFI sections may still be emitted by LLVM/linker).
-- **Reserved:** Optional hosted unwinding (`UnwindMode::Unwind`) is `DEFERRED` to post-Jan 20 releases without altering source-level recoverable error design.
-- **Recoverable errors (`PROPOSED`):** `Result[T, E]` + postfix `?` operator.
+- **Default:** **`panic=abort`** — unrecoverable errors (bounds trap, div-by-zero, debug overflow, failed OOM) call the panic handler and abort (`nounwind` on LLVM functions).
+- **Recoverable errors:** `Result[T, E]` / `Option[T]` with prefix `try expr` propagation (drops live locals in reverse scope order on early return).
+- **Reserved:** Optional hosted unwinding (`UnwindMode::Unwind`) is `DEFERRED`.
 
 ---
 
@@ -377,9 +391,12 @@ Inside `unsafe { ... }`, the **programmer** is responsible for valid/aligned/non
 
 ---
 
-## 14. Representative Artha Code Example (`IMPLEMENTED` ADR-017/ADR-018 syntax)
+## 14. Representative Artha Code Example (`IMPLEMENTED`, v0.3.0)
 
 ```artha
+import artha.core.option
+import artha.fs
+
 #[repr(C)]
 struct Point:
     int x
@@ -389,10 +406,10 @@ struct Point:
         self.x += dx
         self.y += dy
 
-fn int fib(int n):
-    if(n <= 1):
-        return n
-    return fib(n - 1) + fib(n - 2)
+fn Result[str, IoError] load_backup(str path):
+    str content = try read(path)
+    try write("backup.txt", content)
+    return Result::[str, IoError].Ok(move content)
 
 fn int main():
     int total = 0
@@ -402,10 +419,9 @@ fn int main():
     Point pt = Point(x: 1, y: 2)
     pt.move_by(4, 8)
 
-    if(pt.x == 5 and pt.y == 10 and total == 55 and fib(10) == 55):
-        output("hello from artha: {pt.x}, {pt.y}")
+    if(pt.x == 5 and pt.y == 10 and total == 55):
+        str msg = "hello from artha: {pt.x}, {pt.y}"
+        output(msg)
         return 0
-    return 1
-```
     return 1
 ```
