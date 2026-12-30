@@ -424,6 +424,9 @@ pub struct ImportDecl {
 pub struct Ast {
     pub imports: Vec<ImportDecl>,
     pub link_libs: Vec<LinkLib>,
+    /// Per-file `#[link(...)]` declarations so dead-code elimination can drop
+    /// native shims and system libraries whose `extern "C"` symbols are unreachable.
+    pub file_link_libs: Vec<(FileId, LinkLib)>,
     pub module_aliases: Vec<(FileId, Symbol, FileId)>,
     /// `(importer_file, target_file, selective_items)` — recorded for every import edge,
     /// including already-visited diamond/circular imports.
@@ -495,6 +498,11 @@ impl Ast {
         for lib in other.link_libs {
             if !self.link_libs.contains(&lib) {
                 self.link_libs.push(lib);
+            }
+        }
+        for fl in other.file_link_libs {
+            if !self.file_link_libs.contains(&fl) {
+                self.file_link_libs.push(fl);
             }
         }
 

@@ -238,7 +238,11 @@ impl<'a> Parser<'a> {
                                     };
                                     if let Some(lib) = lib {
                                         if !self.ast.link_libs.contains(&lib) {
-                                            self.ast.link_libs.push(lib);
+                                            self.ast.link_libs.push(lib.clone());
+                                        }
+                                        let fl = (k_sp.file, lib);
+                                        if !self.ast.file_link_libs.contains(&fl) {
+                                            self.ast.file_link_libs.push(fl);
                                         }
                                     }
                                 } else {

@@ -386,19 +386,394 @@ pub fn lower_hir_with_overflow(
         }
     };
 
-    let mut fns = Vec::with_capacity(hir.fns.len());
+    let reachable = compute_reachable_fns(hir);
+    let mut fns = Vec::with_capacity(reachable.len());
     for hf in &hir.fns {
-        fns.push(lower_fn(hf, &hir.types, &hir.structs, &hir.enums, overflow));
+        if reachable.contains(&hf.id) {
+            fns.push(lower_fn(hf, &hir.types, &hir.structs, &hir.enums, overflow));
+        }
     }
+    // Densely remap FuncIds to 0..fns.len() so AIR stays compact and canonical.
+    let mut remap: std::collections::HashMap<FuncId, FuncId> =
+        std::collections::HashMap::with_capacity(fns.len());
+    for (i, f) in fns.iter_mut().enumerate() {
+        let new_id = FuncId(i as u32);
+        remap.insert(f.id, new_id);
+        f.id = new_id;
+    }
+    for f in &mut fns {
+        for inst in &mut f.insts {
+            match &mut inst.kind {
+                InstKind::Call(callee, _) | InstKind::FnAddr(callee) => {
+                    if let Some(&new_id) = remap.get(callee) {
+                        *callee = new_id;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let entry_fn = hir.entry_fn.and_then(|id| remap.get(&id).copied());
     let mut module = AirModule {
         name: module_name.to_owned(),
         fns,
-        entry_fn: hir.entry_fn,
+        entry_fn,
     };
     if !matches!(opt, OptLevel::Dev) {
         opt::optimize_module(&mut module, &hir.types);
     }
     module
+}
+
+/// Computes the exact set of transitively reachable HIR functions (including
+/// `Drop` glue and `fn_addr` targets) before AIR lowering, AIR optimization, and
+/// LLVM codegen. When no `entry_fn` exists (library `--emit-obj` mode), all
+/// functions are preserved.
+fn compute_reachable_fns(hir: &HirProgram) -> std::collections::HashSet<FuncId> {
+    use std::collections::{HashMap, HashSet};
+
+    if hir.entry_fn.is_none() {
+        return hir.fns.iter().map(|f| f.id).collect();
+    }
+
+    let id_to_pos: HashMap<FuncId, usize> = hir
+        .fns
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.id, i))
+        .collect();
+
+    let mut live: HashSet<FuncId> = HashSet::new();
+    let mut work: Vec<FuncId> = Vec::new();
+    let mut seen_types: HashSet<TypeId> = HashSet::new();
+    let mut seen_structs: HashSet<StructId> = HashSet::new();
+    let mut seen_enums: HashSet<EnumId> = HashSet::new();
+
+    let mark_fn = |fid: FuncId, live: &mut HashSet<FuncId>, work: &mut Vec<FuncId>| {
+        if id_to_pos.contains_key(&fid) && live.insert(fid) {
+            work.push(fid);
+        }
+    };
+
+    if let Some(entry) = hir.entry_fn {
+        mark_fn(entry, &mut live, &mut work);
+    }
+    for hf in &hir.fns {
+        if hf.no_mangle && !hf.is_extern_c {
+            mark_fn(hf.id, &mut live, &mut work);
+        }
+    }
+
+    fn mark_type(
+        ty: TypeId,
+        hir: &HirProgram,
+        seen_types: &mut HashSet<TypeId>,
+        seen_structs: &mut HashSet<StructId>,
+        seen_enums: &mut HashSet<EnumId>,
+        live: &mut HashSet<FuncId>,
+        work: &mut Vec<FuncId>,
+        id_to_pos: &HashMap<FuncId, usize>,
+    ) {
+        if !seen_types.insert(ty) {
+            return;
+        }
+        match hir.types.kind(ty).clone() {
+            TypeKind::Struct(sid) => {
+                mark_struct(sid, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            TypeKind::Enum(eid) => {
+                mark_enum(eid, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            TypeKind::Array { elem, .. }
+            | TypeKind::Slice { elem, .. }
+            | TypeKind::RawPtr { inner: elem, .. }
+            | TypeKind::GrowArray { elem } => {
+                mark_type(elem, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            _ => {}
+        }
+    }
+
+    fn mark_struct(
+        sid: StructId,
+        hir: &HirProgram,
+        seen_types: &mut HashSet<TypeId>,
+        seen_structs: &mut HashSet<StructId>,
+        seen_enums: &mut HashSet<EnumId>,
+        live: &mut HashSet<FuncId>,
+        work: &mut Vec<FuncId>,
+        id_to_pos: &HashMap<FuncId, usize>,
+    ) {
+        if !seen_structs.insert(sid) {
+            return;
+        }
+        if let Some(sd) = hir.structs.get(sid.0 as usize) {
+            if let Some(df) = sd.drop_fn {
+                if id_to_pos.contains_key(&df) && live.insert(df) {
+                    work.push(df);
+                }
+            }
+            for f in &sd.fields {
+                mark_type(f.ty, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+        }
+    }
+
+    fn mark_enum(
+        eid: EnumId,
+        hir: &HirProgram,
+        seen_types: &mut HashSet<TypeId>,
+        seen_structs: &mut HashSet<StructId>,
+        seen_enums: &mut HashSet<EnumId>,
+        live: &mut HashSet<FuncId>,
+        work: &mut Vec<FuncId>,
+        id_to_pos: &HashMap<FuncId, usize>,
+    ) {
+        if !seen_enums.insert(eid) {
+            return;
+        }
+        if let Some(ed) = hir.enums.get(eid.0 as usize) {
+            if let Some(df) = ed.drop_fn {
+                if id_to_pos.contains_key(&df) && live.insert(df) {
+                    work.push(df);
+                }
+            }
+            for v in &ed.variants {
+                for &fty in &v.fields {
+                    mark_type(fty, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                }
+            }
+        }
+    }
+
+    fn walk_block(
+        b: &HirBlock,
+        hir: &HirProgram,
+        seen_types: &mut HashSet<TypeId>,
+        seen_structs: &mut HashSet<StructId>,
+        seen_enums: &mut HashSet<EnumId>,
+        live: &mut HashSet<FuncId>,
+        work: &mut Vec<FuncId>,
+        id_to_pos: &HashMap<FuncId, usize>,
+    ) {
+        mark_type(b.ty, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+        for s in &b.stmts {
+            walk_stmt(s, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+        }
+        if let Some(tail) = &b.tail {
+            walk_expr(tail, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+        }
+    }
+
+    fn walk_stmt(
+        s: &HirStmt,
+        hir: &HirProgram,
+        seen_types: &mut HashSet<TypeId>,
+        seen_structs: &mut HashSet<StructId>,
+        seen_enums: &mut HashSet<EnumId>,
+        live: &mut HashSet<FuncId>,
+        work: &mut Vec<FuncId>,
+        id_to_pos: &HashMap<FuncId, usize>,
+    ) {
+        match s {
+            HirStmt::Let { init, .. } => {
+                walk_expr(init, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirStmt::Assign {
+                field_path,
+                index,
+                value,
+                ..
+            } => {
+                for &(sid, _) in field_path {
+                    mark_struct(sid, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                }
+                if let Some(idx) = index {
+                    walk_expr(idx, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                }
+                walk_expr(value, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirStmt::Expr(e) => {
+                walk_expr(e, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirStmt::Return(Some(e), _) => {
+                walk_expr(e, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirStmt::Return(None, _) | HirStmt::Break(_) | HirStmt::Continue(_) => {}
+        }
+    }
+
+    fn walk_expr(
+        e: &HirExpr,
+        hir: &HirProgram,
+        seen_types: &mut HashSet<TypeId>,
+        seen_structs: &mut HashSet<StructId>,
+        seen_enums: &mut HashSet<EnumId>,
+        live: &mut HashSet<FuncId>,
+        work: &mut Vec<FuncId>,
+        id_to_pos: &HashMap<FuncId, usize>,
+    ) {
+        mark_type(e.ty, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+        match &e.kind {
+            HirExprKind::IntLit(_)
+            | HirExprKind::FloatLit(_)
+            | HirExprKind::BoolLit(_)
+            | HirExprKind::CharLit(_)
+            | HirExprKind::StrLit(_)
+            | HirExprKind::UnitLit
+            | HirExprKind::Local(_)
+            | HirExprKind::AddrOf { .. }
+            | HirExprKind::SliceFromArray { .. }
+            | HirExprKind::Error => {}
+            HirExprKind::FnAddr { callee } => {
+                if id_to_pos.contains_key(callee) && live.insert(*callee) {
+                    work.push(*callee);
+                }
+            }
+            HirExprKind::Call { callee, args } => {
+                if id_to_pos.contains_key(callee) && live.insert(*callee) {
+                    work.push(*callee);
+                }
+                for a in args {
+                    walk_expr(&a.expr, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                }
+            }
+            HirExprKind::StructLit { struct_id, fields } => {
+                mark_struct(*struct_id, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                for f in fields {
+                    walk_expr(f, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                }
+            }
+            HirExprKind::Field { base, struct_id, .. } => {
+                mark_struct(*struct_id, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                walk_expr(base, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirExprKind::ArrayLit { elem, elems } => {
+                mark_type(*elem, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                for el in elems {
+                    walk_expr(el, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                }
+            }
+            HirExprKind::Index { base, elem, index, .. } => {
+                mark_type(*elem, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                walk_expr(base, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                walk_expr(index, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirExprKind::SliceFromGrow { struct_id, elem, .. } => {
+                mark_struct(*struct_id, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                mark_type(*elem, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirExprKind::SliceFromStr { str_expr, struct_id } => {
+                mark_struct(*struct_id, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                walk_expr(str_expr, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirExprKind::SliceFromRawParts { ptr, len } => {
+                walk_expr(ptr, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                walk_expr(len, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirExprKind::SlicePtr { slice } | HirExprKind::SliceLen { slice } => {
+                walk_expr(slice, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirExprKind::SliceIndex { slice, elem, index } => {
+                mark_type(*elem, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                walk_expr(slice, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                walk_expr(index, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirExprKind::SliceStore { elem, index, value, .. } => {
+                mark_type(*elem, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                walk_expr(index, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                walk_expr(value, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirExprKind::PtrDeref { ptr, elem }
+            | HirExprKind::PtrRead { ptr, elem }
+            | HirExprKind::DropInPlace { ptr, elem } => {
+                mark_type(*elem, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                walk_expr(ptr, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirExprKind::PtrStore { ptr, elem, value } => {
+                mark_type(*elem, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                walk_expr(ptr, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                walk_expr(value, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirExprKind::PtrAdd { ptr, elem, offset } => {
+                mark_type(*elem, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                walk_expr(ptr, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                walk_expr(offset, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirExprKind::PtrIsNull { ptr } => {
+                walk_expr(ptr, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirExprKind::EnumLit { enum_id, fields, .. } => {
+                mark_enum(*enum_id, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                for f in fields {
+                    walk_expr(f, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                }
+            }
+            HirExprKind::Match { scrutinee, arms } => {
+                walk_expr(scrutinee, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                for arm in arms {
+                    if let HirPattern::Variant { enum_id, .. } = &arm.pat {
+                        mark_enum(*enum_id, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                    }
+                    walk_block(&arm.body, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                }
+            }
+            HirExprKind::Print { args, .. } => {
+                for a in args {
+                    walk_expr(a, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                }
+            }
+            HirExprKind::Unary { expr, .. } => {
+                walk_expr(expr, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirExprKind::Binary { lhs, rhs, .. } | HirExprKind::WrappingBinary { lhs, rhs, .. } => {
+                walk_expr(lhs, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                walk_expr(rhs, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirExprKind::Cast { expr, to } => {
+                mark_type(*to, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                walk_expr(expr, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirExprKind::If { cond, then_block, else_block } => {
+                walk_expr(cond, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                walk_block(then_block, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                if let Some(eb) = else_block {
+                    walk_block(eb, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                }
+            }
+            HirExprKind::While { cond, body } => {
+                walk_expr(cond, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                walk_block(body, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirExprKind::ForLoop { cond, step, body } => {
+                walk_expr(cond, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                walk_stmt(step, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+                walk_block(body, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+            HirExprKind::Loop { body } | HirExprKind::Unsafe { body } | HirExprKind::Block(body) => {
+                walk_block(body, hir, seen_types, seen_structs, seen_enums, live, work, id_to_pos);
+            }
+        }
+    }
+
+    while let Some(fid) = work.pop() {
+        let Some(&pos) = id_to_pos.get(&fid) else {
+            continue;
+        };
+        let hf = &hir.fns[pos];
+        for p in &hf.params {
+            mark_type(p.ty, hir, &mut seen_types, &mut seen_structs, &mut seen_enums, &mut live, &mut work, &id_to_pos);
+        }
+        for l in &hf.locals {
+            mark_type(l.ty, hir, &mut seen_types, &mut seen_structs, &mut seen_enums, &mut live, &mut work, &id_to_pos);
+        }
+        mark_type(hf.ret, hir, &mut seen_types, &mut seen_structs, &mut seen_enums, &mut live, &mut work, &id_to_pos);
+        if let Some(body) = &hf.body {
+            walk_block(body, hir, &mut seen_types, &mut seen_structs, &mut seen_enums, &mut live, &mut work, &id_to_pos);
+        }
+    }
+
+    live
 }
 
 fn lower_fn(hf: &HirFn, types: &TypeInterner, structs: &[StructDef], enums: &[EnumDef], overflow: OverflowMode) -> AirFunction {

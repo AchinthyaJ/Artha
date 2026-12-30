@@ -1389,6 +1389,45 @@ impl LlvmBackend {
         emit_ir_text: bool,
         sanitize: SanitizeFlags,
     ) -> Result<(Vec<Vec<u8>>, Option<String>), CodegenError> {
+        let mut hits = 0usize;
+        let mut misses = 0usize;
+        self.compile_unit_cgus_cached(
+            unit,
+            types,
+            structs,
+            enums,
+            target,
+            opt,
+            cgu_count,
+            verify_ir,
+            emit_ir_text,
+            sanitize,
+            |_, _| None,
+            |_, _, _| {},
+            &mut hits,
+            &mut misses,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_unit_cgus_cached(
+        &self,
+        unit: &AirModule,
+        types: &TypeInterner,
+        structs: &[StructDef],
+        enums: &[EnumDef],
+        target: &TargetSpec,
+        opt: OptLevel,
+        cgu_count: usize,
+        verify_ir: bool,
+        emit_ir_text: bool,
+        sanitize: SanitizeFlags,
+        cache_get: impl Fn(&std::ops::Range<usize>, &std::collections::HashSet<FuncId>) -> Option<Vec<u8>>
+            + Sync,
+        cache_put: impl Fn(&std::ops::Range<usize>, &std::collections::HashSet<FuncId>, &[u8]) + Sync,
+        cache_hits: &mut usize,
+        cache_misses: &mut usize,
+    ) -> Result<(Vec<Vec<u8>>, Option<String>), CodegenError> {
         if sanitize.address && sanitize.thread {
             return Err(CodegenError::new(
                 "cannot combine --sanitize=address and --sanitize=thread (incompatible shadow memory)",
@@ -1396,15 +1435,18 @@ impl LlvmBackend {
         }
         let n_fns = unit.fns.len();
         let n_def = unit.fns.iter().filter(|f| !f.is_extern_c).count();
+        let total_insts = unit.total_insts();
         let k = if cgu_count == 0 {
-            if emit_ir_text || n_def < 32 {
+            if emit_ir_text || n_def < 32 || total_insts < 4000 {
                 1
             } else {
                 let cpus = std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(1)
                     .clamp(1, 12);
-                cpus.min((n_def + 15) / 16).max(1)
+                cpus.min((n_def + 15) / 16)
+                    .min((total_insts + 3999) / 4000)
+                    .max(1)
             }
         } else {
             cgu_count.max(1).min(n_def.max(1))
@@ -1476,7 +1518,19 @@ impl LlvmBackend {
         };
 
         if k == 1 {
+            let full_range = 0..n_fns;
+            let empty_cross = std::collections::HashSet::new();
+            if !emit_ir_text {
+                if let Some(cached) = cache_get(&full_range, &empty_cross) {
+                    *cache_hits += 1;
+                    return Ok((vec![cached], None));
+                }
+            }
+            *cache_misses += 1;
             let (bytes, ir) = compile_slice(0, None)?;
+            if !emit_ir_text {
+                cache_put(&full_range, &empty_cross, &bytes);
+            }
             return Ok((vec![bytes], ir));
         }
 
@@ -1489,13 +1543,13 @@ impl LlvmBackend {
             .map(|(i, _)| i)
             .collect();
         let chunk = (def_indices.len() + k - 1) / k;
-        let mut fn_owner_cgu = vec![0usize; n_fns];
+        let mut fn_owner_cgu: HashMap<FuncId, usize> = HashMap::with_capacity(n_fns);
         let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(k);
         for (ci, c) in def_indices.chunks(chunk).enumerate() {
             let start = *c.first().unwrap();
             let end = (*c.last().unwrap() + 1).min(n_fns);
             for &idx in c {
-                fn_owner_cgu[idx] = ci;
+                fn_owner_cgu.insert(unit.fns[idx].id, ci);
             }
             ranges.push(start..end);
         }
@@ -1508,7 +1562,7 @@ impl LlvmBackend {
                 }
                 for inst in &f.insts {
                     if let InstKind::Call(callee, _) | InstKind::FnAddr(callee) = inst.kind {
-                        if fn_owner_cgu.get(callee.0 as usize).copied() != Some(ci) {
+                        if fn_owner_cgu.get(&callee).copied() != Some(ci) {
                             cross_cgu_called.insert(callee);
                         }
                     }
@@ -1577,11 +1631,26 @@ impl LlvmBackend {
             Ok((bytes, llvm_ir_text))
         };
 
-        let results: Vec<Result<(Vec<u8>, Option<String>), CodegenError>> = std::thread::scope(|s| {
+        let cache_get_ref = &cache_get;
+        let cache_put_ref = &cache_put;
+        let results: Vec<Result<(Vec<u8>, Option<String>, bool), CodegenError>> = std::thread::scope(|s| {
             let handles: Vec<_> = ranges
                 .into_iter()
                 .enumerate()
-                .map(|(ci, r)| s.spawn(move || compile_slice_par(ci, Some(r))))
+                .map(|(ci, r)| {
+                    s.spawn(move || {
+                        if !emit_ir_text {
+                            if let Some(cached) = cache_get_ref(&r, cross_ref) {
+                                return Ok((cached, None, true));
+                            }
+                        }
+                        let (bytes, ir) = compile_slice_par(ci, Some(r.clone()))?;
+                        if !emit_ir_text {
+                            cache_put_ref(&r, cross_ref, &bytes);
+                        }
+                        Ok((bytes, ir, false))
+                    })
+                })
                 .collect();
             handles
                 .into_iter()
@@ -1592,7 +1661,12 @@ impl LlvmBackend {
         let mut objs = Vec::with_capacity(results.len());
         let mut merged_ir = if emit_ir_text { Some(String::new()) } else { None };
         for res in results {
-            let (b, ir) = res?;
+            let (b, ir, hit) = res?;
+            if hit {
+                *cache_hits += 1;
+            } else {
+                *cache_misses += 1;
+            }
             objs.push(b);
             if let (Some(dst), Some(src)) = (&mut merged_ir, ir) {
                 dst.push_str(&src);

@@ -3,6 +3,7 @@
 //! Compiler driver orchestrating all 12 pipeline stages, Day-1 `--timings`,
 //! backend invocation, and ELF64 linking (`mold` -> `ld.lld` -> `ld`).
 
+pub mod cache;
 pub mod timings;
 
 pub use artha_cg_llvm::SanitizeFlags;
@@ -89,7 +90,7 @@ pub fn compile_file_with_sanitize(
     }
 
     // Stage 5, 6, 7, 8: Resolve + Typecheck + HIR + MVS checks
-    let link_libs = std::mem::take(&mut ast.link_libs);
+    let file_link_libs = std::mem::take(&mut ast.file_link_libs);
     let hir = timings.measure("5_8_sema_hir_mvs", || {
         artha_sema::analyze(&ast, &mut interner, &mut diags)
     });
@@ -139,9 +140,12 @@ pub fn compile_file_with_sanitize(
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(0)
     };
+    let use_cache = cache::cache_enabled() && !opts.emit_llvm;
+    let mut cgu_hits = 0usize;
+    let mut cgu_misses = 0usize;
     let (obj_buffers, llvm_ir_text) = timings
         .measure("10_11_llvm_codegen", || {
-            backend.compile_unit_cgus_with_sanitize(
+            backend.compile_unit_cgus_cached(
                 &air,
                 &hir.types,
                 &hir.structs,
@@ -152,9 +156,50 @@ pub fn compile_file_with_sanitize(
                 opts.verify_ir,
                 opts.emit_llvm,
                 sanitize,
+                |range, cross| {
+                    if !use_cache {
+                        return None;
+                    }
+                    let key = cache::cgu_cache_key(
+                        &air,
+                        &hir.types,
+                        &hir.structs,
+                        &hir.enums,
+                        &target,
+                        opts.opt,
+                        sanitize,
+                        range,
+                        cross,
+                    );
+                    let p = cache::cgu_obj_path(&key)?;
+                    cache::load_valid_elf_obj(&p)
+                },
+                |range, cross, bytes| {
+                    if !use_cache {
+                        return;
+                    }
+                    let key = cache::cgu_cache_key(
+                        &air,
+                        &hir.types,
+                        &hir.structs,
+                        &hir.enums,
+                        &target,
+                        opts.opt,
+                        sanitize,
+                        range,
+                        cross,
+                    );
+                    if let Some(p) = cache::cgu_obj_path(&key) {
+                        let _ = cache::store_atomic(&p, bytes);
+                    }
+                },
+                &mut cgu_hits,
+                &mut cgu_misses,
             )
         })
         .map_err(|e| e.message)?;
+    timings.counters.cgu_cache_hits = cgu_hits;
+    timings.counters.cgu_cache_misses = cgu_misses;
     timings.counters.object_bytes = obj_buffers.iter().map(|b| b.len()).sum();
 
     if opts.emit_obj {
@@ -175,9 +220,36 @@ pub fn compile_file_with_sanitize(
             .map_err(|e| format!("failed to write object '{}': {e}", p.display()))?;
         obj_paths.push(p);
     }
+    // Select only the native shims and system libraries whose extern "C" symbols
+    // remain reachable in AIR.
+    let live_extern_files: std::collections::HashSet<artha_syntax::FileId> = air
+        .fns
+        .iter()
+        .filter(|f| f.is_extern_c)
+        .flat_map(|f| hir.extern_files.get(&f.name).into_iter().flatten().copied())
+        .collect();
+    let mut link_libs: Vec<artha_syntax::ast::LinkLib> = Vec::new();
+    for (fid, lib) in &file_link_libs {
+        if live_extern_files.contains(fid) && !link_libs.contains(lib) {
+            link_libs.push(lib.clone());
+        }
+    }
+
+    let mut native_hits = 0usize;
+    let mut native_misses = 0usize;
     let link_res = timings.measure("12_link", || {
-        link_executable(&obj_paths, &opts.output, sanitize, &link_libs, &stdlib_roots)
+        link_executable(
+            &obj_paths,
+            &opts.output,
+            sanitize,
+            &link_libs,
+            &stdlib_roots,
+            &mut native_hits,
+            &mut native_misses,
+        )
     });
+    timings.counters.native_cache_hits = native_hits;
+    timings.counters.native_cache_misses = native_misses;
     for p in &obj_paths {
         let _ = std::fs::remove_file(p);
     }
@@ -406,6 +478,8 @@ fn link_executable(
     sanitize: SanitizeFlags,
     link_libs: &[artha_syntax::ast::LinkLib],
     stdlib_roots: &[PathBuf],
+    native_cache_hits: &mut usize,
+    native_cache_misses: &mut usize,
 ) -> Result<(), String> {
     let linkers = ["-fuse-ld=mold", "-fuse-ld=lld", ""];
     let mut san_list: Vec<&str> = Vec::new();
@@ -420,9 +494,11 @@ fn link_executable(
     }
     let san_flag = (!san_list.is_empty()).then(|| format!("-fsanitize={}", san_list.join(",")));
 
-    // Compile any requested native C shims (zero cost when unused).
+    // Compile any requested native C shims (content-addressed cached across builds).
     let mut native_objs: Vec<PathBuf> = Vec::new();
+    let mut temp_native_objs: Vec<PathBuf> = Vec::new();
     let mut sys_libs: Vec<&str> = Vec::new();
+    let use_cache = cache::cache_enabled();
     for lib in link_libs {
         match lib {
             artha_syntax::ast::LinkLib::System(name) => {
@@ -432,11 +508,31 @@ fn link_executable(
             }
             artha_syntax::ast::LinkLib::Native(name) => {
                 let Some(src) = resolve_native_shim(stdlib_roots, name) else {
-                    for p in &native_objs {
+                    for p in &temp_native_objs {
                         let _ = std::fs::remove_file(p);
                     }
                     return Err(format!("error: cannot find native shim '{name}' in stdlib/native/"));
                 };
+                let src_bytes = std::fs::read(&src).map_err(|e| {
+                    format!("error: failed to read native shim '{}': {e}", src.display())
+                })?;
+                let cached_path = use_cache.then(|| {
+                    let key = cache::native_shim_cache_key(
+                        name,
+                        &src,
+                        &src_bytes,
+                        san_flag.as_deref(),
+                    );
+                    cache::native_obj_path(&key)
+                }).flatten();
+                if let Some(ref cp) = cached_path {
+                    if cache::load_valid_elf_obj(cp).is_some() {
+                        *native_cache_hits += 1;
+                        native_objs.push(cp.clone());
+                        continue;
+                    }
+                }
+                *native_cache_misses += 1;
                 let mut nobj = out.as_os_str().to_os_string();
                 nobj.push(format!(".artha.native.{name}.tmp.o"));
                 let nobj_path = PathBuf::from(nobj);
@@ -450,9 +546,21 @@ fn link_executable(
                 }
                 cc.arg(&src).arg("-o").arg(&nobj_path);
                 match cc.output() {
-                    Ok(res) if res.status.success() => native_objs.push(nobj_path),
+                    Ok(res) if res.status.success() => {
+                        if let Some(ref cp) = cached_path {
+                            if let Ok(bytes) = std::fs::read(&nobj_path) {
+                                if cache::store_atomic(cp, &bytes).is_ok() {
+                                    let _ = std::fs::remove_file(&nobj_path);
+                                    native_objs.push(cp.clone());
+                                    continue;
+                                }
+                            }
+                        }
+                        native_objs.push(nobj_path.clone());
+                        temp_native_objs.push(nobj_path);
+                    }
                     Ok(res) => {
-                        for p in &native_objs {
+                        for p in &temp_native_objs {
                             let _ = std::fs::remove_file(p);
                         }
                         return Err(format!(
@@ -463,7 +571,7 @@ fn link_executable(
                         ));
                     }
                     Err(e) => {
-                        for p in &native_objs {
+                        for p in &temp_native_objs {
                             let _ = std::fs::remove_file(p);
                         }
                         return Err(format!("failed to invoke clang for native shim: {e}"));
@@ -511,7 +619,7 @@ fn link_executable(
             }
         }
     }
-    for p in &native_objs {
+    for p in &temp_native_objs {
         let _ = std::fs::remove_file(p);
     }
     if succeeded {

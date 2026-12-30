@@ -112,6 +112,7 @@ pub fn monomorphize(src: &Ast, interner: &mut Interner, diags: &mut DiagSink) ->
         let mut out = Ast {
             imports: Vec::new(),
             link_libs: src.link_libs.clone(),
+            file_link_libs: src.file_link_libs.clone(),
             module_aliases: src.module_aliases.clone(),
             module_imports: src.module_imports.clone(),
             type_aliases: src.type_aliases.clone(),

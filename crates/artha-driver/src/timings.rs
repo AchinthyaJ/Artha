@@ -80,6 +80,10 @@ pub struct Counters {
     pub mono_instantiations_dedup: usize,
     pub object_bytes: usize,
     pub binary_bytes: usize,
+    pub native_cache_hits: usize,
+    pub native_cache_misses: usize,
+    pub cgu_cache_hits: usize,
+    pub cgu_cache_misses: usize,
 }
 
 #[derive(Debug)]
@@ -167,13 +171,17 @@ impl Timings {
             total_cpu_ms
         ));
         s.push_str(&format!(
-            "peak_rss_kib={} child_peak_rss_kib={} bytes={} tokens={} obj={} bin={}\n",
+            "peak_rss_kib={} child_peak_rss_kib={} bytes={} tokens={} obj={} bin={} cache(native={}/{},cgu={}/{})\n",
             self.peak_rss_kib(),
             self.child_peak_rss_kib(),
             self.counters.source_bytes,
             self.counters.tokens,
             self.counters.object_bytes,
-            self.counters.binary_bytes
+            self.counters.binary_bytes,
+            self.counters.native_cache_hits,
+            self.counters.native_cache_hits + self.counters.native_cache_misses,
+            self.counters.cgu_cache_hits,
+            self.counters.cgu_cache_hits + self.counters.cgu_cache_misses
         ));
         s
     }
@@ -192,7 +200,7 @@ impl Timings {
         }
         stages.push(']');
         format!(
-            "{{\"total_wall_us\":{},\"peak_rss_kib\":{},\"child_peak_rss_kib\":{},\"source_bytes\":{},\"tokens\":{},\"ast_nodes\":{},\"hir_nodes\":{},\"air_insts_pre\":{},\"air_insts_post\":{},\"mono_raw\":{},\"mono_dedup\":{},\"object_bytes\":{},\"binary_bytes\":{},\"stages\":{}}}",
+            "{{\"total_wall_us\":{},\"peak_rss_kib\":{},\"child_peak_rss_kib\":{},\"source_bytes\":{},\"tokens\":{},\"ast_nodes\":{},\"hir_nodes\":{},\"air_insts_pre\":{},\"air_insts_post\":{},\"mono_raw\":{},\"mono_dedup\":{},\"object_bytes\":{},\"binary_bytes\":{},\"native_cache_hits\":{},\"native_cache_misses\":{},\"cgu_cache_hits\":{},\"cgu_cache_misses\":{},\"stages\":{}}}",
             total_us,
             self.peak_rss_kib(),
             self.child_peak_rss_kib(),
@@ -206,6 +214,10 @@ impl Timings {
             self.counters.mono_instantiations_dedup,
             self.counters.object_bytes,
             self.counters.binary_bytes,
+            self.counters.native_cache_hits,
+            self.counters.native_cache_misses,
+            self.counters.cgu_cache_hits,
+            self.counters.cgu_cache_misses,
             stages
         )
     }

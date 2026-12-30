@@ -11,7 +11,7 @@ fn main() {
         println!(
             "arthac 0.2.0 (LLVM 23.1.5 C API backend)\n\
              Usage: arthac <file.artha> [-o <out>] [--opt=dev|lean|o2|o3] [--target-cpu=<cpu>]\n\
-                           [--sanitize=address|undefined|thread] [--cgu=<n>] [--verify-ir] [--emit-air] [--emit-llvm] [--timings] [--timings-json] [--run] [--verbose-errors]\n\
+                           [--sanitize=address|undefined|thread] [--cgu=<n>] [--no-cache] [--verify-ir] [--emit-air] [--emit-llvm] [--timings] [--timings-json] [--run] [--verbose-errors]\n\
                     arthac --smoke-llvm [--timings|--timings-json]\n\
                     arthac --version"
         );
@@ -50,6 +50,7 @@ fn main() {
             "--timings-json" => want_json = true,
             "--run" => run_after = true,
             "--verbose-errors" => verbose_errors = true,
+            "--no-cache" => std::env::set_var("ARTHA_NO_CACHE", "1"),
             "-o" => {
                 i += 1;
                 if i >= args.len() {

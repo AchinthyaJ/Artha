@@ -229,6 +229,14 @@ impl TypeInterner {
         self.flags[id.0 as usize] = flags;
     }
 
+    pub fn len(&self) -> usize {
+        self.kinds.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.kinds.is_empty()
+    }
+
     pub fn kind(&self, id: TypeId) -> &TypeKind {
         &self.kinds[id.0 as usize]
     }
@@ -605,6 +613,8 @@ pub struct HirProgram {
     pub types: TypeInterner,
     pub layouts: LayoutCache,
     pub entry_fn: Option<FuncId>,
+    /// Map from `extern "C"` function name to all declaring `FileId`s (for selective linking).
+    pub extern_files: HashMap<String, Vec<artha_syntax::FileId>>,
     pub mono_raw: usize,
     pub mono_dedup: usize,
 }
@@ -774,7 +784,7 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
     if diags.has_errors() {
         return HirProgram {
             structs, enums, fns: Vec::new(), types, layouts: LayoutCache::new(),
-            entry_fn: None, mono_raw: mono.raw_requests as usize, mono_dedup: mono.unique_insts as usize,
+            entry_fn: None, extern_files: HashMap::new(), mono_raw: mono.raw_requests as usize, mono_dedup: mono.unique_insts as usize,
         };
     }
 
@@ -1393,6 +1403,14 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
         }
     }
 
+    let mut extern_files: HashMap<String, Vec<artha_syntax::FileId>> = HashMap::new();
+    for (sym, fids) in &mod_env.extern_files {
+        extern_files.insert(
+            interner.get(*sym).to_owned(),
+            fids.iter().copied().collect(),
+        );
+    }
+
     HirProgram {
         structs,
         enums,
@@ -1400,6 +1418,7 @@ pub fn analyze(src_ast: &Ast, interner: &mut Interner, diags: &mut DiagSink) -> 
         types,
         layouts,
         entry_fn,
+        extern_files,
         mono_raw: mono.raw_requests as usize,
         mono_dedup: mono.unique_insts as usize,
     }
