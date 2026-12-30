@@ -1,0 +1,222 @@
+/*
+ * Artha Standard Library — Platform Native ABI Contract (artha_sys.h)
+ *
+ * All platform-specific struct layouts, constants, errno translation, and
+ * opaque OS handles live behind this small C ABI so Artha modules remain
+ * portable across Linux, macOS, and Windows without rewriting public APIs.
+ *
+ * Convention: functions returning int32_t return 0 on success or a stable
+ * negative ARTHA_ERR_* code (or non-negative count/fd where documented).
+ */
+
+#ifndef ARTHA_SYS_H
+#define ARTHA_SYS_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Stable cross-platform error codes */
+#define ARTHA_OK                 0
+#define ARTHA_ERR_INVALID       -1
+#define ARTHA_ERR_NOT_FOUND     -2
+#define ARTHA_ERR_PERM          -3
+#define ARTHA_ERR_EXISTS        -4
+#define ARTHA_ERR_NOT_DIR       -5
+#define ARTHA_ERR_IS_DIR        -6
+#define ARTHA_ERR_WOULD_BLOCK   -7
+#define ARTHA_ERR_TIMEOUT       -8
+#define ARTHA_ERR_INTERRUPTED   -9
+#define ARTHA_ERR_PIPE         -10
+#define ARTHA_ERR_CONN_REFUSED -11
+#define ARTHA_ERR_CONN_RESET   -12
+#define ARTHA_ERR_ADDR_IN_USE  -13
+#define ARTHA_ERR_NOT_EMPTY    -14
+#define ARTHA_ERR_TOO_LARGE    -15
+#define ARTHA_ERR_OOM          -16
+#define ARTHA_ERR_IO           -17
+#define ARTHA_ERR_UNSUPPORTED  -18
+#define ARTHA_ERR_DNS          -19
+#define ARTHA_ERR_VERIFY       -20
+#define ARTHA_ERR_EOF          -21
+
+/* Open flags (portable bitmask translated inside platform shim) */
+#define ARTHA_O_READ     (1u << 0)
+#define ARTHA_O_WRITE    (1u << 1)
+#define ARTHA_O_APPEND   (1u << 2)
+#define ARTHA_O_CREATE   (1u << 3)
+#define ARTHA_O_TRUNC    (1u << 4)
+#define ARTHA_O_EXCL     (1u << 5)
+#define ARTHA_O_NOFOLLOW (1u << 6)
+
+/* Seek origins */
+#define ARTHA_SEEK_SET 0
+#define ARTHA_SEEK_CUR 1
+#define ARTHA_SEEK_END 2
+
+/* File types */
+#define ARTHA_FT_UNKNOWN 0
+#define ARTHA_FT_FILE    1
+#define ARTHA_FT_DIR     2
+#define ARTHA_FT_SYMLINK 3
+#define ARTHA_FT_OTHER   4
+
+/* Memory orderings (matching C11/Rust Relaxed..SeqCst) */
+#define ARTHA_ORD_RELAXED 0
+#define ARTHA_ORD_ACQUIRE 1
+#define ARTHA_ORD_RELEASE 2
+#define ARTHA_ORD_ACQ_REL 3
+#define ARTHA_ORD_SEQ_CST 4
+
+/* Metadata snapshot (matches #[repr(C)] struct RawStat in artha.fs) */
+typedef struct ArthaStat {
+    uint64_t size;
+    int64_t  mtime_sec;
+    int64_t  mtime_nsec;
+    int64_t  atime_sec;
+    int64_t  atime_nsec;
+    int64_t  ctime_sec;
+    int64_t  ctime_nsec;
+    uint32_t mode;
+    uint32_t file_type;
+} ArthaStat;
+
+/* UTC calendar breakdown (matches #[repr(C)] struct RawDateTime in artha.time) */
+typedef struct ArthaDateTime {
+    int32_t year;
+    int32_t month;   /* 1..=12 */
+    int32_t day;     /* 1..=31 */
+    int32_t hour;    /* 0..=23 */
+    int32_t minute;  /* 0..=59 */
+    int32_t second;  /* 0..=59 */
+    int32_t weekday; /* 0=Sunday..=6=Saturday */
+    int32_t yearday; /* 1..=366 */
+} ArthaDateTime;
+
+/* Process spawn result */
+typedef struct ArthaProcResult {
+    int32_t exit_code;
+    int32_t term_signal;
+    int32_t timed_out;
+    int32_t status; /* ARTHA_OK or ARTHA_ERR_* */
+} ArthaProcResult;
+
+/* Error helper */
+int32_t artha_sys_errno_to_code(int err);
+int32_t artha_sys_error_msg(int32_t code, uint8_t *buf, size_t cap, size_t *out_len);
+
+/* Low-level FD / IO */
+int32_t artha_fd_open(const uint8_t *path, size_t path_len, uint32_t flags, uint32_t mode, int32_t *out_fd);
+int32_t artha_fd_close(int32_t fd);
+int64_t artha_fd_read(int32_t fd, uint8_t *buf, size_t len, int32_t *out_err);
+int64_t artha_fd_write(int32_t fd, const uint8_t *buf, size_t len, int32_t *out_err);
+int64_t artha_fd_seek(int32_t fd, int64_t offset, int32_t whence, int32_t *out_err);
+int32_t artha_fd_flush(int32_t fd);
+int32_t artha_fd_truncate(int32_t fd, uint64_t size);
+int32_t artha_fd_stat(int32_t fd, ArthaStat *out);
+
+/* Filesystem */
+int32_t artha_fs_exists(const uint8_t *path, size_t path_len, int32_t follow);
+int32_t artha_fs_stat(const uint8_t *path, size_t path_len, int32_t follow, ArthaStat *out);
+int32_t artha_fs_mkdir(const uint8_t *path, size_t path_len, uint32_t mode);
+int32_t artha_fs_rmdir(const uint8_t *path, size_t path_len);
+int32_t artha_fs_unlink(const uint8_t *path, size_t path_len);
+int32_t artha_fs_rename(const uint8_t *old_p, size_t old_len, const uint8_t *new_p, size_t new_len);
+int32_t artha_fs_symlink(const uint8_t *target, size_t t_len, const uint8_t *link_p, size_t l_len);
+int32_t artha_fs_readlink(const uint8_t *path, size_t path_len, uint8_t *buf, size_t cap, size_t *out_len);
+int32_t artha_fs_chmod(const uint8_t *path, size_t path_len, uint32_t mode);
+int32_t artha_fs_realpath(const uint8_t *path, size_t path_len, uint8_t *buf, size_t cap, size_t *out_len);
+int32_t artha_fs_getcwd(uint8_t *buf, size_t cap, size_t *out_len);
+int32_t artha_fs_chdir(const uint8_t *path, size_t path_len);
+int32_t artha_fs_mkstemp(const uint8_t *dir, size_t dir_len, const uint8_t *prefix, size_t p_len,
+                         uint8_t *out_path, size_t cap, size_t *out_len, int32_t *out_fd);
+int32_t artha_fs_mkdtemp(const uint8_t *dir, size_t dir_len, const uint8_t *prefix, size_t p_len,
+                         uint8_t *out_path, size_t cap, size_t *out_len);
+void   *artha_dir_open(const uint8_t *path, size_t path_len, int32_t *out_err);
+int32_t artha_dir_next(void *dir, uint8_t *name_buf, size_t cap, size_t *out_len, uint32_t *out_type);
+int32_t artha_dir_close(void *dir);
+
+/* Time */
+int32_t artha_time_monotonic_ns(uint64_t *out_ns);
+int32_t artha_time_realtime_ns(int64_t *out_sec, int64_t *out_nsec);
+int32_t artha_time_sleep_ns(uint64_t ns);
+int32_t artha_time_epoch_to_utc(int64_t epoch_sec, ArthaDateTime *out);
+int32_t artha_time_utc_to_epoch(const ArthaDateTime *dt, int64_t *out_sec);
+
+/* Process & Environment */
+int32_t artha_proc_args_count(void);
+int32_t artha_proc_arg_at(int32_t index, uint8_t *buf, size_t cap, size_t *out_len);
+int32_t artha_proc_getenv(const uint8_t *name, size_t n_len, uint8_t *buf, size_t cap, size_t *out_len);
+int32_t artha_proc_setenv(const uint8_t *name, size_t n_len, const uint8_t *val, size_t v_len);
+int32_t artha_proc_unsetenv(const uint8_t *name, size_t n_len);
+int32_t artha_proc_pid(void);
+int32_t artha_proc_spawn_simple(
+    const uint8_t *prog, size_t prog_len,
+    const uint8_t *args_packed, size_t args_packed_len, int32_t argc,
+    const uint8_t *cwd, size_t cwd_len,
+    const uint8_t *env_packed, size_t env_packed_len, int32_t envc,
+    int32_t capture_out, int32_t capture_err,
+    int32_t *out_pid, int32_t *out_stdout_fd, int32_t *out_stderr_fd);
+int32_t artha_proc_wait(int32_t pid, int32_t timeout_ms, ArthaProcResult *out);
+int32_t artha_proc_kill(int32_t pid, int32_t sig, int32_t process_group);
+void    artha_proc_exit(int32_t code);
+
+/* Networking (IPv4 & IPv6, TCP & UDP, poll, timeouts, non-blocking) */
+int32_t artha_net_tcp_listen(const uint8_t *host, size_t h_len, uint16_t port, int32_t backlog, int32_t *out_fd);
+int32_t artha_net_tcp_accept(int32_t listen_fd, uint8_t *peer_buf, size_t peer_cap, size_t *out_peer_len, uint16_t *out_port, int32_t *out_fd);
+int32_t artha_net_tcp_connect(const uint8_t *host, size_t h_len, uint16_t port, int32_t timeout_ms, int32_t *out_fd);
+int32_t artha_net_udp_bind(const uint8_t *host, size_t h_len, uint16_t port, int32_t *out_fd);
+int64_t artha_net_udp_sendto(int32_t fd, const uint8_t *buf, size_t len,
+                             const uint8_t *host, size_t h_len, uint16_t port, int32_t *out_err);
+int64_t artha_net_udp_recvfrom(int32_t fd, uint8_t *buf, size_t len,
+                               uint8_t *peer_buf, size_t peer_cap, size_t *out_peer_len, uint16_t *out_port, int32_t *out_err);
+int64_t artha_net_send(int32_t fd, const uint8_t *buf, size_t len, int32_t *out_err);
+int64_t artha_net_recv(int32_t fd, uint8_t *buf, size_t len, int32_t *out_err);
+int32_t artha_net_shutdown(int32_t fd, int32_t how);
+int32_t artha_net_set_nonblocking(int32_t fd, int32_t nonblock);
+int32_t artha_net_set_nodelay(int32_t fd, int32_t nodelay);
+int32_t artha_net_set_timeout_ms(int32_t fd, int32_t is_recv, int32_t timeout_ms);
+int32_t artha_net_local_port(int32_t fd, uint16_t *out_port);
+int32_t artha_net_resolve(const uint8_t *host, size_t h_len, int32_t prefer_v6,
+                          uint8_t *out_buf, size_t cap, size_t *out_len);
+int32_t artha_net_poll(int32_t *fds, int32_t *events, int32_t *revents, int32_t count, int32_t timeout_ms);
+
+/* Threading, sync & atomics */
+void   *artha_thread_spawn(void *fn_ptr, void *arg, int32_t *out_err);
+int32_t artha_thread_join(void *handle);
+uint64_t artha_thread_id(void);
+void   *artha_mutex_new(void);
+void    artha_mutex_lock(void *m);
+int32_t artha_mutex_trylock(void *m);
+void    artha_mutex_unlock(void *m);
+void    artha_mutex_free(void *m);
+void   *artha_rwlock_new(void);
+void    artha_rwlock_rdlock(void *rw);
+void    artha_rwlock_wrlock(void *rw);
+void    artha_rwlock_unlock(void *rw);
+void    artha_rwlock_free(void *rw);
+void   *artha_cond_new(void);
+void    artha_cond_wait(void *cv, void *m);
+int32_t artha_cond_wait_timeout_ns(void *cv, void *m, uint64_t timeout_ns);
+void    artha_cond_signal(void *cv);
+void    artha_cond_broadcast(void *cv);
+void    artha_cond_free(void *cv);
+int32_t artha_tls_create(uint32_t *out_key);
+void   *artha_tls_get(uint32_t key);
+int32_t artha_tls_set(uint32_t key, void *val);
+int32_t artha_tls_delete(uint32_t key);
+
+uint64_t artha_atomic_load_u64(const uint64_t *p, int32_t order);
+void     artha_atomic_store_u64(uint64_t *p, uint64_t v, int32_t order);
+uint64_t artha_atomic_fetch_add_u64(uint64_t *p, uint64_t v, int32_t order);
+uint64_t artha_atomic_fetch_sub_u64(uint64_t *p, uint64_t v, int32_t order);
+int32_t  artha_atomic_cas_u64(uint64_t *p, uint64_t *expected, uint64_t desired, int32_t succ_ord, int32_t fail_ord);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ARTHA_SYS_H */
