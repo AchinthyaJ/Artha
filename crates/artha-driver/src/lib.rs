@@ -1,18 +1,20 @@
 #![deny(unsafe_code)]
 
 //! Compiler driver orchestrating all 12 pipeline stages, Day-1 `--timings`,
-//! backend invocation, and ELF64 linking (`mold` -> `ld.lld` -> `ld`).
+//! explicit host/target separation, backend invocation, and platform linking.
 
 pub mod cache;
+pub mod platform;
 pub mod timings;
 
-pub use artha_cg_llvm::SanitizeFlags;
+pub use artha_cg_llvm::{llvm_version, SanitizeFlags};
 use artha_cg_llvm::LlvmBackend;
-pub use artha_ir::OptLevel;
-use artha_ir::TargetSpec;
+pub use artha_ir::{
+    ArtifactConventions, CallingConv, Endianness, HostSpec, ObjectFormat, OptLevel, PointerWidth,
+    TargetAbi, TargetArch, TargetCapabilities, TargetError, TargetOs, TargetSpec,
+};
 use artha_syntax::{DiagSink, Interner, SourceMap};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use timings::Timings;
 
 #[derive(Clone, Debug)]
@@ -58,10 +60,43 @@ pub fn compile_file_with_sanitize(
     sanitize: SanitizeFlags,
     timings: &mut Timings,
 ) -> Result<CompileResult, String> {
+    compile_file_with_target(opts, None, sanitize, timings)
+}
+
+pub fn compile_file_with_target(
+    opts: &CompileOptions,
+    target_triple: Option<&str>,
+    sanitize: SanitizeFlags,
+    timings: &mut Timings,
+) -> Result<CompileResult, String> {
     if sanitize.address && sanitize.thread {
         return Err(
             "error: cannot combine --sanitize=address and --sanitize=thread (incompatible shadow memory)\n".to_owned(),
         );
+    }
+    let host = HostSpec::detect().map_err(|e| format!("error: {e}\n"))?;
+    let mut target = match target_triple {
+        Some(triple) => TargetSpec::from_triple(triple).map_err(|e| format!("error: {e}\n"))?,
+        None => host.default_target().map_err(|e| format!("error: {e}\n"))?,
+    };
+    if !opts.target_cpu.is_empty() {
+        target.cpu = opts.target_cpu.clone();
+    }
+    target
+        .ensure_codegen_supported()
+        .map_err(|e| format!("error: {e}\n"))?;
+    target
+        .ensure_c_abi_supported()
+        .map_err(|e| format!("error: {e}\n"))?;
+    if sanitize != SanitizeFlags::default() {
+        target
+            .ensure_sanitizers_supported()
+            .map_err(|e| format!("error: {e}\n"))?;
+    }
+    if !opts.emit_obj {
+        target
+            .ensure_linking_supported(&host)
+            .map_err(|e| format!("error: {e}\n"))?;
     }
     // Stage 1-4: Load module graph (root + transitive `import`s), lex, and parse into merged AST
     let mut sources = SourceMap::new();
@@ -128,9 +163,7 @@ pub fn compile_file_with_sanitize(
 
     let air_text = opts.emit_air.then(|| air.format_text(&hir.types));
 
-    // Stage 10 & 11: LLVM 23 passes + parallel multi-CGU ELF64 .o codegen
-    let mut target = TargetSpec::host_x86_64_linux();
-    target.cpu = opts.target_cpu.clone();
+    // Stage 10 & 11: LLVM passes + parallel multi-CGU object codegen
     let backend = LlvmBackend::new();
     let requested_cgu = if opts.emit_obj {
         1
@@ -171,8 +204,8 @@ pub fn compile_file_with_sanitize(
                         range,
                         cross,
                     );
-                    let p = cache::cgu_obj_path(&key)?;
-                    cache::load_valid_elf_obj(&p)
+                    let p = cache::cgu_obj_path(&key, &target)?;
+                    cache::load_valid_obj(&p, &target)
                 },
                 |range, cross, bytes| {
                     if !use_cache {
@@ -189,7 +222,7 @@ pub fn compile_file_with_sanitize(
                         range,
                         cross,
                     );
-                    if let Some(p) = cache::cgu_obj_path(&key) {
+                    if let Some(p) = cache::cgu_obj_path(&key, &target) {
                         let _ = cache::store_atomic(&p, bytes);
                     }
                 },
@@ -212,10 +245,10 @@ pub fn compile_file_with_sanitize(
         });
     }
 
-    // Stage 12: Link ELF64 executable (`mold` -> `ld.lld` -> `ld`)
+    // Stage 12: Platform-specific linking
     let mut obj_paths = Vec::with_capacity(obj_buffers.len());
     for (ci, buf) in obj_buffers.iter().enumerate() {
-        let p = temp_obj_path(&opts.output, ci);
+        let p = platform::temp_obj_path(&opts.output, &target, ci);
         std::fs::write(&p, buf)
             .map_err(|e| format!("failed to write object '{}': {e}", p.display()))?;
         obj_paths.push(p);
@@ -235,25 +268,22 @@ pub fn compile_file_with_sanitize(
         }
     }
 
-    let mut native_hits = 0usize;
-    let mut native_misses = 0usize;
-    let link_res = timings.measure("12_link", || {
-        link_executable(
-            &obj_paths,
-            &opts.output,
-            sanitize,
-            &link_libs,
-            &stdlib_roots,
-            &mut native_hits,
-            &mut native_misses,
-        )
-    });
-    timings.counters.native_cache_hits = native_hits;
-    timings.counters.native_cache_misses = native_misses;
+    let link_req = platform::LinkRequest {
+        objs: &obj_paths,
+        out: &opts.output,
+        host: &host,
+        target: &target,
+        sanitize,
+        link_libs: &link_libs,
+        stdlib_roots: &stdlib_roots,
+    };
+    let link_res = timings.measure("12_link", || platform::link_executable(&link_req));
     for p in &obj_paths {
         let _ = std::fs::remove_file(p);
     }
-    link_res?;
+    let link_stats = link_res?;
+    timings.counters.native_cache_hits = link_stats.native_cache_hits;
+    timings.counters.native_cache_misses = link_stats.native_cache_misses;
 
     if let Ok(meta) = std::fs::metadata(&opts.output) {
         timings.counters.binary_bytes = meta.len() as usize;
@@ -448,183 +478,4 @@ fn load_module_graph(
     }
     merged.merge_from(ast);
     Ok(merged)
-}
-
-fn temp_obj_path(out: &Path, idx: usize) -> PathBuf {
-    let mut p = out.as_os_str().to_os_string();
-    p.push(format!(".artha.cgu{idx}.tmp.o"));
-    PathBuf::from(p)
-}
-
-fn resolve_native_shim(stdlib_roots: &[PathBuf], name: &str) -> Option<PathBuf> {
-    let candidates = [
-        format!("native/{name}.c"),
-        format!("native/{name}_linux.c"),
-    ];
-    for root in stdlib_roots {
-        for rel in &candidates {
-            let p = root.join(rel);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    None
-}
-
-fn link_executable(
-    objs: &[PathBuf],
-    out: &Path,
-    sanitize: SanitizeFlags,
-    link_libs: &[artha_syntax::ast::LinkLib],
-    stdlib_roots: &[PathBuf],
-    native_cache_hits: &mut usize,
-    native_cache_misses: &mut usize,
-) -> Result<(), String> {
-    let linkers = ["-fuse-ld=mold", "-fuse-ld=lld", ""];
-    let mut san_list: Vec<&str> = Vec::new();
-    if sanitize.address {
-        san_list.push("address");
-    }
-    if sanitize.undefined {
-        san_list.push("undefined");
-    }
-    if sanitize.thread {
-        san_list.push("thread");
-    }
-    let san_flag = (!san_list.is_empty()).then(|| format!("-fsanitize={}", san_list.join(",")));
-
-    // Compile any requested native C shims (content-addressed cached across builds).
-    let mut native_objs: Vec<PathBuf> = Vec::new();
-    let mut temp_native_objs: Vec<PathBuf> = Vec::new();
-    let mut sys_libs: Vec<&str> = Vec::new();
-    let use_cache = cache::cache_enabled();
-    for lib in link_libs {
-        match lib {
-            artha_syntax::ast::LinkLib::System(name) => {
-                if !sys_libs.contains(&name.as_str()) {
-                    sys_libs.push(name.as_str());
-                }
-            }
-            artha_syntax::ast::LinkLib::Native(name) => {
-                let Some(src) = resolve_native_shim(stdlib_roots, name) else {
-                    for p in &temp_native_objs {
-                        let _ = std::fs::remove_file(p);
-                    }
-                    return Err(format!("error: cannot find native shim '{name}' in stdlib/native/"));
-                };
-                let src_bytes = std::fs::read(&src).map_err(|e| {
-                    format!("error: failed to read native shim '{}': {e}", src.display())
-                })?;
-                let cached_path = use_cache.then(|| {
-                    let key = cache::native_shim_cache_key(
-                        name,
-                        &src,
-                        &src_bytes,
-                        san_flag.as_deref(),
-                    );
-                    cache::native_obj_path(&key)
-                }).flatten();
-                if let Some(ref cp) = cached_path {
-                    if cache::load_valid_elf_obj(cp).is_some() {
-                        *native_cache_hits += 1;
-                        native_objs.push(cp.clone());
-                        continue;
-                    }
-                }
-                *native_cache_misses += 1;
-                let mut nobj = out.as_os_str().to_os_string();
-                nobj.push(format!(".artha.native.{name}.tmp.o"));
-                let nobj_path = PathBuf::from(nobj);
-                let mut cc = Command::new("clang");
-                cc.args(["-O2", "-fPIC", "-c", "-D_GNU_SOURCE"]);
-                if let Some(ref sf) = san_flag {
-                    cc.arg(sf);
-                }
-                if let Some(inc) = src.parent() {
-                    cc.arg("-I").arg(inc);
-                }
-                cc.arg(&src).arg("-o").arg(&nobj_path);
-                match cc.output() {
-                    Ok(res) if res.status.success() => {
-                        if let Some(ref cp) = cached_path {
-                            if let Ok(bytes) = std::fs::read(&nobj_path) {
-                                if cache::store_atomic(cp, &bytes).is_ok() {
-                                    let _ = std::fs::remove_file(&nobj_path);
-                                    native_objs.push(cp.clone());
-                                    continue;
-                                }
-                            }
-                        }
-                        native_objs.push(nobj_path.clone());
-                        temp_native_objs.push(nobj_path);
-                    }
-                    Ok(res) => {
-                        for p in &temp_native_objs {
-                            let _ = std::fs::remove_file(p);
-                        }
-                        return Err(format!(
-                            "error: failed to compile native shim '{}' ({}): {}",
-                            src.display(),
-                            res.status,
-                            String::from_utf8_lossy(&res.stderr)
-                        ));
-                    }
-                    Err(e) => {
-                        for p in &temp_native_objs {
-                            let _ = std::fs::remove_file(p);
-                        }
-                        return Err(format!("failed to invoke clang for native shim: {e}"));
-                    }
-                }
-            }
-        }
-    }
-
-    let mut last_err = String::new();
-    let mut succeeded = false;
-    for flag in linkers {
-        let mut cmd = Command::new("clang");
-        if !flag.is_empty() {
-            cmd.arg(flag);
-        }
-        if let Some(ref sf) = san_flag {
-            cmd.arg(sf);
-        }
-        for obj in objs {
-            cmd.arg(obj);
-        }
-        for obj in &native_objs {
-            cmd.arg(obj);
-        }
-        for lib in &sys_libs {
-            cmd.arg(format!("-l{lib}"));
-        }
-        cmd.arg("-o").arg(out);
-        match cmd.output() {
-            Ok(res) if res.status.success() => {
-                succeeded = true;
-                break;
-            }
-            Ok(res) => {
-                last_err = format!(
-                    "clang {flag} failed ({}): {}",
-                    res.status,
-                    String::from_utf8_lossy(&res.stderr)
-                );
-            }
-            Err(e) => {
-                last_err = format!("failed to invoke clang: {e}");
-                break;
-            }
-        }
-    }
-    for p in &temp_native_objs {
-        let _ = std::fs::remove_file(p);
-    }
-    if succeeded {
-        Ok(())
-    } else {
-        Err(last_err)
-    }
 }

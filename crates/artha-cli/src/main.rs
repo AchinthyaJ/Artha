@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 
 use artha_driver::timings::Timings;
-use artha_driver::{CompileOptions, OptLevel, SanitizeFlags};
+use artha_driver::{platform, CompileOptions, HostSpec, OptLevel, SanitizeFlags, TargetSpec};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -9,12 +9,13 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "arthac {} (LLVM 23.1.5 C API backend)\n\
-             Usage: arthac <file.artha> [-o <out>] [--opt=dev|lean|o2|o3] [--target-cpu=<cpu>]\n\
-                           [--sanitize=address|undefined|thread] [--cgu=<n>] [--no-cache] [--verify-ir] [--emit-air] [--emit-llvm] [--timings] [--timings-json] [--run] [--verbose-errors]\n\
+            "arthac {} (LLVM {} C API backend)\n\
+             Usage: arthac <file.artha> [-o <out>] [--opt=dev|lean|o2|o3] [--target=<triple>] [--target-cpu=<cpu>]\n\
+                           [--sanitize=address|undefined|thread] [--cgu=<n>] [--no-cache] [--verify-ir] [--emit-air] [--emit-llvm] [--emit-obj] [--timings] [--timings-json] [--run] [--verbose-errors]\n\
                     arthac --smoke-llvm [--timings|--timings-json]\n\
                     arthac --version",
-            env!("CARGO_PKG_VERSION")
+            env!("CARGO_PKG_VERSION"),
+            artha_driver::llvm_version()
         );
         return;
     }
@@ -22,7 +23,8 @@ fn main() {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut opt = OptLevel::Dev;
-    let mut target_cpu = "x86-64".to_owned();
+    let mut target_triple: Option<String> = None;
+    let mut target_cpu: Option<String> = None;
     let mut verify_ir = false;
     let mut emit_air = false;
     let mut emit_llvm = false;
@@ -39,7 +41,14 @@ fn main() {
         let a = &args[i];
         match a.as_str() {
             "--version" | "-V" => {
-                println!("arthac {} (llvm-23.1.5-c-api)", env!("CARGO_PKG_VERSION"));
+                let host = HostSpec::detect()
+                    .map(|h| h.triple)
+                    .unwrap_or("unknown");
+                println!(
+                    "arthac {} (host: {host}, llvm-{}-c-api)",
+                    env!("CARGO_PKG_VERSION"),
+                    artha_driver::llvm_version()
+                );
                 return;
             }
             "--smoke-llvm" => smoke_llvm = true,
@@ -72,8 +81,11 @@ fn main() {
                     }
                 };
             }
+            s if s.starts_with("--target=") => {
+                target_triple = Some(s["--target=".len()..].to_owned());
+            }
             s if s.starts_with("--target-cpu=") => {
-                target_cpu = s["--target-cpu=".len()..].to_owned();
+                target_cpu = Some(s["--target-cpu=".len()..].to_owned());
             }
             s if s.starts_with("--sanitize=") => {
                 for item in s["--sanitize=".len()..].split(',') {
@@ -116,7 +128,10 @@ fn main() {
     if smoke_llvm {
         match artha_driver::run_llvm_smoke(&mut timings) {
             Ok(len) => {
-                println!("smoke ok: emitted {len} byte ELF64 object via libLLVM-23.so");
+                println!(
+                    "smoke ok: emitted {len} byte object via LLVM {} C API",
+                    artha_driver::llvm_version()
+                );
                 emit_timings(&timings, want_timings, want_json);
             }
             Err(err) => {
@@ -131,12 +146,28 @@ fn main() {
         eprintln!("error: missing input .artha file");
         std::process::exit(2);
     };
-    let output = output.unwrap_or_else(|| input.with_extension(""));
+    let resolved_target = match target_triple.as_deref() {
+        Some(triple) => TargetSpec::from_triple(triple),
+        None => HostSpec::detect().and_then(|h| h.default_target()),
+    };
+    let output = match output {
+        Some(p) => p,
+        None => match &resolved_target {
+            Ok(t) => platform::default_output_path(&input, t, emit_obj),
+            Err(_) => input.with_extension(""),
+        },
+    };
+    let cpu = target_cpu.unwrap_or_else(|| {
+        resolved_target
+            .as_ref()
+            .map(|t| t.cpu.clone())
+            .unwrap_or_else(|_| "x86-64".to_owned())
+    });
     let opts = CompileOptions {
         input,
         output,
         opt,
-        target_cpu,
+        target_cpu: cpu,
         verify_ir,
         emit_air,
         emit_llvm,
@@ -146,7 +177,7 @@ fn main() {
         verbose_errors,
     };
 
-    match artha_driver::compile_file_with_sanitize(&opts, sanitize, &mut timings) {
+    match artha_driver::compile_file_with_target(&opts, target_triple.as_deref(), sanitize, &mut timings) {
         Ok(res) => {
             if let Some(air) = res.air_text {
                 eprintln!("=== AIR ===\n{air}");

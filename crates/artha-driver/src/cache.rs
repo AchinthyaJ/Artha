@@ -1,8 +1,13 @@
 //! Content-addressed disk cache for native C shim objects and LLVM CGU objects.
 //!
 //! Zero external dependencies: includes a compact FIPS 180-4 SHA-256 implementation,
-//! atomic write-via-rename, ELF64 magic verification against corrupted entries, and
-//! explicit opt-out via `--no-cache` or `ARTHA_NO_CACHE=1`.
+//! atomic write-via-rename, target-format object header validation against corrupted
+//! entries, and explicit opt-out via `--no-cache` or `ARTHA_NO_CACHE=1`.
+//!
+//! Cache keys explicitly incorporate target triple, architecture, OS, ABI,
+//! calling convention, object format, pointer width, endianness, data layout
+//! (when populated), CPU, features, unwind mode, compiler version, and backend
+//! toolchain version so incompatible artifacts can never be reused across targets.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -195,32 +200,73 @@ pub fn cache_dir() -> Option<PathBuf> {
             return Some(PathBuf::from(d));
         }
     }
-    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("artha"));
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        if !home.is_empty() {
-            return Some(PathBuf::from(home).join(".cache").join("artha"));
-        }
+    if let Ok(host) = artha_ir::HostSpec::detect() {
+        return cache_dir_for_host(&host);
     }
     None
 }
 
-pub fn native_obj_path(key_hex: &str) -> Option<PathBuf> {
-    cache_dir().map(|d| d.join("native").join(format!("{key_hex}.o")))
+/// Resolves the default user cache directory for the compiler **host** OS.
+///
+/// Honors `ARTHA_CACHE_DIR` first; otherwise uses platform conventions.
+pub fn cache_dir_for_host(host: &artha_ir::HostSpec) -> Option<PathBuf> {
+    if !cache_enabled() {
+        return None;
+    }
+    if let Some(d) = std::env::var_os("ARTHA_CACHE_DIR") {
+        if !d.is_empty() {
+            return Some(PathBuf::from(d));
+        }
+    }
+    match host.os {
+        artha_ir::TargetOs::Linux => {
+            if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+                if !xdg.is_empty() {
+                    return Some(PathBuf::from(xdg).join("artha"));
+                }
+            }
+            if let Some(home) = std::env::var_os("HOME") {
+                if !home.is_empty() {
+                    return Some(PathBuf::from(home).join(".cache").join("artha"));
+                }
+            }
+            None
+        }
+        artha_ir::TargetOs::MacOs => std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join("Library").join("Caches").join("artha")),
+        artha_ir::TargetOs::Windows => std::env::var_os("LOCALAPPDATA")
+            .filter(|d| !d.is_empty())
+            .map(|d| PathBuf::from(d).join("artha").join("cache")),
+    }
 }
 
-pub fn cgu_obj_path(key_hex: &str) -> Option<PathBuf> {
-    cache_dir().map(|d| d.join("obj").join(format!("{key_hex}.o")))
+pub fn native_obj_path(key_hex: &str, target: &artha_ir::TargetSpec) -> Option<PathBuf> {
+    let ext = target.artifacts().obj_ext;
+    cache_dir().map(|d| d.join("native").join(format!("{key_hex}.{ext}")))
 }
 
-/// Loads a cached ELF64 object file if it exists and passes basic magic validation.
-/// Automatically removes corrupted/truncated entries.
+pub fn cgu_obj_path(key_hex: &str, target: &artha_ir::TargetSpec) -> Option<PathBuf> {
+    let ext = target.artifacts().obj_ext;
+    cache_dir().map(|d| d.join("obj").join(format!("{key_hex}.{ext}")))
+}
+
+/// Loads a cached object file if it exists and passes header validation for
+/// `target.object_format`. Automatically removes corrupted/truncated entries.
+pub fn load_valid_obj(path: &Path, target: &artha_ir::TargetSpec) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(path).ok()?;
+    if target.object_format.validate_object_header(&bytes) {
+        Some(bytes)
+    } else {
+        let _ = std::fs::remove_file(path);
+        None
+    }
+}
+
+/// Loads a cached ELF64 object file if it exists and passes header validation.
 pub fn load_valid_elf_obj(path: &Path) -> Option<Vec<u8>> {
     let bytes = std::fs::read(path).ok()?;
-    if bytes.len() >= 64 && &bytes[0..4] == b"\x7fELF" {
+    if artha_ir::ObjectFormat::Elf.validate_object_header(&bytes) {
         Some(bytes)
     } else {
         let _ = std::fs::remove_file(path);
@@ -263,22 +309,45 @@ pub fn clang_version() -> &'static str {
         .as_str()
 }
 
+fn hash_target_identity(h: &mut Sha256, target: &artha_ir::TargetSpec) {
+    h.update_len_prefixed(target.triple.as_bytes());
+    h.update_len_prefixed(target.arch.as_str().as_bytes());
+    h.update_len_prefixed(target.os.as_str().as_bytes());
+    h.update_len_prefixed(target.abi.as_str().as_bytes());
+    h.update_len_prefixed(target.calling_conv.as_str().as_bytes());
+    h.update_len_prefixed(target.object_format.as_str().as_bytes());
+    h.update_len_prefixed(target.pointer_width.as_str().as_bytes());
+    h.update_len_prefixed(target.endianness.as_str().as_bytes());
+    h.update_len_prefixed(target.data_layout.as_deref().unwrap_or("").as_bytes());
+    h.update_len_prefixed(target.cpu.as_bytes());
+    h.update_len_prefixed(target.features.as_bytes());
+    h.update_u8(target.pic as u8);
+    h.update_u8(match target.unwind {
+        artha_ir::UnwindMode::Abort => 0,
+    });
+}
+
 /// Computes a content-addressed cache key for a native C shim object file,
-/// covering compiler version, clang version, flags, sanitizer flags, `.c` bytes,
+/// covering compiler version, clang version, full **target** identity (never
+/// host `std::env::consts`), compiler flags, sanitizer flags, `.c` bytes,
 /// and every `.h` header in the shim's directory.
 pub fn native_shim_cache_key(
     shim_name: &str,
+    target: &artha_ir::TargetSpec,
+    cflags: &[String],
     src_path: &Path,
     src_bytes: &[u8],
     san_flag: Option<&str>,
 ) -> String {
     let mut h = Sha256::new();
-    h.update_len_prefixed(b"artha-native-v1");
+    h.update_len_prefixed(b"artha-native-v2");
     h.update_len_prefixed(env!("CARGO_PKG_VERSION").as_bytes());
     h.update_len_prefixed(clang_version().as_bytes());
-    h.update_len_prefixed(std::env::consts::ARCH.as_bytes());
-    h.update_len_prefixed(std::env::consts::OS.as_bytes());
-    h.update_len_prefixed(b"-O2 -fPIC -c -D_GNU_SOURCE");
+    hash_target_identity(&mut h, target);
+    h.update_u64(cflags.len() as u64);
+    for f in cflags {
+        h.update_len_prefixed(f.as_bytes());
+    }
     h.update_len_prefixed(san_flag.unwrap_or("").as_bytes());
     h.update_len_prefixed(shim_name.as_bytes());
     h.update_len_prefixed(src_bytes);
@@ -325,16 +394,11 @@ pub fn cgu_cache_key(
     use std::collections::{BTreeSet, HashMap};
 
     let mut h = Sha256::new();
-    h.update_len_prefixed(b"artha-cgu-v1");
+    h.update_len_prefixed(b"artha-cgu-v2");
     h.update_len_prefixed(env!("CARGO_PKG_VERSION").as_bytes());
-    h.update_len_prefixed(b"llvm-23.1.5-c-api");
-    h.update_len_prefixed(target.triple.as_bytes());
-    h.update_len_prefixed(target.cpu.as_bytes());
-    h.update_len_prefixed(target.features.as_bytes());
-    h.update_u8(target.pic as u8);
-    h.update_u8(match target.unwind {
-        artha_ir::UnwindMode::Abort => 0,
-    });
+    h.update_len_prefixed(b"llvm-c-api");
+    h.update_len_prefixed(artha_cg_llvm::llvm_version().as_bytes());
+    hash_target_identity(&mut h, target);
     h.update_u8(match opt {
         artha_ir::OptLevel::Dev => 0,
         artha_ir::OptLevel::Lean => 1,
@@ -500,5 +564,25 @@ mod tests {
             sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn target_identity_separates_cache_keys() {
+        let linux = artha_ir::TargetSpec::linux_x86_64();
+        let win = artha_ir::TargetSpec::from_triple("x86_64-pc-windows-msvc").unwrap();
+        let mac_x64 = artha_ir::TargetSpec::from_triple("x86_64-apple-darwin").unwrap();
+        let mac_arm = artha_ir::TargetSpec::from_triple("aarch64-apple-darwin").unwrap();
+        let cflags = vec!["-O2".to_owned(), "-c".to_owned()];
+        let p = Path::new("shim.c");
+        let k_linux = native_shim_cache_key("artha_sys", &linux, &cflags, p, b"int x;", None);
+        let k_win = native_shim_cache_key("artha_sys", &win, &cflags, p, b"int x;", None);
+        let k_mac_x64 = native_shim_cache_key("artha_sys", &mac_x64, &cflags, p, b"int x;", None);
+        let k_mac_arm = native_shim_cache_key("artha_sys", &mac_arm, &cflags, p, b"int x;", None);
+        let all = [k_linux, k_win, k_mac_x64, k_mac_arm];
+        for i in 0..all.len() {
+            for j in (i + 1)..all.len() {
+                assert_ne!(all[i], all[j], "cache keys collided for indices {i} and {j}");
+            }
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! Day-1 per-stage profiling infrastructure (Correction 2).
 //!
-//! Zero external dependencies: uses `std::time::Instant` and Linux `getrusage`.
+//! Zero external dependencies: uses `std::time::Instant` and Linux x86_64 `getrusage`.
 
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ pub struct ResourceUsage {
     pub max_rss_kib: u64,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
 pub fn read_rusage(children: bool) -> ResourceUsage {
     const RUSAGE_SELF: i32 = 0;
@@ -55,7 +55,7 @@ pub fn read_rusage(children: bool) -> ResourceUsage {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 pub fn read_rusage(_children: bool) -> ResourceUsage {
     ResourceUsage::default()
 }
