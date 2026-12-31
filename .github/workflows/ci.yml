@@ -13,7 +13,7 @@ permissions:
 env:
   LLVM_MAJOR: "23"
   LLVM_VERSION: "23.1.5"
-  LLVM_WIN64_MSI_SHA256: "288ab326377157a9e02e6fb9724914cc2b55963882d493a405f31dc66e837c12"
+  LLVM_WIN64_ZST_SHA256: "b2be33385ddc86e83511417a060de927ae8b09d1f3017cc3cdce5c73cd5029d7"
   RUST_VERSION: "1.98.1"
 
 jobs:
@@ -97,26 +97,37 @@ jobs:
           rustup default ${{ env.RUST_VERSION }}
           rustc --version --verbose
 
-      - name: Install pinned official LLVM ${{ env.LLVM_VERSION }} (Win64 MSI + SHA-256 verify)
+      - name: Install pinned official LLVM ${{ env.LLVM_VERSION }} (Win64 dev archive + SHA-256 verify)
         run: |
-          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/LLVM-$($env:LLVM_VERSION)-win64.msi"
-          $msi = Join-Path $env:RUNNER_TEMP "LLVM-$($env:LLVM_VERSION)-win64.msi"
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/clang%2Bllvm-$($env:LLVM_VERSION)-x86_64-pc-windows-msvc.tar.zst"
+          $zst = Join-Path $env:RUNNER_TEMP "llvm-$($env:LLVM_VERSION).tar.zst"
+          $tar = Join-Path $env:RUNNER_TEMP "llvm-$($env:LLVM_VERSION).tar"
+          $prefix = $env:ARTHA_LLVM_PREFIX
           Write-Host "Downloading $url"
-          curl.exe -fsSL -o $msi $url
-          if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM MSI" }
-          $got = (Get-FileHash -Path $msi -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($got -ne $env:LLVM_WIN64_MSI_SHA256.ToLowerInvariant()) {
-            throw "LLVM MSI SHA-256 mismatch: expected $($env:LLVM_WIN64_MSI_SHA256), got $got"
+          curl.exe -fsSL -o $zst $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM archive" }
+          $got = (Get-FileHash -Path $zst -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $env:LLVM_WIN64_ZST_SHA256.ToLowerInvariant()) {
+            throw "LLVM archive SHA-256 mismatch: expected $($env:LLVM_WIN64_ZST_SHA256), got $got"
           }
           Write-Host "Verified SHA-256: $got"
-          $log = Join-Path $env:RUNNER_TEMP "llvm-install.log"
-          $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$msi`"", "/qn", "/norestart", "/l*v", "`"$log`"" -Wait -PassThru
-          if ($proc.ExitCode -ne 0) {
-            if (Test-Path $log) { Get-Content $log -Tail 80 }
-            throw "msiexec failed with exit code $($proc.ExitCode)"
+          if (-not (Get-Command zstd.exe -ErrorAction SilentlyContinue)) {
+            choco install zstandard -y --no-progress
           }
-          Remove-Item $msi -Force -ErrorAction SilentlyContinue
-          $prefix = $env:ARTHA_LLVM_PREFIX
+          zstd.exe -d -f $zst -o $tar
+          if ($LASTEXITCODE -ne 0) { throw "zstd decompression failed" }
+          Remove-Item $zst -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $prefix | Out-Null
+          tar.exe -xf $tar -C $prefix --strip-components=1
+          if ($LASTEXITCODE -ne 0) { throw "tar extraction failed" }
+          Remove-Item $tar -Force -ErrorAction SilentlyContinue
+
+          Write-Host "=== Extracted LLVM layout check ==="
+          Get-ChildItem "$prefix\bin" -Filter "*LLVM*" -ErrorAction SilentlyContinue | Select-Object Name, Length
+          Get-ChildItem "$prefix\lib" -Filter "*LLVM*" -ErrorAction SilentlyContinue | Select-Object -First 15 Name, Length
+          Get-ChildItem "$prefix\include\llvm-c" -ErrorAction SilentlyContinue | Select-Object -First 10 Name
+          if (Test-Path "$prefix\bin\llvm-config.exe") { & "$prefix\bin\llvm-config.exe" --version --system-libs }
+
           if (-not (Test-Path "$prefix\include\llvm-c\Core.h")) {
             throw "Missing LLVM C API header at $prefix\include\llvm-c\Core.h"
           }
