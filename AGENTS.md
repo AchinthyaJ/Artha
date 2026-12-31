@@ -32,7 +32,8 @@ All documents use the status vocabulary defined in Section 3. Cross-reference th
 | [docs/STDLIB.md](docs/STDLIB.md) | Layered `core`/`alloc`/`sys`/`std` design with zero mandatory runtime |
 | [docs/TESTING.md](docs/TESTING.md) | Unit, negative type/MVS, IR/LLVM verifier, ABI, differential, fuzz, perf tests |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Milestones from Dec 23, 2026 through post-Jan 20, 2027 |
-| [docs/DECISIONS.md](docs/DECISIONS.md) | Architectural Decision Records (ADR-001 through ADR-017) |
+| [docs/PORTABILITY.md](docs/PORTABILITY.md) | Host/target separation, ABI/linker/cache boundaries, stdlib audit, Windows prereqs |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | Architectural Decision Records (ADR-001 through ADR-019) |
 
 ## 3. Specification Status Vocabulary
 

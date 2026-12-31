@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  LLVM_MAJOR: "23"
+  RUST_VERSION: "1.98.1"
+
+jobs:
+  linux-x86_64:
+    name: Linux x86-64 (supported)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install build dependencies and LLVM ${{ env.LLVM_MAJOR }}
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl gnupg build-essential python3 \
+            clang lld mold binutils zlib1g-dev libssl-dev
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-${LLVM_MAJOR} main" \
+            | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            "llvm-${LLVM_MAJOR}-dev"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Run full workspace test suite
+        env:
+          ARTHA_LLVM_CONFIG: /usr/lib/llvm-23/bin/llvm-config
+        run: cargo test --workspace --offline
+
+      - name: Build release arthac
+        env:
+          ARTHA_LLVM_CONFIG: /usr/lib/llvm-23/bin/llvm-config
+        run: cargo build --release --offline -p artha-cli
+
+      - name: Verify host/target rejection for unimplemented targets
+        run: |
+          ./target/release/arthac --version
+          ./target/release/arthac --smoke-llvm
+          for triple in x86_64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin bogus-target; do
+            if ./target/release/arthac tests/run/vertical_slice.artha --target="$triple" --emit-obj -o /tmp/should_fail.o; then
+              echo "ERROR: unsupported target '$triple' unexpectedly succeeded" >&2
+              exit 1
+            fi
+          done
+
+      - name: Verify System V AMD64 ABI under ASan + UBSan
+        run: |
+          ./target/release/arthac tests/abi/abi_artha.artha -o /tmp/abi_artha.o --opt=o2 --emit-obj --verify-ir
+          clang -O2 -fsanitize=address,undefined tests/abi/abi_c.c /tmp/abi_artha.o -o /tmp/abi_san
+          /tmp/abi_san
+
+      - name: Compile and run acceptance examples
+        run: |
+          mkdir -p /tmp/artha-examples
+          for f in examples/*.artha; do
+            base="$(basename "$f" .artha)"
+            ./target/release/arthac "$f" -o "/tmp/artha-examples/$base" --opt=o3 --verify-ir --run
+          done
+
+# ---------------------------------------------------------------------------
+# Future cross-platform CI runners (NOT enabled until backends & shims land):
+#
+# Do NOT add placeholder jobs that report green without actually building and
+# executing Artha binaries on the target OS.
+#
+# Planned runners (documented in docs/PORTABILITY.md):
+#   - windows-x86_64 (runs-on: windows-latest):
+#       x86_64-pc-windows-msvc, LLVM C API discovery, MSVC/lld-link,
+#       Microsoft x64 C ABI suite, artha_sys_windows.c
+#   - macos-x86_64 (runs-on: macos-15-intel):
+#       x86_64-apple-darwin, Homebrew LLVM, Mach-O ld64/lld,
+#       Darwin SysV x86-64 ABI suite, artha_sys_macos.c
+#   - macos-aarch64 (runs-on: macos-15):
+#       aarch64-apple-darwin, Homebrew LLVM, AArch64 LLVM backend,
+#       Apple AAPCS64 ABI suite, artha_sys_macos.c
+# ---------------------------------------------------------------------------

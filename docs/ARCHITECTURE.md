@@ -1,7 +1,7 @@
 # Compiler Architecture (`ARCHITECTURE.md`)
 
 > **Status:** `ACCEPTED` host language (`ADR-001`), two-level IR (`ADR-003`), LLVM 23 C API priority / Cranelift deferred (`ADR-004`), MVS Option B (`ADR-006`), v0.2 type-first syntax & human-readable diagnostics (`ADR-017`, superseding `ADR-016`/`ADR-007`), 6-crate graph (`ADR-011`), demand-driven mono (`ADR-012`), `panic=abort` (`ADR-014`). Internal layouts are `PROPOSED`.
-> Cross-references: [IR.md](IR.md), [TYPE_SYSTEM.md](TYPE_SYSTEM.md), [MEMORY_MODEL.md](MEMORY_MODEL.md), [CODEGEN.md](CODEGEN.md), [PERFORMANCE.md](PERFORMANCE.md), [DECISIONS.md](DECISIONS.md).
+> Cross-references: [IR.md](IR.md), [TYPE_SYSTEM.md](TYPE_SYSTEM.md), [MEMORY_MODEL.md](MEMORY_MODEL.md), [CODEGEN.md](CODEGEN.md), [PORTABILITY.md](PORTABILITY.md), [PERFORMANCE.md](PERFORMANCE.md), [DECISIONS.md](DECISIONS.md).
 
 ---
 
@@ -11,12 +11,12 @@
 - **6 active crates** (`ACCEPTED`, `ADR-011`; shallow, zero proc-macro/heavy deps; `artha-cg-clif` is **`DEFERRED`** per ADR-004):
 
 ```text
-artha-cli         (hand-parsed CLI, diagnostics renderer, exit codes)
-  └── artha-driver (SourceMap, orchestrator, parallelism, cache, CodegenBackend trait, mold invoke)
+artha-cli         (hand-parsed CLI, --target, diagnostics renderer, exit codes)
+  └── artha-driver (SourceMap, orchestrator, platform.rs linker/shim boundary, cache.rs, timings.rs)
         ├── artha-syntax   (lexer, parser, arena AST, Symbol(u32) interner, spans)
-        ├── artha-sema     (name resolve, typecheck, HIR, MVS safety analysis)
-        ├── artha-ir       (AIR SSA CFG, verifier, basic opts, binary serialization)
-        └── artha-cg-llvm  (isolated LLVM 23.1.5 C API FFI shim -> ELF64 .o)
+        ├── artha-sema     (name resolve, typecheck, HIR, MVS safety analysis, LayoutCache)
+        ├── artha-ir       (AIR SSA CFG, verifier, basic opts, target.rs HostSpec/TargetSpec)
+        └── artha-cg-llvm  (isolated LLVM C API FFI, abi.rs boundary, sysv.rs)
 ```
 
 Strict isolation rule: `artha-syntax`, `artha-sema`, and `artha-ir` have **zero** LLVM dependency or FFI code, keeping `AIR` completely backend-independent so Cranelift or a custom backend can plug into `CodegenBackend` later without touching the frontend.
@@ -141,8 +141,8 @@ Complexities use source bytes `B`, tokens `T`, AST nodes `N`, definitions `D`, I
 - **Parallel / Cache:** Per-CGU thread-local `LlvmContext` / `TargetMachine`; cacheable `.o` keyed by canonical `AIR` + target + LLVM version + flags.
 - **Risk:** Primary compile-time bottleneck for **both** dev and release (Cranelift deferred). See [CODEGEN.md](CODEGEN.md) §3.
 
-### Stage 12 — Linking (`ACCEPTED`, ADR-010)
-- Invoke `mold 3.0.0` (fallback `ld.lld`, then `ld`) to link `.o` files + `core`/`std` + C libs (or `-nostdlib` freestanding). **Complexity:** Near-linear in `.o` bytes and symbol count.
+### Stage 12 — Linking (`ACCEPTED`, ADR-010, ADR-019)
+Isolated behind `artha-driver/src/platform.rs`, validating `HostSpec` / `TargetSpec` capabilities before dispatching by `TargetOs`. On Linux `x86_64`, invokes `mold 3.0.0` (fallback `ld.lld`, then `ld`) to link `.o` files + `core`/`std` + reachable native shims and C libs (or `-nostdlib` freestanding). Non-Linux targets fail deterministically until platform linker backends are implemented. See [PORTABILITY.md](PORTABILITY.md). **Complexity:** Near-linear in `.o` bytes and symbol count.
 
 ---
 

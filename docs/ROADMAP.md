@@ -82,3 +82,11 @@
 3. Freestanding OS kernel demo (`x86_64-unknown-none`), `aarch64`/`riscv64`/Windows x64, `cdylib`/`staticlib`, C `.h` emitter.
 4. `comptime` interpreter over `AIR`, PGO/ThinLTO.
 5. Multi-stage self-hosting bootstrap (Stage 0 → 1 → 2 → 3 byte-identical reproducibility check).
+
+---
+
+## Cross-Platform Foundation Roadmap (`ADR-019`)
+
+- **Step 1 — Host and Target Abstraction (`IMPLEMENTED`, 2026-12-31):** `HostSpec` / `TargetSpec` separation, typed capabilities & artifact conventions, `LayoutCache::with_pointer_width`, target-isolated LLVM init & `LLVMGetVersion`, `abi.rs` strict calling-convention boundary, `platform.rs` linker/shim boundary, target-aware cache identity (`artha-cgu-v2` / `artha-native-v2`) & object header validation, `.github/workflows/ci.yml`, `docs/PORTABILITY.md`, 114/114 tests green.
+- **Step 2 — Native Windows x86-64 Support (`DEFERRED` pending Step 1 review):** Host LLVM discovery on Windows, Win64 calling convention (`win64.rs`), `lld-link`/MSVC platform linker, opaque handle revision of `artha_sys.h` + `artha_sys_windows.c`, conditional `#[link]` attributes, Windows `path.artha`/`time.artha`/`collections.artha` updates, `windows-latest` CI job. See [PORTABILITY.md](PORTABILITY.md) §7.
+- **Step 3 — Native macOS x86-64 & ARM64 Support (`DEFERRED`):** Homebrew LLVM discovery, AArch64 LLVM init, Darwin x86-64 / AAPCS64 ABIs, Mach-O `ld64` linking, `artha_sys_macos.c`, `macos-15-intel` / `macos-15` CI jobs.

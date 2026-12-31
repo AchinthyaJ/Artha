@@ -1,7 +1,7 @@
 # Code Generation Strategy (`CODEGEN.md`)
 
 > **Status:** **`ACCEPTED` (ADR-004):** Prioritize locally installed **LLVM 23.1.5 C API** (`artha-cg-llvm`) via a minimal handwritten FFI shim. Preserve backend-independent `AIR` + `CodegenBackend` boundary. **Cranelift** and **custom native backend** are **`DEFERRED`**.
-> Cross-references: [IR.md](IR.md), [ABI.md](ABI.md), [PERFORMANCE.md](PERFORMANCE.md), [BENCHMARKS.md](BENCHMARKS.md), [DECISIONS.md](DECISIONS.md).
+> Cross-references: [IR.md](IR.md), [ABI.md](ABI.md), [PORTABILITY.md](PORTABILITY.md), [PERFORMANCE.md](PERFORMANCE.md), [BENCHMARKS.md](BENCHMARKS.md), [DECISIONS.md](DECISIONS.md).
 
 ---
 
@@ -75,7 +75,7 @@ Both **dev** and **release** builds initially go through `artha-cg-llvm` via `LL
 
 ## 5. Target Support, SIMD, LTO, PGO & Debug Info
 
-- **Initial target:** `x86_64-unknown-linux-gnu` (`TargetSpec` extensible).
+- **Initial supported target:** `x86_64-unknown-linux-gnu` (ELF64, System V AMD64). Recognized future targets (`x86_64-pc-windows-msvc`, `x86_64-apple-darwin`, `aarch64-apple-darwin`) are typed in `artha-ir/src/target.rs` (`TargetSpec` / `HostSpec`) with `supports_codegen = false` and fail deterministically via `artha-cg-llvm/src/abi.rs` — never silently falling back to System V AMD64. Target initialization is isolated per `TargetArch` (`sys::init_target`), LLVM version is queried via `LLVMGetVersion`, and LLVM's authoritative `DataLayout` is applied directly from `LLVMTargetMachine`. See [PORTABILITY.md](PORTABILITY.md).
 - **CPU features:** Match `rustc` flags per Track A/B (`x86-64` baseline vs `x86-64-v3`/`native`, reported separately in [BENCHMARKS.md](BENCHMARKS.md)).
 - **SIMD:** Post-prototype `simd[T; N]` lowers directly to LLVM `<N x T>` vectors.
 - **LTO / PGO:** `DEFERRED` for Dec 29; opt-in `--lto=thin` via `lto.h` for Jan 20 comparison against `rustc -C lto=thin`.

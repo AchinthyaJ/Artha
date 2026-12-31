@@ -3,7 +3,7 @@
 > **Status:** `ACCEPTED` layered freestanding design (`ADR-009`), aligned with MVS (`ADR-006`), `ADR-017` namespace `artha` (`import artha.core`, `artha.io`, `artha.math`, `artha.fs`, `artha.net`, `artha.thread`, prelude `output()`/`input()`/`int()`/`uint()`/`float()`/`str()`), and `panic=abort` (`ADR-014`).
 > **Comprehensive hosted stdlib (`IMPLEMENTED` on Linux x86_64):** see [STDLIB_REFERENCE.md](STDLIB_REFERENCE.md) for the complete API index, safety/security contracts, and platform abstraction layer (`stdlib/native/artha_sys.h`).
 > Legacy v0.1 note: `artha-stdlib` on `legacy-v0.1` was a 5-line stub while `sqlite`/`http`/`template`/`json`/`color`/`a.t` were hardcoded in `interpret.rs`. All are **removed from the compiler**.
-> Cross-references: [MEMORY_MODEL.md](MEMORY_MODEL.md), [ABI.md](ABI.md), [SPEC.md](SPEC.md), [DECISIONS.md](DECISIONS.md).
+> Cross-references: [MEMORY_MODEL.md](MEMORY_MODEL.md), [ABI.md](ABI.md), [PORTABILITY.md](PORTABILITY.md), [SPEC.md](SPEC.md), [DECISIONS.md](DECISIONS.md).
 
 ### Hosted prelude (`IMPLEMENTED`, ADR-018)
 
@@ -58,8 +58,8 @@ OS kernels/bare-metal binaries import only `core` (and optionally `alloc` with a
   - `HashMap[K, V]`: flat open-addressing map (post-prototype, for `B6`).
   - `Rc[T]` / `Arc[T]`: opt-in refcounting (`DEFERRED` post-Jan 20).
 
-### Layer 3: `sys` — OS Boundary (`PROPOSED`)
-- `sys.linux.x86_64`: thin `extern "C"` wrappers over Linux `libc` (`open`, `read`, `write`, `close`, `mmap`, `munmap`, `pthread`, `futex`, `clock_gettime`). Raw `syscall` backend `DEFERRED` post-Jan 20. All `unsafe` isolated here.
+### Layer 3: `sys` — OS Boundary (`PROPOSED`; Linux `IMPLEMENTED`)
+- `sys.linux.x86_64`: `stdlib/native/artha_sys.h` + `stdlib/native/artha_sys_linux.c` (all `unsafe` isolated here). See [PORTABILITY.md](PORTABILITY.md) §5 for the full classification of platform-independent, portable C, POSIX-common, OS-specific, and architecture-specific operations, and for the pre-Windows `int32_t fd` handle-table revision prerequisite. `artha.core` remains completely OS-independent.
 
 ### Layer 4: `std` — Hosted Standard Library (`PROPOSED`)
 - `std.io`: `Read`, `Write`, `BufReader`, `BufWriter`, `stdin`/`stdout`/`stderr`, typed `print`/`println`.

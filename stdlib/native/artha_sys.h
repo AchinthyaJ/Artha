@@ -5,6 +5,27 @@
  * opaque OS handles live behind this small C ABI so Artha modules remain
  * portable across Linux, macOS, and Windows without rewriting public APIs.
  *
+ * Portability classification (see docs/PORTABILITY.md):
+ *   - Portable C / pure logic: ArthaStat, ArthaDateTime, ArthaProcResult,
+ *     ARTHA_ERR_*, ARTHA_O_*, ARTHA_SEEK_*, ARTHA_FT_*, ARTHA_ORD_*,
+ *     artha_sys_error_msg, artha_time_epoch_to_utc, artha_time_utc_to_epoch.
+ *   - POSIX-common (shared across Linux & macOS): fd open/close/read/write/seek,
+ *     stat/lstat, dir iteration, clock_gettime (note OS-specific CLOCK_* IDs),
+ *     pthreads, BSD sockets (note MSG_NOSIGNAL vs SO_NOSIGPIPE).
+ *   - OS-specific: /proc/self/cmdline, pipe2, mkostemp, MSG_NOSIGNAL (Linux);
+ *     Windows HANDLE/SOCKET (64-bit UINT_PTR vs int32_t fd below),
+ *     CreateProcessW, SRWLOCK/CONDITION_VARIABLE, Winsock2, UTF-16 paths.
+ *   - Architecture-specific: atomic memory-order lowering (__atomic_* on
+ *     GCC/Clang vs Interlocked/stdatomic on MSVC).
+ *
+ * Current implementation: stdlib/native/artha_sys_linux.c (Linux x86_64 only).
+ * Windows and macOS adapters are NOT yet implemented.
+ *
+ * NOTE (Step 1 audit): `int32_t fd` and POSIX signal/mode parameters below
+ * reflect the initial POSIX contract. Before implementing Windows support,
+ * socket/file handles must transition to an opaque or handle-table ABI so
+ * 64-bit Windows SOCKET/HANDLE values are never truncated to int32_t.
+ *
  * Convention: functions returning int32_t return 0 on success or a stable
  * negative ARTHA_ERR_* code (or non-negative count/fd where documented).
  */
