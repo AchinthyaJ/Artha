@@ -12,6 +12,8 @@ permissions:
 
 env:
   LLVM_MAJOR: "23"
+  LLVM_VERSION: "23.1.5"
+  LLVM_WIN64_MSI_SHA256: "288ab326377157a9e02e6fb9724914cc2b55963882d493a405f31dc66e837c12"
   RUST_VERSION: "1.98.1"
 
 jobs:
@@ -95,10 +97,26 @@ jobs:
           rustup default ${{ env.RUST_VERSION }}
           rustc --version --verbose
 
-      - name: Install LLVM (official Windows x64 installer with LLVM-C.lib / LLVM-C.dll)
+      - name: Install pinned official LLVM ${{ env.LLVM_VERSION }} (Win64 MSI + SHA-256 verify)
         run: |
-          choco install llvm -y --no-progress
-          $prefix = "C:\Program Files\LLVM"
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/LLVM-$($env:LLVM_VERSION)-win64.msi"
+          $msi = Join-Path $env:RUNNER_TEMP "LLVM-$($env:LLVM_VERSION)-win64.msi"
+          Write-Host "Downloading $url"
+          curl.exe -fsSL -o $msi $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM MSI" }
+          $got = (Get-FileHash -Path $msi -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $env:LLVM_WIN64_MSI_SHA256.ToLowerInvariant()) {
+            throw "LLVM MSI SHA-256 mismatch: expected $($env:LLVM_WIN64_MSI_SHA256), got $got"
+          }
+          Write-Host "Verified SHA-256: $got"
+          $log = Join-Path $env:RUNNER_TEMP "llvm-install.log"
+          $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$msi`"", "/qn", "/norestart", "/l*v", "`"$log`"" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            if (Test-Path $log) { Get-Content $log -Tail 80 }
+            throw "msiexec failed with exit code $($proc.ExitCode)"
+          }
+          Remove-Item $msi -Force -ErrorAction SilentlyContinue
+          $prefix = $env:ARTHA_LLVM_PREFIX
           if (-not (Test-Path "$prefix\include\llvm-c\Core.h")) {
             throw "Missing LLVM C API header at $prefix\include\llvm-c\Core.h"
           }
