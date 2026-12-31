@@ -1,0 +1,10 @@
+// Must fail explicitly on Windows & Linux: non-escaping Slice[i32] on extern "C".
+extern "C":
+    fn usize take_slice(Slice[i32] s)
+
+fn usize forward(Slice[i32] s):
+    unsafe:
+        return take_slice(s)
+
+fn int main():
+    return 0

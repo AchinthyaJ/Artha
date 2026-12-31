@@ -1,14 +1,14 @@
-// Must fail explicitly on Windows in Step 2 (comprehensive Win64 C aggregate ABI deferred to Step 3).
-#[repr(C)]
+// Must fail explicitly on Windows: non-#[repr(C)] struct on extern "C".
+#[repr(artha)]
 struct Pair:
-    i64 a
+    u8 a
     i64 b
 
 extern "C":
     fn i64 consume_pair(Pair p)
 
 fn int main():
-    Pair p = Pair(a: 1i64, b: 2i64)
+    Pair p = Pair(a: 1u8, b: 2i64)
     i64 r = 0i64
     unsafe:
         r = consume_pair(p)

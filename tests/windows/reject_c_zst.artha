@@ -1,0 +1,14 @@
+// Must fail explicitly on Windows: zero-sized #[repr(C)] struct on extern "C".
+#[repr(C)]
+struct Empty:
+    () u
+
+extern "C":
+    fn i32 take_empty(Empty e)
+
+fn int main():
+    Empty e = Empty(u: ())
+    i32 r = 0
+    unsafe:
+        r = take_empty(e)
+    return r

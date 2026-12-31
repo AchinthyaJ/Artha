@@ -194,6 +194,51 @@ jobs:
           }
           $global:LASTEXITCODE = 0
 
+      - name: Bidirectional Microsoft x64 C ABI suite (clang-cl + MSVC cl.exe, dev & o3)
+        run: |
+          $outDir = "win out dir"
+          foreach ($opt in @("dev", "o3")) {
+            .\target\release\arthac.exe tests\abi\win64_abi_artha.artha --opt=$opt --verify-ir --emit-obj -o "$outDir\win64_abi_$opt.obj"
+            if ($LASTEXITCODE -ne 0) { throw "win64_abi_artha ($opt) failed to emit obj" }
+
+            # Reference 1: clang-cl (MSVC-compatible Clang driver)
+            & "$env:ARTHA_LLVM_PREFIX\bin\clang-cl.exe" /nologo /O2 /c tests\abi\win64_abi_c.c "/Fo:$outDir\win64_abi_c_clangcl.obj"
+            if ($LASTEXITCODE -ne 0) { throw "clang-cl failed to compile win64_abi_c.c" }
+            & "$env:ARTHA_LLVM_PREFIX\bin\clang.exe" --target=x86_64-pc-windows-msvc -fuse-ld=lld "$outDir\win64_abi_c_clangcl.obj" "$outDir\win64_abi_$opt.obj" -llegacy_stdio_definitions -o "$outDir\win64_abi_clangcl_$opt.exe"
+            if ($LASTEXITCODE -ne 0) { throw "clang/lld-link failed for clang-cl ($opt)" }
+            $res = (& "$outDir\win64_abi_clangcl_$opt.exe").Trim()
+            if ($LASTEXITCODE -ne 0 -or $res -ne "win64 abi bidirectional ok") {
+              throw "Win64 ABI clang-cl ($opt) failed: exit=$LASTEXITCODE out='$res'"
+            }
+            Write-Host "Win64 ABI clang-cl ($opt): $res"
+          }
+
+          # Reference 2: native MSVC cl.exe (via vswhere + vcvars64.bat)
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+            if ($vsPath -and (Test-Path $vcvars)) {
+              $cmd = "`"$vcvars`" >nul && cl.exe /nologo /O2 /c tests\abi\win64_abi_c.c /Fo`"$outDir\win64_abi_c_msvc.obj`" && link.exe /nologo `"$outDir\win64_abi_c_msvc.obj`" `"$outDir\win64_abi_o3.obj`" legacy_stdio_definitions.lib /OUT:`"$outDir\win64_abi_msvc_o3.exe`""
+              cmd.exe /c $cmd
+              if ($LASTEXITCODE -ne 0) { throw "MSVC cl.exe/link.exe failed ($LASTEXITCODE)" }
+              $mres = (& "$outDir\win64_abi_msvc_o3.exe").Trim()
+              if ($LASTEXITCODE -ne 0 -or $mres -ne "win64 abi bidirectional ok") {
+                throw "Win64 ABI MSVC ($mres) failed: exit=$LASTEXITCODE"
+              }
+              Write-Host "Win64 ABI MSVC cl.exe (o3): $mres"
+            } else {
+              Write-Host "NOTE: vcvars64.bat not found; MSVC cl.exe check skipped."
+            }
+          } else {
+            Write-Host "NOTE: vswhere.exe not found; MSVC cl.exe check skipped."
+          }
+
+          # Probe whether clang-cl UBSan/ASan C runtime libraries exist (do not claim coverage if absent).
+          $rtFiles = Get-ChildItem "$env:ARTHA_LLVM_PREFIX\lib\clang" -Recurse -Filter "*asan*" -ErrorAction SilentlyContinue | Select-Object -First 3 -ExpandProperty Name
+          Write-Host ("Windows clang sanitizer runtime probe: " + ($(if ($rtFiles) { $rtFiles -join ", " } else { "none found (Artha --sanitize remains disabled on Windows)" })))
+          $global:LASTEXITCODE = 0
+
       - name: Verify explicit rejection of unsupported Windows features
         run: |
           $outDir = "win out dir"
@@ -205,7 +250,22 @@ jobs:
           $out2 = (& .\target\release\arthac.exe tests\windows\reject_c_aggregate.artha --emit-obj -o "$outDir\reject_agg.obj" 2>&1 | Out-String)
           Write-Host $out2
           if ($LASTEXITCODE -eq 0) { throw "reject_c_aggregate.artha unexpectedly succeeded on Windows" }
-          if ($out2 -notmatch "Step 3") { throw "reject_c_aggregate.artha failed for the wrong reason: $out2" }
+          if ($out2 -notmatch "#\[repr\(C\)\]") { throw "reject_c_aggregate.artha failed for the wrong reason: $out2" }
+
+          $out2b = (& .\target\release\arthac.exe tests\windows\reject_c_zst.artha --emit-obj -o "$outDir\reject_zst.obj" 2>&1 | Out-String)
+          Write-Host $out2b
+          if ($LASTEXITCODE -eq 0) { throw "reject_c_zst.artha unexpectedly succeeded on Windows" }
+          if ($out2b -notmatch "zero-sized") { throw "reject_c_zst.artha failed for the wrong reason: $out2b" }
+
+          $out2c = (& .\target\release\arthac.exe tests\windows\reject_c_slice.artha --emit-obj -o "$outDir\reject_slice.obj" 2>&1 | Out-String)
+          Write-Host $out2c
+          if ($LASTEXITCODE -eq 0) { throw "reject_c_slice.artha unexpectedly succeeded on Windows" }
+          if ($out2c -notmatch "Slice\[i32\]") { throw "reject_c_slice.artha failed for the wrong reason: $out2c" }
+
+          $out2d = (& .\target\release\arthac.exe tests\windows\reject_c_enum_payload.artha --emit-obj -o "$outDir\reject_enum.obj" 2>&1 | Out-String)
+          Write-Host $out2d
+          if ($LASTEXITCODE -eq 0) { throw "reject_c_enum_payload.artha unexpectedly succeeded on Windows" }
+          if ($out2d -notmatch "payload enum") { throw "reject_c_enum_payload.artha failed for the wrong reason: $out2d" }
 
           $out3 = (& .\target\release\arthac.exe tests\windows\hello_win.artha --sanitize=address -o "$outDir\san.exe" 2>&1 | Out-String)
           Write-Host $out3

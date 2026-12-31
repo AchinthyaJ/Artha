@@ -1,0 +1,14 @@
+// Must fail explicitly on Windows: tagged payload enum on extern "C".
+enum Msg:
+    Empty
+    Num(i64)
+
+extern "C":
+    fn i32 take_msg(Msg m)
+
+fn int main():
+    Msg m = Msg.Num(42i64)
+    i32 r = 0
+    unsafe:
+        r = take_msg(m)
+    return r

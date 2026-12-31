@@ -143,5 +143,17 @@ fn windows_rejects_unimplemented_stdlib_and_c_aggregates() {
     )
     .unwrap_err();
     let _ = std::fs::remove_dir_all(agg_out.parent().unwrap());
-    assert!(err2.contains("Step 3"), "{err2}");
+    assert!(err2.contains("#[repr(C)]"), "{err2}");
+
+    let zst_out = temp_out("reject_zst", "obj");
+    let mut t3 = Timings::start();
+    let err3 = compile_file_with_target(
+        &opts(fixture("reject_c_zst.artha"), zst_out.clone(), OptLevel::Dev, true),
+        None,
+        SanitizeFlags::default(),
+        &mut t3,
+    )
+    .unwrap_err();
+    let _ = std::fs::remove_dir_all(zst_out.parent().unwrap());
+    assert!(err3.contains("zero-sized"), "{err3}");
 }
