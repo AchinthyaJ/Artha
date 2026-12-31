@@ -1,7 +1,7 @@
 # Artha Standard Library Reference (`STDLIB_REFERENCE.md`)
 
-> **Status:** `IMPLEMENTED` on Linux `x86_64` (`x86_64-unknown-linux-gnu`); **Step 4A** (`artha.sys.types`, `artha.sys.fs`, `artha.path`, `artha.fs`, `artha.io`) **`IMPLEMENTED & VERIFIED`** on native Windows `x86_64` (`x86_64-pc-windows-msvc`, CI [run 52937336480](https://github.com/AchinthyaJ/Artha/actions/runs/52937336480)).
-> Platform-dependent OS contracts are isolated behind `stdlib/native/artha_sys.h` with split shims: `artha_fs_{linux,windows}.c` (portable 16-byte `ArthaResource` handles, filesystem, directory iteration, buffered I/O) and `artha_sys_linux.c` (time, process, networking, threading).
+> **Status:** `IMPLEMENTED` on Linux `x86_64` (`x86_64-unknown-linux-gnu`); **Steps 4A & 4B** (`artha.sys.{types,fs,proc}`, `artha.path`, `artha.fs`, `artha.io`, `artha.time`, `artha.std.time`, `artha.collections`, `artha.process`) **`IMPLEMENTED & VERIFIED`** on native Windows `x86_64` (`x86_64-pc-windows-msvc`, CI [run 52939072665](https://github.com/AchinthyaJ/Artha/actions/runs/52939072665)).
+> Platform-dependent OS contracts are isolated behind `stdlib/native/artha_sys.h` with split shims: `artha_fs_{linux,windows}.c` (resources/fs/dir/io), `artha_proc_{linux,windows}.c` (time/env/process), and `artha_sys_linux.c` (networking/threading).
 > **Zero mandatory runtime:** binaries only link native C shims and system libraries (`-lm`, `-lpthread`, `-lz`, `-lcrypto`, `-lssl`) when the corresponding module is imported.
 
 ## Module Index
@@ -14,16 +14,17 @@
 | `artha.bytes` | `stdlib/artha/bytes.artha` | None | `IMPLEMENTED` |
 | `artha.parse` | `stdlib/artha/parse.artha` | None | `IMPLEMENTED` |
 | `artha.math` | `stdlib/artha/math.artha` | `-lm` | `IMPLEMENTED` |
-| `artha.time` | `stdlib/artha/time.artha` | `artha_sys` | `IMPLEMENTED` |
-| `artha.std.time` | `stdlib/artha/std/time.artha` | compat wrapper | `IMPLEMENTED` |
+| `artha.time` | `stdlib/artha/time.artha` | `artha_proc` | `IMPLEMENTED` (Linux + Windows) |
+| `artha.std.time` | `stdlib/artha/std/time.artha` | `artha_proc` | `IMPLEMENTED` (Linux + Windows) |
 | `artha.string` | `stdlib/artha/string.artha` | None | `IMPLEMENTED` |
 | `artha.path` | `stdlib/artha/path.artha` | `artha_fs` (for `canonicalize`/`resolve_confined`/OS separator) | `IMPLEMENTED` (Linux + Windows) |
-| `artha.collections` | `stdlib/artha/collections.artha` | `artha_sys` (hash seeding) | `IMPLEMENTED` |
+| `artha.collections` | `stdlib/artha/collections.artha` | `artha_proc` (hash seeding) | `IMPLEMENTED` (Linux + Windows) |
 | `artha.io` | `stdlib/artha/io.artha` | `artha_fs` | `IMPLEMENTED` (Linux + Windows) |
 | `artha.fs` | `stdlib/artha/fs.artha` | `artha_fs` | `IMPLEMENTED` (Linux + Windows) |
 | `artha.sys.types` | `stdlib/artha/sys/types.artha` | None (pure types/constants) | `IMPLEMENTED` (Linux + Windows) |
 | `artha.sys.fs` | `stdlib/artha/sys/fs.artha` | `artha_fs` (no `pthread`) | `IMPLEMENTED` (Linux + Windows) |
-| `artha.process` | `stdlib/artha/process.artha` | `artha_sys` | `IMPLEMENTED` (Linux only) |
+| `artha.sys.proc` | `stdlib/artha/sys/proc.artha` | `artha_proc` (no `pthread`, `-lshell32` on Win) | `IMPLEMENTED` (Linux + Windows) |
+| `artha.process` | `stdlib/artha/process.artha` | `artha_proc` + `artha_fs` | `IMPLEMENTED` (Linux + Windows) |
 | `artha.net` | `stdlib/artha/net.artha` | `artha_sys` | `IMPLEMENTED` (Linux only) |
 | `artha.tls` | `stdlib/artha/tls.artha` | `artha_tls`, `-lssl -lcrypto` | `IMPLEMENTED` (Linux only) |
 | `artha.thread` | `stdlib/artha/thread.artha` | `artha_sys`, `-lpthread` | `IMPLEMENTED` (Linux only) |

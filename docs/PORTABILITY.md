@@ -1,8 +1,8 @@
 # Cross-Platform Portability Architecture (`PORTABILITY.md`)
 
-> **Status:** Step 1 (`Host and Target Abstraction`) **`IMPLEMENTED`**. Step 2 (`Native Windows x86-64 Minimal Compiler`) **`VERIFIED`** ([run 52932217911](https://github.com/AchinthyaJ/Artha/actions/runs/52932217911)). Step 3 (`Microsoft x64 C ABI Interoperability`) **`VERIFIED`** ([run 52934541605](https://github.com/AchinthyaJ/Artha/actions/runs/52934541605)). Step 4A (`Windows Native Resources, Filesystem, Path & Buffered I/O`) **`IMPLEMENTED & VERIFIED`** on `windows-latest` CI ([run 52937336480](https://github.com/AchinthyaJ/Artha/actions/runs/52937336480), branch `portability/win64-step4a`, not yet merged into `main`).
-> **Verified hosts & targets:** **`x86_64-unknown-linux-gnu`** (full pipeline + SysV ABI + sanitizers + full stdlib) and **`x86_64-pc-windows-msvc`** (LLVM 23.1.5, full scalar and `#[repr(C)]` aggregate Microsoft x64 C ABI, portable 16-byte `ArthaResource` handles, Win32 Unicode `*W` `artha_fs_windows.c`, `artha.fs`, `artha.path`, `artha.io`).
-> **Unsupported / Deferred:** Windows networking (`artha.net`), process management (`artha.process`), threading (`artha.thread`), OS time shims (`artha_sys_windows.c`), Windows variadic user FFI, Windows `--sanitize` (probe confirmed `clang_rt.asan_dynamic-x86_64.dll` exists and links, returned `0xC0000135` without DLL on `PATH`; compiler/driver integration not yet implemented), cross-compilation from Linux, macOS (`x86_64-apple-darwin`, `aarch64-apple-darwin`).
+> **Status:** Step 1 (`Host and Target Abstraction`) **`IMPLEMENTED`**. Step 2 (`Minimal Win64`) **`VERIFIED`** ([run 52932217911](https://github.com/AchinthyaJ/Artha/actions/runs/52932217911)). Step 3 (`Microsoft x64 C ABI`) **`VERIFIED`** ([run 52934541605](https://github.com/AchinthyaJ/Artha/actions/runs/52934541605)). Step 4A (`Resources/FS/Path/IO`) **`VERIFIED`** ([run 52937336480](https://github.com/AchinthyaJ/Artha/actions/runs/52937336480)). Step 4B (`Time, Env & Process`) **`IMPLEMENTED & VERIFIED`** on `windows-latest` CI ([run 52939072665](https://github.com/AchinthyaJ/Artha/actions/runs/52939072665), branch `portability/win64-step4b`, not yet merged into `main`).
+> **Verified hosts & targets:** **`x86_64-unknown-linux-gnu`** (full pipeline + stdlib + sanitizers) and **`x86_64-pc-windows-msvc`** (LLVM 23.1.5, full scalar + `#[repr(C)]` Win64 C ABI, `ArthaResource` handles, `artha.fs`, `artha.path`, `artha.io`, `artha.time`, `artha.std.time`, `artha.collections`, `artha.process`, unmodified `examples/file_tool.artha`).
+> **Unsupported / Deferred:** Windows networking (`artha.net` / Winsock2), threading (`artha.thread`), Windows variadic user FFI, Windows `--sanitize` (`clang_rt.asan_dynamic-x86_64.dll` not yet wired/deployed), cross-compilation from Linux, macOS (`x86_64-apple-darwin`, `aarch64-apple-darwin`).
 > Cross-references: [ARCHITECTURE.md](ARCHITECTURE.md), [CODEGEN.md](CODEGEN.md), [ABI.md](ABI.md), [STDLIB.md](STDLIB.md), [TESTING.md](TESTING.md), [ROADMAP.md](ROADMAP.md), [DECISIONS.md](DECISIONS.md).
 
 ---
@@ -41,12 +41,12 @@
 - `artifacts()` -> `ArtifactConventions` (`obj_ext`, `exe_ext`, `static_lib_prefix`/`ext`, `shared_lib_prefix`/`ext`, `native_shim_suffix`).
 - `capabilities()` -> `TargetCapabilities` (`supports_codegen`, `supports_linking`, `supports_c_abi`, `supports_sanitizers`).
 
-### Capability Matrix (Step 4A)
+### Capability Matrix (Step 4B)
 
-| Target Triple | Status | Object Format | Calling Conv | Codegen & Link | C ABI (Scalar + Agg) | Resources / FS / Path / IO | Net / Proc / Thread | Sanitizers |
+| Target Triple | Status | Object Format | Calling Conv | C ABI (Scalar + Agg) | FS / Path / IO | Time / Env / Process | Net / Thread | Sanitizers |
 |---|---|---|---|---|---|---|---|---|
-| `x86_64-unknown-linux-gnu` | **Verified** | ELF64 | SysV AMD64 | Yes | Yes | Yes (`artha_fs_linux.c`) | Yes (`artha_sys_linux.c`) | Yes |
-| `x86_64-pc-windows-msvc` | **Verified (Step 4A)** (`run 52937336480`) | COFF (`0x8664`) | Win64 (`win64.rs`) | Yes (native only) | Yes (`#[repr(C)]`) | **Yes (`artha_fs_windows.c`)** | **No (rejected)** | **No** |
+| `x86_64-unknown-linux-gnu` | **Verified** | ELF64 | SysV AMD64 | Yes | Yes (`artha_fs_linux.c`) | Yes (`artha_proc_linux.c`) | Yes (`artha_sys_linux.c`) | Yes |
+| `x86_64-pc-windows-msvc` | **Verified (Step 4B)** (`run 52939072665`) | COFF (`0x8664`) | Win64 (`win64.rs`) | Yes (`#[repr(C)]`) | Yes (`artha_fs_windows.c`) | **Yes (`artha_proc_windows.c` + `-lshell32`)** | **No (rejected)** | **No** |
 | `x86_64-apple-darwin` | Unsupported | Mach-O 64 | SysV AMD64 (Darwin) | No | No | No | No | No |
 | `aarch64-apple-darwin` | Unsupported | Mach-O 64 | AAPCS64 (Darwin) | No | No | No | No | No |
 | All other / near-miss triples | Rejected (`UnknownTarget`) | — | — | No | No | No | No | No |
@@ -176,4 +176,7 @@ Copy-Item "$env:ARTHA_LLVM_PREFIX\bin\LLVM-C.dll" "target\release\LLVM-C.dll" -F
   - `artha_res_from_posix_fd` returns `ARTHA_ERR_UNSUPPORTED` on Windows so CRT integer fds are never confused with Win32 `HANDLE`s.
   - Long paths (`>= 240` UTF-16 code units) automatically gain `\\?\` / `\\?\UNC\` prefixes for native `*W` Win32 calls.
 - **Windows ASan probe (run `52937336480`):** LLVM `23.1.5` Windows archive ships `clang_rt.asan_dynamic-x86_64.lib`, `clang_rt.asan_dynamic-x86_64.dll`, and runtime thunks. Compiling/linking a C heap-overflow probe succeeded with `clang.exe --target=x86_64-pc-windows-msvc -fsanitize=address`, and execution exited with `-1073741515` (`0xC0000135`, `STATUS_DLL_NOT_FOUND`) because the ASan DLL directory was not on `PATH` / copied next to the executable. Artha `--sanitize` remains disabled on Windows (`supports_sanitizers = false`); **no Windows sanitizer coverage is claimed**.
-- **Step 4B+ (Deferred until approved):** Windows networking (`Winsock2`), process management (`CreateProcessW`), threading (`SRWLOCK`/`CONDITION_VARIABLE`), OS time shims, Windows ASan driver/DLL integration, and macOS backends.
+### Step 4B Status & Deferred Subsystems
+- **Step 4B (COMPLETE & VERIFIED):** Split `artha.sys.proc` (`artha_proc_{linux,windows}.c`, no `pthread`) from `artha.sys` (`artha_sys` + `pthread`). Ported `time.artha`, `std/time.artha`, `collections.artha` (`SipKey.seeded`), and `process.artha` (`Child` wraps `Resource` handles for `hProcess` and captured pipes). `artha_proc_windows.c` uses `QueryPerformanceCounter`, `GetSystemTimePreciseAsFileTime`, `Sleep`, Howard Hinnant exact Gregorian UTC math, `CommandLineToArgvW`, `Get/SetEnvironmentVariableW`, and `CreateProcessW` with Microsoft inverse quoting (never `cmd.exe`). Verified on `windows-latest` CI ([run 52939072665](https://github.com/AchinthyaJ/Artha/actions/runs/52939072665)) in `dev` and `o3`, including unmodified `examples/file_tool.artha` (self-demo + `stat`).
+  - Note: Windows `kill_group` currently calls `TerminateProcess` on the single child process handle (Job-Object tree termination is deferred).
+- **Step 4C+ (Deferred until approved):** Windows threading (`SRWLOCK`/`CONDITION_VARIABLE`), networking (`Winsock2`), Windows ASan driver/DLL integration, and macOS backends.
