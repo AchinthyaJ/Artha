@@ -3,7 +3,7 @@ import artha.core.option
 import artha.fs
 
 fn int main():
-    match(read_to_string("nonexistent.txt")):
+    match(read("nonexistent.txt")):
         case Result.Ok(_):
             return 0
         case Result.Err(_):

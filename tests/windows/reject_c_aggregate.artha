@@ -8,4 +8,8 @@ extern "C":
     fn i64 consume_pair(Pair p)
 
 fn int main():
-    return 0
+    Pair p = Pair(a: 1i64, b: 2i64)
+    i64 r = 0i64
+    unsafe:
+        r = consume_pair(p)
+    return r as int

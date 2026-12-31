@@ -197,17 +197,25 @@ jobs:
       - name: Verify explicit rejection of unsupported Windows features
         run: |
           $outDir = "win out dir"
-          .\target\release\arthac.exe tests\windows\reject_sys.artha -o "$outDir\reject_sys.exe" 2>&1 | Tee-Object -Variable out1
+          $out1 = (& .\target\release\arthac.exe tests\windows\reject_sys.artha -o "$outDir\reject_sys.exe" 2>&1 | Out-String)
+          Write-Host $out1
           if ($LASTEXITCODE -eq 0) { throw "reject_sys.artha unexpectedly succeeded on Windows" }
+          if ($out1 -notmatch "artha_sys_windows\.c|pthread") { throw "reject_sys.artha failed for the wrong reason: $out1" }
 
-          .\target\release\arthac.exe tests\windows\reject_c_aggregate.artha --emit-obj -o "$outDir\reject_agg.obj" 2>&1 | Tee-Object -Variable out2
+          $out2 = (& .\target\release\arthac.exe tests\windows\reject_c_aggregate.artha --emit-obj -o "$outDir\reject_agg.obj" 2>&1 | Out-String)
+          Write-Host $out2
           if ($LASTEXITCODE -eq 0) { throw "reject_c_aggregate.artha unexpectedly succeeded on Windows" }
+          if ($out2 -notmatch "Step 3") { throw "reject_c_aggregate.artha failed for the wrong reason: $out2" }
 
-          .\target\release\arthac.exe tests\windows\hello_win.artha --sanitize=address -o "$outDir\san.exe" 2>&1 | Tee-Object -Variable out3
+          $out3 = (& .\target\release\arthac.exe tests\windows\hello_win.artha --sanitize=address -o "$outDir\san.exe" 2>&1 | Out-String)
+          Write-Host $out3
           if ($LASTEXITCODE -eq 0) { throw "--sanitize=address unexpectedly succeeded on Windows" }
+          if ($out3 -notmatch "--sanitize") { throw "--sanitize=address failed for the wrong reason: $out3" }
 
-          .\target\release\arthac.exe tests\windows\hello_win.artha --target=aarch64-apple-darwin --emit-obj -o "$outDir\mac.o" 2>&1 | Tee-Object -Variable out4
+          $out4 = (& .\target\release\arthac.exe tests\windows\hello_win.artha --target=aarch64-apple-darwin --emit-obj -o "$outDir\mac.o" 2>&1 | Out-String)
+          Write-Host $out4
           if ($LASTEXITCODE -eq 0) { throw "aarch64-apple-darwin unexpectedly succeeded on Windows" }
+          if ($out4 -notmatch "not yet supported") { throw "aarch64-apple-darwin failed for the wrong reason: $out4" }
           $global:LASTEXITCODE = 0
 
       - name: Run Windows-applicable Rust tests
