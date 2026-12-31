@@ -1,8 +1,7 @@
 # Cross-Platform Portability Architecture (`PORTABILITY.md`)
 
-> **Status:** Step 1 (`Host and Target Abstraction`) **`IMPLEMENTED`** and verified on Linux. Step 2 (`Native Windows x86-64 Compiler`) **`IMPLEMENTED (unverified on native Windows pending windows-latest CI)`**.
-> **Verified host & target:** **`x86_64-unknown-linux-gnu`**.
-> **Implemented, pending native Windows CI verification:** `x86_64-pc-windows-msvc` minimal pipeline (LLVM discovery via `LLVM-C.lib`/`LLVM-C.dll`, `win64.rs` scalar C ABI + internal indirect aggregates, `clang.exe` + `lld-link`/`link.exe`, PE/COFF `.obj`/`.exe`, hosted C-prelude I/O).
+> **Status:** Step 1 (`Host and Target Abstraction`) **`IMPLEMENTED`** and verified on Linux. Step 2 (`Native Windows x86-64 Minimal Compiler`) **`IMPLEMENTED & VERIFIED`** on `windows-latest` CI ([run 52932217911](https://github.com/AchinthyaJ/Artha/actions/runs/52932217911), commit `d0e46ad`, branch `portability/win64-step2`, not yet merged into `main`).
+> **Verified hosts & targets:** **`x86_64-unknown-linux-gnu`** (full pipeline + SysV ABI + sanitizers + stdlib) and **`x86_64-pc-windows-msvc`** (minimal pipeline: LLVM 23.1.5 `LLVM-C.lib`/`LLVM-C.dll`, `win64.rs` scalar C ABI + internal indirect aggregates, `clang.exe` + `lld-link`/`link.exe`, PE/COFF `.obj`/`.exe`, hosted C-prelude I/O).
 > **Unsupported / Deferred:** Windows `extern "C"` aggregate ABI (Step 3), Windows sanitizers, Windows stdlib OS shims (`artha_sys_windows.c`), cross-compilation from Linux, macOS (`x86_64-apple-darwin`, `aarch64-apple-darwin`).
 > Cross-references: [ARCHITECTURE.md](ARCHITECTURE.md), [CODEGEN.md](CODEGEN.md), [ABI.md](ABI.md), [STDLIB.md](STDLIB.md), [TESTING.md](TESTING.md), [ROADMAP.md](ROADMAP.md), [DECISIONS.md](DECISIONS.md).
 
@@ -47,7 +46,7 @@
 | Target Triple | Status | Object Format | Calling Conv | Codegen | Linking | Scalar C ABI | Aggregate C ABI | Sanitizers |
 |---|---|---|---|---|---|---|---|---|
 | `x86_64-unknown-linux-gnu` | **Verified** (Linux host) | ELF64 | SysV AMD64 | Yes | Yes | Yes | Yes | Yes |
-| `x86_64-pc-windows-msvc` | **Implemented, unverified** (needs `windows-latest` CI) | COFF (`0x8664`) | Win64 (minimal) | Yes (native host only) | Yes (native host only) | Yes | **No (Step 3)** | **No** |
+| `x86_64-pc-windows-msvc` | **Verified (minimal)** (`windows-latest` CI run `52932217911`) | COFF (`0x8664`) | Win64 (minimal) | Yes (native host only) | Yes (native host only) | Yes | **No (Step 3)** | **No** |
 | `x86_64-apple-darwin` | Unsupported | Mach-O 64 | SysV AMD64 (Darwin) | No | No | No | No | No |
 | `aarch64-apple-darwin` | Unsupported | Mach-O 64 | AAPCS64 (Darwin) | No | No | No | No | No |
 | All other / near-miss triples | Rejected (`UnknownTarget`) | — | — | No | No | No | No | No |
@@ -141,7 +140,7 @@
 ### Prerequisites
 - Rust `1.98.1` (`x86_64-pc-windows-msvc` toolchain)
 - Visual Studio Build Tools (MSVC + Windows SDK + UCRT + `legacy_stdio_definitions.lib`)
-- Official LLVM **23.x** Windows x64 installer (typically `C:\Program Files\LLVM`), providing:
+- Official LLVM **23.1.5** Windows x64 **developer archive** (`clang+llvm-23.1.5-x86_64-pc-windows-msvc.tar.zst`, `sha256:b2be33385ddc86e83511417a060de927ae8b09d1f3017cc3cdce5c73cd5029d7`; decompress with `zstd.exe -d --long=30`). **Note:** Verified on `windows-latest` CI that `LLVM-23.1.5-win64.msi` omits `include\llvm-c\Core.h` and therefore cannot build `arthac.exe`. The extracted archive (e.g. `C:\Program Files\LLVM`) provides:
   - `include\llvm-c\Core.h`
   - `lib\LLVM-C.lib` (import library; **no `llvm-config.exe` required** for dynamic linking!)
   - `bin\LLVM-C.dll` (runtime DLL — must be on `PATH` or copied next to `arthac.exe`)
