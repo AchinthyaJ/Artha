@@ -575,9 +575,7 @@ fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
             if let Some(dll) = find_win_asan_dll(&clang) {
                 if let Some(parent) = req.out.parent() {
                     let dst = parent.join("clang_rt.asan_dynamic-x86_64.dll");
-                    if !dst.is_file() {
-                        let _ = std::fs::copy(&dll, &dst);
-                    }
+                    let _ = std::fs::copy(&dll, &dst);
                 }
             }
         }
@@ -588,6 +586,20 @@ fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
 }
 
 fn find_win_asan_dll(clang: &Path) -> Option<PathBuf> {
+    // Prefer the exact resource dir belonging to the invoked `clang.exe` so the
+    // runtime DLL matches the linked `clang_rt.asan_dynamic_runtime_thunk` ABI.
+    if let Ok(out) = Command::new(clang).arg("--print-resource-dir").output() {
+        if out.status.success() {
+            let res_dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+            let cand = res_dir
+                .join("lib")
+                .join("windows")
+                .join("clang_rt.asan_dynamic-x86_64.dll");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(bin) = clang.parent() {
         if let Some(prefix) = bin.parent() {
@@ -597,21 +609,29 @@ fn find_win_asan_dll(clang: &Path) -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("ARTHA_LLVM_PREFIX") {
         roots.push(PathBuf::from(p));
     }
+    let mut best: Option<(u32, PathBuf)> = None;
     for root in roots {
         let clang_lib = root.join("lib").join("clang");
         let Ok(entries) = std::fs::read_dir(&clang_lib) else { continue };
         for entry in entries.flatten() {
+            let name = entry.file_name();
+            let ver: u32 = name
+                .to_string_lossy()
+                .split('.')
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
             let cand = entry
                 .path()
                 .join("lib")
                 .join("windows")
                 .join("clang_rt.asan_dynamic-x86_64.dll");
-            if cand.is_file() {
-                return Some(cand);
+            if cand.is_file() && best.as_ref().is_none_or(|(bv, _)| ver > *bv) {
+                best = Some((ver, cand));
             }
         }
     }
-    None
+    best.map(|(_, p)| p)
 }
 
 fn link_linux_elf(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
