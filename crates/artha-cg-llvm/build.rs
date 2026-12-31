@@ -17,23 +17,7 @@ fn run_llvm_config(llvm_config: &str, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-env-changed=ARTHA_LLVM_STATIC");
-    println!("cargo:rerun-if-env-changed=ARTHA_LLVM_CONFIG");
-    println!("cargo:rerun-if-env-changed=ARTHA_STATIC_LIBSTDCPP");
-    println!("cargo:rerun-if-env-changed=ARTHA_LLVM_STATIC_SYSTEM_LIBS");
-
-    let llvm_config = env::var("ARTHA_LLVM_CONFIG").unwrap_or_else(|_| "llvm-config".to_owned());
-    let want_static = matches!(
-        env::var("ARTHA_LLVM_STATIC").as_deref(),
-        Ok("1") | Ok("true") | Ok("yes")
-    );
-    let static_sys_libs = matches!(
-        env::var("ARTHA_LLVM_STATIC_SYSTEM_LIBS").as_deref(),
-        Ok("1") | Ok("true") | Ok("yes")
-    );
-
+fn configure_linux(llvm_config: &str, want_static: bool, static_sys_libs: bool) {
     if want_static {
         let lib_dir = run_llvm_config(&llvm_config, &["--libdir"]);
         println!("cargo:rustc-link-search=native={lib_dir}");
@@ -189,4 +173,34 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={lib_dir}");
     println!("cargo:rustc-link-lib={lib_name}");
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=ARTHA_LLVM_STATIC");
+    println!("cargo:rerun-if-env-changed=ARTHA_LLVM_CONFIG");
+    println!("cargo:rerun-if-env-changed=ARTHA_STATIC_LIBSTDCPP");
+    println!("cargo:rerun-if-env-changed=ARTHA_LLVM_STATIC_SYSTEM_LIBS");
+
+    let llvm_config = env::var("ARTHA_LLVM_CONFIG").unwrap_or_else(|_| "llvm-config".to_owned());
+    let want_static = matches!(
+        env::var("ARTHA_LLVM_STATIC").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    );
+    let static_sys_libs = matches!(
+        env::var("ARTHA_LLVM_STATIC_SYSTEM_LIBS").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    );
+
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_else(|_| "unknown".to_owned());
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "unknown".to_owned());
+
+    if target_os == "linux" && target_arch == "x86_64" {
+        configure_linux(&llvm_config, want_static, static_sys_libs);
+    } else {
+        panic!(
+            "artha-cg-llvm: host LLVM discovery is not yet implemented for {target_arch}-{target_os} \
+             (currently supported host: x86_64-linux)"
+        );
+    }
 }

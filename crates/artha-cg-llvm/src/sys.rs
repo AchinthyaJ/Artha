@@ -1,13 +1,13 @@
-//! Isolated raw `extern "C"` bindings to the locally installed LLVM 23.1.5 C API
-//! (`/usr/lib/libLLVM-23.so`, verified against `/usr/include/llvm-c/*.h`).
+//! Isolated raw `extern "C"` bindings to the LLVM C API (`libLLVM-23.so` on Linux).
 
 #![allow(non_camel_case_types, non_upper_case_globals, dead_code, unsafe_code)]
 
+use artha_ir::TargetArch;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_uint, c_ulonglong};
 use std::ptr;
 use std::slice;
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
 
 pub type LLVMBool = c_int;
 
@@ -98,6 +98,7 @@ pub const LLVMRealOLE: c_int = 5;
 pub const LLVMRealUNE: c_int = 14;
 
 extern "C" {
+    pub fn LLVMGetVersion(major: *mut c_uint, minor: *mut c_uint, patch: *mut c_uint);
     pub fn LLVMContextCreate() -> LLVMContextRef;
     pub fn LLVMContextDispose(c: LLVMContextRef);
 
@@ -358,17 +359,47 @@ extern "C" {
 }
 
 static INIT_X86: Once = Once::new();
+static LLVM_VERSION: OnceLock<String> = OnceLock::new();
+
+/// Queries the runtime LLVM library version once via `LLVMGetVersion`.
+pub fn llvm_version() -> &'static str {
+    LLVM_VERSION
+        .get_or_init(|| {
+            let (mut maj, mut min, mut pat): (c_uint, c_uint, c_uint) = (0, 0, 0);
+            // SAFETY: Valid writable out-pointers matching `LLVMGetVersion` signature.
+            unsafe { LLVMGetVersion(&mut maj, &mut min, &mut pat) };
+            format!("{maj}.{min}.{pat}")
+        })
+        .as_str()
+}
+
+/// Initializes only the LLVM backend components required by `arch`.
+///
+/// Unimplemented architectures return an explicit error instead of silently
+/// initializing x86 or paying unnecessary initialization overhead.
+pub fn init_target(arch: TargetArch) -> Result<(), String> {
+    match arch {
+        TargetArch::X86_64 => {
+            INIT_X86.call_once(|| {
+                // SAFETY: Called once via `Once` before any X86 target lookup.
+                unsafe {
+                    LLVMInitializeX86TargetInfo();
+                    LLVMInitializeX86Target();
+                    LLVMInitializeX86TargetMC();
+                    LLVMInitializeX86AsmPrinter();
+                }
+            });
+            Ok(())
+        }
+        TargetArch::AArch64 => Err(
+            "LLVM target backend for architecture 'aarch64' is not yet enabled in this build"
+                .to_owned(),
+        ),
+    }
+}
 
 pub fn init_x86_target() {
-    INIT_X86.call_once(|| {
-        // SAFETY: Called once via `Once` before any target lookup.
-        unsafe {
-            LLVMInitializeX86TargetInfo();
-            LLVMInitializeX86Target();
-            LLVMInitializeX86TargetMC();
-            LLVMInitializeX86AsmPrinter();
-        }
-    });
+    let _ = init_target(TargetArch::X86_64);
 }
 
 unsafe fn take_llvm_message(ptr: *mut c_char) -> String {
@@ -473,13 +504,14 @@ pub struct LlvmTargetMachine {
 
 impl LlvmTargetMachine {
     pub fn new(
+        arch: TargetArch,
         triple: &str,
         cpu: &str,
         features: &str,
         opt_level: c_int,
         pic: bool,
     ) -> Result<Self, String> {
-        init_x86_target();
+        init_target(arch)?;
         let c_triple = CString::new(triple).map_err(|_| "triple contains NUL")?;
         let c_cpu = CString::new(cpu).map_err(|_| "cpu contains NUL")?;
         let c_feat = CString::new(features).map_err(|_| "features contains NUL")?;
@@ -510,18 +542,31 @@ impl LlvmTargetMachine {
         Ok(LlvmTargetMachine { raw })
     }
 
-    pub fn apply_to_module(&self, module: &LlvmModule, triple: &str) -> Result<(), String> {
+    /// Queries LLVM's authoritative data layout string for this target machine.
+    pub fn data_layout_string(&self) -> String {
+        // SAFETY: Valid target machine; disposes returned message and target data.
+        unsafe {
+            let td = LLVMCreateTargetDataLayout(self.raw);
+            let dl_str = LLVMCopyStringRepOfTargetData(td);
+            let out = take_llvm_message(dl_str);
+            LLVMDisposeTargetData(td);
+            out
+        }
+    }
+
+    pub fn apply_to_module(&self, module: &LlvmModule, triple: &str) -> Result<String, String> {
         let c_triple = CString::new(triple).map_err(|_| "triple contains NUL")?;
         // SAFETY: Valid handles; frees layout string and target data.
-        unsafe {
+        let dl = unsafe {
             LLVMSetTarget(module.raw, c_triple.as_ptr());
             let td = LLVMCreateTargetDataLayout(self.raw);
             let dl_str = LLVMCopyStringRepOfTargetData(td);
             LLVMSetDataLayout(module.raw, dl_str);
-            LLVMDisposeMessage(dl_str);
+            let out = take_llvm_message(dl_str);
             LLVMDisposeTargetData(td);
-        }
-        Ok(())
+            out
+        };
+        Ok(dl)
     }
 
     pub fn run_passes(&self, module: &LlvmModule, pipeline: &str) -> Result<(), String> {
