@@ -4,8 +4,11 @@
 //! object naming, native C shim resolution/compilation, linker selection,
 //! linker argument construction, and system library flags here.
 //!
-//! Currently only Linux `x86_64` (`clang` + `mold` -> `ld.lld` -> `ld`) is
-//! implemented. Other targets fail deterministically via explicit errors.
+//! - Linux `x86_64`: `clang` + `mold` -> `ld.lld` -> `ld` (verified).
+//! - Windows `x86_64` (Step 2 minimal): `clang.exe` targeting
+//!   `x86_64-pc-windows-msvc` with `-fuse-ld=lld` -> default MSVC `link.exe`
+//!   (pending native `windows-latest` CI verification).
+//! - macOS targets: unimplemented; fail deterministically.
 
 use crate::cache;
 use artha_cg_llvm::SanitizeFlags;
@@ -109,6 +112,39 @@ pub fn sanitize_flag_string(sanitize: SanitizeFlags) -> Option<String> {
     (!san_list.is_empty()).then(|| format!("-fsanitize={}", san_list.join(",")))
 }
 
+/// Locates the `clang` driver binary for `target`, honoring explicit env overrides
+/// and standard Windows LLVM install locations without requiring POSIX tooling.
+pub fn find_clang_binary(target: &TargetSpec) -> PathBuf {
+    if let Some(p) = std::env::var_os("ARTHA_CLANG") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    if target.os == TargetOs::Windows {
+        if let Some(prefix) = std::env::var_os("ARTHA_LLVM_PREFIX") {
+            let candidate = PathBuf::from(prefix).join("bin").join("clang.exe");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            let candidate = PathBuf::from(pf).join("LLVM").join("bin").join("clang.exe");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        if let Some(sd) = std::env::var_os("SystemDrive") {
+            let candidate = PathBuf::from(sd).join("LLVM").join("bin").join("clang.exe");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        PathBuf::from("clang.exe")
+    } else {
+        PathBuf::from("clang")
+    }
+}
+
 /// Returns the C compiler flags used to compile native shims for `target`.
 pub fn native_shim_cflags(
     target: &TargetSpec,
@@ -126,6 +162,19 @@ pub fn native_shim_cflags(
                 flags.push(sf);
             }
             Ok(flags)
+        }
+        TargetOs::Windows => {
+            if sanitize != SanitizeFlags::default() {
+                return Err(format!(
+                    "error: --sanitize is not yet supported on target '{}'",
+                    target.triple
+                ));
+            }
+            Ok(vec![
+                "-O2".to_owned(),
+                "-c".to_owned(),
+                format!("--target={}", target.triple),
+            ])
         }
         other => Err(format!(
             "error: native shim compiler flags are not yet implemented for target OS '{}'",
@@ -148,11 +197,94 @@ pub fn link_executable(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
 
     match req.target.os {
         TargetOs::Linux => link_linux_elf(req),
+        TargetOs::Windows => link_windows_coff(req),
         other => Err(format!(
             "error: executable linking is not yet implemented for target OS '{}'\n",
             other.as_str()
         )),
     }
+}
+
+fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
+    // Reject POSIX-only native shims and libraries explicitly rather than
+    // failing with cryptic unresolved-symbol errors from link.exe / lld-link.
+    for lib in req.link_libs {
+        match lib {
+            LinkLib::Native(name) => {
+                if name == "artha_sys" {
+                    return Err(format!(
+                        "error: Windows native OS shim 'artha_sys_windows.c' is not yet implemented \
+                         (target '{}'); stdlib modules using artha.sys are deferred past Step 2\n",
+                        req.target.triple
+                    ));
+                }
+                if resolve_native_shim(req.stdlib_roots, req.target, name).is_none() {
+                    return Err(format!(
+                        "error: native shim '{name}' is not available for target '{}' in stdlib/native/\n",
+                        req.target.triple
+                    ));
+                }
+            }
+            LinkLib::System(name) => {
+                if name == "pthread" {
+                    return Err(format!(
+                        "error: POSIX library 'pthread' is not supported on target '{}' \
+                         (Windows threading/stdlib support is deferred past Step 2)\n",
+                        req.target.triple
+                    ));
+                }
+                if name != "m" {
+                    return Err(format!(
+                        "error: system library linking ('{name}') is not yet supported on target '{}' \
+                         (deferred past Step 2)\n",
+                        req.target.triple
+                    ));
+                }
+            }
+        }
+    }
+
+    let clang = find_clang_binary(req.target);
+    let linkers = ["-fuse-ld=lld", ""];
+    let mut last_err = String::new();
+    for flag in linkers {
+        let mut cmd = Command::new(&clang);
+        cmd.arg(format!("--target={}", req.target.triple));
+        if !flag.is_empty() {
+            cmd.arg(flag);
+        }
+        // Pass each PathBuf as its own argv entry (safe for paths containing spaces).
+        for obj in req.objs {
+            cmd.arg(obj);
+        }
+        // Ensure UCRT `printf` resolves cleanly across MSVC toolset versions.
+        cmd.arg("-llegacy_stdio_definitions");
+        cmd.arg("-o").arg(req.out);
+        match cmd.output() {
+            Ok(res) if res.status.success() => return Ok(LinkStats::default()),
+            Ok(res) => {
+                last_err = format!(
+                    "error: '{}' {} failed ({}):\nstdout: {}\nstderr: {}\n",
+                    clang.display(),
+                    flag,
+                    res.status,
+                    String::from_utf8_lossy(&res.stdout).trim(),
+                    String::from_utf8_lossy(&res.stderr).trim()
+                );
+            }
+            Err(e) => {
+                last_err = format!(
+                    "error: failed to invoke clang linker '{}' for target '{}': {e}\n\
+                     Ensure LLVM (clang.exe + lld-link.exe) and MSVC Build Tools are installed \
+                     (set ARTHA_CLANG or ARTHA_LLVM_PREFIX if not on PATH).\n",
+                    clang.display(),
+                    req.target.triple
+                );
+                break;
+            }
+        }
+    }
+    Err(last_err)
 }
 
 fn link_linux_elf(req: &LinkRequest<'_>) -> Result<LinkStats, String> {

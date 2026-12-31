@@ -237,7 +237,12 @@ pub fn cache_dir_for_host(host: &artha_ir::HostSpec) -> Option<PathBuf> {
             .map(|h| PathBuf::from(h).join("Library").join("Caches").join("artha")),
         artha_ir::TargetOs::Windows => std::env::var_os("LOCALAPPDATA")
             .filter(|d| !d.is_empty())
-            .map(|d| PathBuf::from(d).join("artha").join("cache")),
+            .map(|d| PathBuf::from(d).join("artha").join("cache"))
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|h| !h.is_empty())
+                    .map(|h| PathBuf::from(h).join("AppData").join("Local").join("artha").join("cache"))
+            }),
     }
 }
 
@@ -251,11 +256,12 @@ pub fn cgu_obj_path(key_hex: &str, target: &artha_ir::TargetSpec) -> Option<Path
     cache_dir().map(|d| d.join("obj").join(format!("{key_hex}.{ext}")))
 }
 
-/// Loads a cached object file if it exists and passes header validation for
-/// `target.object_format`. Automatically removes corrupted/truncated entries.
+/// Loads a cached object file if it exists and passes container format and
+/// architecture validation for `target`. Automatically removes corrupted or
+/// mismatched entries.
 pub fn load_valid_obj(path: &Path, target: &artha_ir::TargetSpec) -> Option<Vec<u8>> {
     let bytes = std::fs::read(path).ok()?;
-    if target.object_format.validate_object_header(&bytes) {
+    if target.object_format.validate_for_arch(&bytes, target.arch) {
         Some(bytes)
     } else {
         let _ = std::fs::remove_file(path);
@@ -275,6 +281,7 @@ pub fn load_valid_elf_obj(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// Atomically writes `bytes` to `path` via a unique sibling temp file and rename.
+/// On Windows, retries briefly if another process transiently holds the target open.
 pub fn store_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "cache path missing parent")
@@ -287,7 +294,25 @@ pub fn store_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp_path = PathBuf::from(tmp);
     let res = (|| {
         std::fs::write(&tmp_path, bytes)?;
-        std::fs::rename(&tmp_path, path)
+        #[cfg(windows)]
+        {
+            let mut last_err = None;
+            for attempt in 0..3 {
+                match std::fs::rename(&tmp_path, path) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if attempt < 2 => {
+                        last_err = Some(e);
+                        std::thread::sleep(std::time::Duration::from_millis(5 * (attempt + 1)));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            return Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")));
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::rename(&tmp_path, path)
+        }
     })();
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
@@ -298,7 +323,11 @@ pub fn store_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub fn clang_version() -> &'static str {
     CLANG_VER
         .get_or_init(|| {
-            Command::new("clang")
+            let clang = artha_ir::HostSpec::detect()
+                .and_then(|h| h.default_target())
+                .map(|t| crate::platform::find_clang_binary(&t))
+                .unwrap_or_else(|_| PathBuf::from("clang"));
+            Command::new(clang)
                 .arg("--version")
                 .output()
                 .ok()

@@ -87,12 +87,8 @@ fn unrecognized_and_unimplemented_targets_fail_deterministically() {
     let src = dir.join("app.artha");
     std::fs::write(&src, "fn int main():\n    return 0\n").unwrap();
 
-    // Recognized future targets must fail loudly for both object emission and linking.
-    for triple in [
-        "x86_64-pc-windows-msvc",
-        "x86_64-apple-darwin",
-        "aarch64-apple-darwin",
-    ] {
+    // Cross-compilation is rejected on Linux; macOS targets remain unimplemented.
+    for triple in ["x86_64-pc-windows-msvc", "x86_64-apple-darwin", "aarch64-apple-darwin"] {
         for emit_obj in [false, true] {
             let out = dir.join(format!("out_{emit_obj}.bin"));
             let mut t = Timings::start();
@@ -103,11 +99,16 @@ fn unrecognized_and_unimplemented_targets_fail_deterministically() {
                 &mut t,
             )
             .unwrap_err();
+            let expected = if triple == "x86_64-pc-windows-msvc" {
+                err.contains("cross-compilation")
+            } else {
+                err.contains("not yet supported") || err.contains("cross-compilation")
+            };
             assert!(
-                err.contains("not yet supported") && err.contains(triple),
+                expected && err.contains(triple),
                 "unexpected error for {triple} (emit_obj={emit_obj}): {err}"
             );
-            assert!(!out.exists(), "must not emit artifact for unsupported target {triple}");
+            assert!(!out.exists(), "must not emit artifact for rejected target {triple}");
         }
     }
 
@@ -151,11 +152,7 @@ fn backend_and_linker_refuse_unsupported_targets_directly() {
     let dir = temp_dir("direct_refusal");
     let out = dir.join("out.exe");
 
-    for triple in [
-        "x86_64-pc-windows-msvc",
-        "x86_64-apple-darwin",
-        "aarch64-apple-darwin",
-    ] {
+    for triple in ["x86_64-apple-darwin", "aarch64-apple-darwin"] {
         let target = TargetSpec::from_triple(triple).unwrap();
         assert!(!target.is_supported());
         assert!(abi::validate_target_for_codegen(&target, SanitizeFlags::default()).is_err());
@@ -196,6 +193,20 @@ fn backend_and_linker_refuse_unsupported_targets_directly() {
         .unwrap_err();
         assert!(link_err.contains("not supported"), "{link_err}");
     }
+
+    // Windows linking from a Linux host must be refused (no cross-linking in Step 2).
+    let win = TargetSpec::from_triple("x86_64-pc-windows-msvc").unwrap();
+    let win_link_err = platform::link_executable(&platform::LinkRequest {
+        objs: &[],
+        out: &out,
+        host: &host,
+        target: &win,
+        sanitize: SanitizeFlags::default(),
+        link_libs: &[],
+        stdlib_roots: &[],
+    })
+    .unwrap_err();
+    assert!(win_link_err.contains("cross-linking"), "{win_link_err}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -278,10 +289,11 @@ fn cache_object_validation_uses_target_format() {
     let linux = TargetSpec::linux_x86_64();
     let win = TargetSpec::from_triple("x86_64-pc-windows-msvc").unwrap();
 
-    // Valid ELF header passes for Linux, fails and is removed for Windows COFF.
+    // Valid ELF64 x86-64 header passes for Linux, fails and is removed for Windows COFF.
     let mut elf = vec![0u8; 64];
     elf[0..4].copy_from_slice(b"\x7fELF");
     elf[4] = 2;
+    elf[18..20].copy_from_slice(&0x003eu16.to_le_bytes());
     let p_ok = dir.join("elf_ok.o");
     std::fs::write(&p_ok, &elf).unwrap();
     assert!(cache::load_valid_obj(&p_ok, &linux).is_some());

@@ -44,8 +44,10 @@ pub struct CompileResult {
 }
 
 pub fn run_llvm_smoke(timings: &mut Timings) -> Result<usize, String> {
+    let host = HostSpec::detect().map_err(|e| format!("error: {e}\n"))?;
+    let target = host.default_target().map_err(|e| format!("error: {e}\n"))?;
     let bytes = timings
-        .measure("llvm_smoke_elf", LlvmBackend::smoke_test_elf)
+        .measure("llvm_smoke_obj", || LlvmBackend::smoke_test_object(&target))
         .map_err(|e| e.message)?;
     timings.counters.object_bytes = bytes.len();
     Ok(bytes.len())
@@ -84,6 +86,9 @@ pub fn compile_file_with_target(
     }
     target
         .ensure_codegen_supported()
+        .map_err(|e| format!("error: {e}\n"))?;
+    target
+        .ensure_native_host(&host)
         .map_err(|e| format!("error: {e}\n"))?;
     target
         .ensure_c_abi_supported()
