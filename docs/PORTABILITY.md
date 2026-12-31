@@ -1,8 +1,9 @@
 # Cross-Platform Portability Architecture (`PORTABILITY.md`)
 
-> **Status:** Step 1 (`Host/Target Abstraction`) **`IMPLEMENTED`**. Step 2 (`Minimal Win64`) **`VERIFIED`** ([52932217911](https://github.com/AchinthyaJ/Artha/actions/runs/52932217911)). Step 3 (`Win64 C ABI`) **`VERIFIED`** ([52934541605](https://github.com/AchinthyaJ/Artha/actions/runs/52934541605)). Step 4A (`Resources/FS/Path/IO`) **`VERIFIED`** ([52937336480](https://github.com/AchinthyaJ/Artha/actions/runs/52937336480)). Step 4B (`Time/Env/Process`) **`VERIFIED`** ([52939072665](https://github.com/AchinthyaJ/Artha/actions/runs/52939072665)). Step 4B.1 (`Process Hardening`) **`IMPLEMENTED & VERIFIED`** on `windows-latest` CI ([52946223990](https://github.com/AchinthyaJ/Artha/actions/runs/52946223990), branch `portability/win64-step4b1`, not yet merged into `main`).
-> **Verified hosts & targets:** **`x86_64-unknown-linux-gnu`** (full pipeline + stdlib + sanitizers) and **`x86_64-pc-windows-msvc`** (LLVM 23.1.5, full scalar + `#[repr(C)]` Win64 C ABI, `ArthaResource` handles, `artha.fs`, `artha.path`, `artha.io`, `artha.time`, `artha.std.time`, `artha.collections`, `artha.process`, unmodified `examples/file_tool.artha`).
-> **Unsupported / Deferred:** Windows networking (`artha.net` / Winsock2), threading (`artha.thread`), Windows variadic user FFI, Windows `--sanitize` (`clang_rt.asan_dynamic-x86_64.dll` not yet wired/deployed), cross-compilation from Linux, macOS (`x86_64-apple-darwin`, `aarch64-apple-darwin`).
+> **Status:** Step 1 (`Host/Target Abstraction`) **`IMPLEMENTED`**. Step 2 (`Minimal Win64`) **`VERIFIED`** ([52932217911](https://github.com/AchinthyaJ/Artha/actions/runs/52932217911)). Step 3 (`Win64 C ABI`) **`VERIFIED`** ([52934541605](https://github.com/AchinthyaJ/Artha/actions/runs/52934541605)). Step 4A (`Resources/FS/Path/IO`) **`VERIFIED`** ([52937336480](https://github.com/AchinthyaJ/Artha/actions/runs/52937336480)). Step 4B (`Time/Env/Process`) **`VERIFIED`** ([52939072665](https://github.com/AchinthyaJ/Artha/actions/runs/52939072665)). Step 4B.1 (`Process Hardening`) **`VERIFIED`** ([52946223990](https://github.com/AchinthyaJ/Artha/actions/runs/52946223990)). Step 4C (`Winsock2 Networking`) **`IMPLEMENTED & VERIFIED`** on `windows-latest` CI ([52959391633](https://github.com/AchinthyaJ/Artha/actions/runs/52959391633), branch `portability/win64-step4c`, not yet merged into `main`).
+> **Verified hosts & targets:** **`x86_64-unknown-linux-gnu`** (full pipeline + stdlib + sanitizers) and **`x86_64-pc-windows-msvc`** (LLVM 23.1.5, full scalar + `#[repr(C)]` Win64 C ABI, `ArthaResource` handles, `artha.fs`, `artha.path`, `artha.io`, `artha.time`, `artha.std.time`, `artha.collections`, `artha.process`, `artha.net` / Winsock2, unmodified `examples/file_tool.artha`).
+> **Unsupported / Deferred:** Windows threading (`artha.thread` / `artha_sys_windows.c`), Windows TLS (`artha.tls` / `artha_tls_windows.c`), Windows variadic user FFI, Windows `--sanitize` (`clang_rt.asan_dynamic-x86_64.dll` not yet wired/deployed), cross-compilation from Linux, macOS (`x86_64-apple-darwin`, `aarch64-apple-darwin`). Note: `examples/tcp_echo_server.artha` imports `artha.thread` and therefore remains Linux-only until Step 4D.
+> **Process-tree containment note (Linux):** On Linux, `artha_proc_kill_res(..., process_group=1)` uses `SIGSTOP` + `/proc/<pid>/stat` PPid descendant enumeration. That is **best-effort** and MUST NOT be advertised as guaranteed replay or sandbox isolation (a short-lived process can reparent or race `/proc` scanning before `SIGSTOP` completes). Windows uses Job Objects (`CREATE_SUSPENDED` + `KILL_ON_JOB_CLOSE` + `TerminateJobObject`).
 > Cross-references: [ARCHITECTURE.md](ARCHITECTURE.md), [CODEGEN.md](CODEGEN.md), [ABI.md](ABI.md), [STDLIB.md](STDLIB.md), [TESTING.md](TESTING.md), [ROADMAP.md](ROADMAP.md), [DECISIONS.md](DECISIONS.md).
 
 ---
@@ -41,15 +42,15 @@
 - `artifacts()` -> `ArtifactConventions` (`obj_ext`, `exe_ext`, `static_lib_prefix`/`ext`, `shared_lib_prefix`/`ext`, `native_shim_suffix`).
 - `capabilities()` -> `TargetCapabilities` (`supports_codegen`, `supports_linking`, `supports_c_abi`, `supports_sanitizers`).
 
-### Capability Matrix (Step 4B)
+### Capability Matrix (Step 4C)
 
-| Target Triple | Status | Object Format | Calling Conv | C ABI (Scalar + Agg) | FS / Path / IO | Time / Env / Process | Net / Thread | Sanitizers |
-|---|---|---|---|---|---|---|---|---|
-| `x86_64-unknown-linux-gnu` | **Verified** | ELF64 | SysV AMD64 | Yes | Yes (`artha_fs_linux.c`) | Yes (`artha_proc_linux.c`) | Yes (`artha_sys_linux.c`) | Yes |
-| `x86_64-pc-windows-msvc` | **Verified (Step 4B.1)** (`run 52946223990`) | COFF (`0x8664`) | Win64 (`win64.rs`) | Yes (`#[repr(C)]`) | Yes (`artha_fs_windows.c`) | **Yes (`artha_proc_windows.c` + Job Objects)** | **No (rejected)** | **No** |
-| `x86_64-apple-darwin` | Unsupported | Mach-O 64 | SysV AMD64 (Darwin) | No | No | No | No | No |
-| `aarch64-apple-darwin` | Unsupported | Mach-O 64 | AAPCS64 (Darwin) | No | No | No | No | No |
-| All other / near-miss triples | Rejected (`UnknownTarget`) | — | — | No | No | No | No | No |
+| Target Triple | Status | Object Format | Calling Conv | C ABI (Scalar + Agg) | FS / Path / IO | Time / Env / Process | Net (TCP/UDP/Poll) | Thread / TLS | Sanitizers |
+|---|---|---|---|---|---|---|---|---|---|
+| `x86_64-unknown-linux-gnu` | **Verified** | ELF64 | SysV AMD64 | Yes | Yes (`artha_fs_linux.c`) | Yes (`artha_proc_linux.c`) | Yes (`artha_net_linux.c`) | Yes (`artha_sys_linux.c`, `artha_tls.c`) | Yes |
+| `x86_64-pc-windows-msvc` | **Verified (Step 4C)** (`run 52959391633`) | COFF (`0x8664`) | Win64 (`win64.rs`) | Yes (`#[repr(C)]`) | Yes (`artha_fs_windows.c`) | Yes (`artha_proc_windows.c` + Job Objects) | **Yes (`artha_net_windows.c` + `-lws2_32`)** | **No (rejected)** | **No** |
+| `x86_64-apple-darwin` | Unsupported | Mach-O 64 | SysV AMD64 (Darwin) | No | No | No | No | No | No |
+| `aarch64-apple-darwin` | Unsupported | Mach-O 64 | AAPCS64 (Darwin) | No | No | No | No | No | No |
+| All other / near-miss triples | Rejected (`UnknownTarget`) | — | — | No | No | No | No | No | No |
 
 ### Deterministic Rejection
 
