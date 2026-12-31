@@ -80,7 +80,7 @@ jobs:
           done
 
   windows-x86_64:
-    name: "Windows x86-64 (Step 4A: Resources & FS)"
+    name: "Windows x86-64 (Step 4B: Time & Process)"
     runs-on: windows-latest
     defaults:
       run:
@@ -257,7 +257,7 @@ jobs:
           }
           $global:LASTEXITCODE = 0
 
-      - name: "Windows Step 4A: Resources, filesystem, path, buffered I/O & file_tool (dev & o3)"
+      - name: "Windows Step 4B: Time, env, process, full file_tool & Step 4A FS (dev & o3)"
         run: |
           $outDir = "win out dir"
           foreach ($opt in @("dev", "o3")) {
@@ -269,20 +269,33 @@ jobs:
               throw "win_fs_io_acceptance ($opt) failed: exit=$LASTEXITCODE out='$fsOut'"
             }
 
-            .\target\release\arthac.exe tests\windows\file_tool_win.artha --opt=$opt --verify-ir -o "$outDir\file_tool_$opt.exe"
-            if ($LASTEXITCODE -ne 0) { throw "file_tool_win ($opt) failed to compile" }
-            $ftOut = (& "$outDir\file_tool_$opt.exe" 2>&1 | Out-String).Trim()
-            Write-Host "file_tool_win ($opt): $ftOut"
-            if ($LASTEXITCODE -ne 0 -or $ftOut -notmatch "backup verified: size=29 file=true") {
-              throw "file_tool_win ($opt) failed: exit=$LASTEXITCODE out='$ftOut'"
+            .\target\release\arthac.exe tests\windows\win_time_proc_acceptance.artha --opt=$opt --verify-ir -o "$outDir\win_tp_$opt.exe"
+            if ($LASTEXITCODE -ne 0) { throw "win_time_proc_acceptance ($opt) failed to compile" }
+            $tpOut = (& "$outDir\win_tp_$opt.exe" 2>&1 | Out-String).Trim()
+            Write-Host "win_time_proc_acceptance ($opt): $tpOut"
+            if ($LASTEXITCODE -ne 0 -or $tpOut -notmatch "win_time_proc_acceptance PASSED") {
+              throw "win_time_proc_acceptance ($opt) failed: exit=$LASTEXITCODE out='$tpOut'"
             }
+
+            .\target\release\arthac.exe examples\file_tool.artha --opt=$opt --verify-ir -o "$outDir\file_tool_$opt.exe"
+            if ($LASTEXITCODE -ne 0) { throw "examples/file_tool.artha ($opt) failed to compile" }
+            $ftOut = (& "$outDir\file_tool_$opt.exe" 2>&1 | Out-String).Trim()
+            Write-Host "examples/file_tool.artha ($opt): $ftOut"
+            if ($LASTEXITCODE -ne 0 -or $ftOut -notmatch "backup verified: size=29 file=true") {
+              throw "examples/file_tool.artha ($opt) failed: exit=$LASTEXITCODE out='$ftOut'"
+            }
+          }
+          $statOut = (& "$outDir\file_tool_o3.exe" stat tests\windows\hello_win.artha 2>&1 | Out-String).Trim()
+          Write-Host "file_tool stat: $statOut"
+          if ($LASTEXITCODE -ne 0 -or $statOut -notmatch "dir=false") {
+            throw "file_tool stat failed: exit=$LASTEXITCODE out='$statOut'"
           }
           $global:LASTEXITCODE = 0
 
       - name: Verify explicit rejection of unsupported Windows features
         run: |
           $outDir = "win out dir"
-          foreach ($fx in @("reject_sys.artha", "reject_process.artha", "reject_thread.artha")) {
+          foreach ($fx in @("reject_sys.artha", "reject_thread.artha")) {
             $out1 = (& .\target\release\arthac.exe "tests\windows\$fx" -o "$outDir\$fx.exe" 2>&1 | Out-String)
             Write-Host $out1
             if ($LASTEXITCODE -eq 0) { throw "$fx unexpectedly succeeded on Windows" }

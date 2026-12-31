@@ -1,0 +1,297 @@
+// Comprehensive Step 4B portable acceptance suite:
+// Time (monotonic/realtime/sleep/UTC), argv, environment, and child processes.
+// Self-spawns so it has zero dependence on /bin/echo, /bin/sleep, or cmd.exe.
+// Runs identically on Linux x86-64 and native Windows x86-64.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.path
+import artha.fs
+import artha.io
+import artha.time
+import artha.process
+
+fn int fail(str msg):
+    output("FAIL:", msg)
+    return 1
+
+fn int child_mode(str mode):
+    if(mode == "--child-echo"):
+        BufWriter out = BufWriter.stdout()
+        match(arg_at(2)):
+            case Option.Some(a):
+                out.write_str(a)
+            case Option.None:
+                return 2
+        out.flush()
+        BufWriter err = BufWriter.stderr()
+        err.write_str("STDERR_TAG")
+        err.flush()
+        return 0
+    if(mode == "--child-cwd-env"):
+        match(getcwd()):
+            case Result.Ok(cwd):
+                BufWriter out = BufWriter.stdout()
+                out.write_str(cwd)
+                out.write_str("|")
+                match(get_env("ARTHA_STEP4B_ENV")):
+                    case Option.Some(v):
+                        out.write_str(v)
+                    case Option.None:
+                        out.write_str("MISSING")
+                out.flush()
+                return 0
+            case Result.Err(_):
+                return 3
+    if(mode == "--child-exit"):
+        exit_process(7)
+        return 1
+    if(mode == "--child-sleep"):
+        sleep_ms(5000u64)
+        return 0
+    return 99
+
+fn int test_time():
+    Instant t0 = Instant.now()
+    Deadline dl = Deadline.after(Duration.from_millis(20u64))
+    Stopwatch sw = Stopwatch.start()
+    sleep_ms(30u64)
+    sw.stop()
+    if(t0.elapsed().as_millis() < 15u64):
+        return fail("monotonic elapsed too small after sleep_ms(30)")
+    if(sw.elapsed().as_millis() < 15u64):
+        return fail("Stopwatch elapsed too small")
+    if(not dl.is_expired()):
+        return fail("Deadline should be expired after sleep_ms(30)")
+    if(monotonic_ns() < t0.as_nanos()):
+        return fail("monotonic clock went backwards")
+
+    // Realtime & exact UTC calendar math
+    SystemTime st = SystemTime.now()
+    if(st.unix_secs() < 1700000000i64):
+        return fail("SystemTime before 2023")
+    SystemTime epoch = SystemTime(secs: 0i64, nanos: 0u32)
+    match(epoch.to_utc()):
+        case Result.Err(_):
+            return fail("epoch to_utc failed")
+        case Result.Ok(dt):
+            if(not (dt.to_iso8601() == "1970-01-01T00:00:00Z")):
+                return fail("epoch iso8601 mismatch")
+            match(dt.to_unix_secs()):
+                case Result.Ok(s):
+                    if(s != 0i64):
+                        return fail("epoch round-trip != 0")
+                case Result.Err(_):
+                    return fail("epoch to_unix_secs failed")
+    SystemTime leap = SystemTime(secs: 1709164800i64, nanos: 0u32) // 2024-02-29T00:00:00Z
+    match(leap.to_utc()):
+        case Result.Err(_):
+            return fail("leap to_utc failed")
+        case Result.Ok(dt):
+            if(not (dt.to_iso8601() == "2024-02-29T00:00:00Z")):
+                return fail("leap day iso8601 mismatch")
+            match(dt.to_unix_secs()):
+                case Result.Ok(s):
+                    if(s != 1709164800i64):
+                        return fail("leap day round-trip mismatch")
+                case Result.Err(_):
+                    return fail("leap day to_unix_secs failed")
+    return 0
+
+fn int test_env_and_args():
+    if(args_count() < 1):
+        return fail("args_count < 1")
+    match(arg_at(-1)):
+        case Option.Some(_):
+            return fail("arg_at(-1) returned Some")
+        case Option.None:
+            int _ok = 0
+    match(arg_at(999)):
+        case Option.Some(_):
+            return fail("arg_at(999) returned Some")
+        case Option.None:
+            int _ok2 = 0
+    if(current_pid() <= 0):
+        return fail("current_pid <= 0")
+
+    str key = "ARTHA_TEST_4B_VAR"
+    match(set_env(key, "hello 世界 42")):
+        case Result.Err(_):
+            return fail("set_env failed")
+        case Result.Ok(_):
+            int _ok3 = 0
+    match(get_env(key)):
+        case Option.Some(v):
+            if(not (v == "hello 世界 42")):
+                return fail("get_env mismatch")
+        case Option.None:
+            return fail("get_env returned None")
+    match(unset_env(key)):
+        case Result.Err(_):
+            return fail("unset_env failed")
+        case Result.Ok(_):
+            int _ok4 = 0
+    match(get_env(key)):
+        case Option.Some(_):
+            return fail("unset_env did not remove variable")
+        case Option.None:
+            int _ok5 = 0
+    return 0
+
+fn int test_processes():
+    str self_exe = ""
+    match(arg_at(0)):
+        case Option.Some(p):
+            self_exe = move p
+        case Option.None:
+            return fail("arg_at(0) missing")
+
+    // 1. Verbatim argv (spaces, quotes, shell metacharacters, trailing backslash) + stdout + stderr
+    str payload = "ok; $(never-executed) & | \"quoted\" end\\"
+    Command c1 = Command.new(self_exe)
+    c1.arg("--child-echo")
+    c1.arg(payload)
+    c1.capture_stdout(true)
+    c1.capture_stderr(true)
+    match(c1.spawn()):
+        case Result.Err(e):
+            return fail("spawn echo failed: " + process_error_message(e))
+        case Result.Ok(ch_in):
+            Child ch = move ch_in
+            match(ch.read_stdout()):
+                case Result.Err(_):
+                    return fail("read_stdout failed")
+                case Result.Ok(bs):
+                    match(from_utf8(bs.as_slice())):
+                        case Result.Ok(s):
+                            if(not (s == payload)):
+                                return fail("verbatim argv mismatch: " + s)
+                        case Result.Err(_):
+                            return fail("stdout utf8 failed")
+            match(ch.read_stderr()):
+                case Result.Err(_):
+                    return fail("read_stderr failed")
+                case Result.Ok(bs):
+                    match(from_utf8(bs.as_slice())):
+                        case Result.Ok(s):
+                            if(not (s == "STDERR_TAG")):
+                                return fail("stderr mismatch: " + s)
+                        case Result.Err(_):
+                            return fail("stderr utf8 failed")
+            match(ch.wait_timeout(5000)):
+                case Result.Err(_):
+                    return fail("wait echo failed")
+                case Result.Ok(st):
+                    if(not st.success()):
+                        return fail("echo exit status not success")
+            // Double wait must fail explicitly
+            match(ch.wait()):
+                case Result.Ok(_):
+                    return fail("double wait unexpectedly succeeded")
+                case Result.Err(_):
+                    int _ok = 0
+
+    // 2. Nonzero exit code (7)
+    Command c2 = Command.new(self_exe)
+    c2.arg("--child-exit")
+    match(c2.spawn()):
+        case Result.Err(_):
+            return fail("spawn exit failed")
+        case Result.Ok(ch2_in):
+            Child ch2 = move ch2_in
+            match(ch2.wait_timeout(5000)):
+                case Result.Err(_):
+                    return fail("wait exit failed")
+                case Result.Ok(st):
+                    if(st.code != 7 or st.success()):
+                        return fail("expected exit code 7")
+
+    // 3. Custom cwd + custom env
+    str td = ""
+    match(temp_dir()):
+        case Result.Ok(p):
+            td = move p
+        case Result.Err(_):
+            return fail("temp_dir failed")
+    match(create_temp_dir(td, "artha_4b_cwd_")):
+        case Result.Err(_):
+            return fail("create_temp_dir failed")
+        case Result.Ok(sub):
+            Command c3 = Command.new(self_exe)
+            c3.arg("--child-cwd-env")
+            c3.cwd(sub)
+            c3.env("ARTHA_STEP4B_ENV", "custom-value-4b")
+            c3.capture_stdout(true)
+            match(c3.spawn()):
+                case Result.Err(e):
+                    remove_dir_all(sub)
+                    return fail("spawn cwd-env failed: " + process_error_message(e))
+                case Result.Ok(ch3_in):
+                    Child ch3 = move ch3_in
+                    match(ch3.read_stdout()):
+                        case Result.Err(_):
+                            remove_dir_all(sub)
+                            return fail("read_stdout cwd-env failed")
+                        case Result.Ok(bs):
+                            match(from_utf8(bs.as_slice())):
+                                case Result.Ok(s):
+                                    if(not contains(s, "|custom-value-4b")):
+                                        remove_dir_all(sub)
+                                        return fail("custom env missing: " + s)
+                                case Result.Err(_):
+                                    remove_dir_all(sub)
+                                    return fail("cwd-env utf8 failed")
+                    ch3.wait_timeout(5000)
+            remove_dir_all(sub)
+
+    // 4. Timeout + kill + reap
+    Command c4 = Command.new(self_exe)
+    c4.arg("--child-sleep")
+    match(c4.spawn()):
+        case Result.Err(_):
+            return fail("spawn sleep failed")
+        case Result.Ok(ch4_in):
+            Child ch4 = move ch4_in
+            Instant t0 = Instant.now()
+            match(ch4.wait_timeout(40)):
+                case Result.Err(_):
+                    return fail("wait_timeout returned error")
+                case Result.Ok(st):
+                    if(not st.timed_out):
+                        return fail("expected timed_out == true")
+                    if(t0.elapsed().as_millis() < 25u64):
+                        return fail("timeout returned too early")
+            ch4.kill(9)
+            ch4.wait_timeout(5000)
+
+    // 5. Missing executable must fail with NotFound
+    Command c5 = Command.new("artha_definitely_nonexistent_exe_4b")
+    match(c5.spawn()):
+        case Result.Ok(_):
+            return fail("nonexistent exe unexpectedly spawned")
+        case Result.Err(e):
+            match(e):
+                case ProcessError.NotFound:
+                    int _ok2 = 0
+                default:
+                    return fail("expected NotFound for nonexistent exe")
+    return 0
+
+fn int main():
+    if(args_count() >= 2):
+        match(arg_at(1)):
+            case Option.Some(flag):
+                if(flag == "--child-echo" or flag == "--child-cwd-env" or flag == "--child-exit" or flag == "--child-sleep"):
+                    return child_mode(flag)
+            case Option.None:
+                int _ignore = 0
+    int rc = test_time()
+    if(rc == 0):
+        rc = test_env_and_args()
+    if(rc == 0):
+        rc = test_processes()
+    if(rc != 0):
+        return rc
+    output("win_time_proc_acceptance PASSED")
+    return 0
