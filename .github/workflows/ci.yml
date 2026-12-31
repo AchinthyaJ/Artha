@@ -80,7 +80,7 @@ jobs:
           done
 
   windows-x86_64:
-    name: Windows x86-64 (Step 3: Win64 C ABI)
+    name: "Windows x86-64 (Step 3: Win64 C ABI)"
     runs-on: windows-latest
     defaults:
       run:
