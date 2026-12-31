@@ -300,31 +300,26 @@ fn compile_native_shims(
 }
 
 fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
-    // Allow `artha_fs` (Step 4A), `artha_proc` (Step 4B/4B.1), and `artha_net` (Step 4C: Winsock2).
-    // Link `ws2_32` ONLY when `artha_net` is actually used; `shell32` ONLY for `artha_proc`.
-    // Continue rejecting TLS (`artha_tls`/`ssl`/`crypto`) and threading (`artha_sys`/`pthread`) loudly.
+    // Allow `artha_fs` (Step 4A), `artha_proc` (Step 4B/4B.1), `artha_net` (Step 4C: Winsock2),
+    // and `artha_sys` (Step 4D: Win32 threading/sync/atomics).
+    // Link `ws2_32` ONLY when `artha_net` is used; `shell32` ONLY for `artha_proc`.
+    // Continue rejecting TLS (`artha_tls`/`ssl`/`crypto`) and compression (`artha_compress`/`z`)
+    // until Step 4E.
     let mut need_shell32 = false;
     let mut need_ws2_32 = false;
     for lib in req.link_libs {
         match lib {
             LinkLib::Native(name) => {
-                if name == "artha_sys" {
-                    return Err(format!(
-                        "error: Windows native OS shim 'artha_sys_windows.c' is not yet implemented \
-                         (target '{}'); threading remains deferred past Step 4C\n",
-                        req.target.triple
-                    ));
-                }
                 if name == "artha_tls" {
                     return Err(format!(
                         "error: Windows TLS shim 'artha_tls_windows.c' is not yet implemented \
-                         (target '{}'); TLS portability remains deferred past Step 4C\n",
+                         (target '{}'); TLS portability remains deferred past Step 4D\n",
                         req.target.triple
                     ));
                 }
-                if name != "artha_fs" && name != "artha_proc" && name != "artha_net" {
+                if name != "artha_fs" && name != "artha_proc" && name != "artha_net" && name != "artha_sys" {
                     return Err(format!(
-                        "error: native shim '{name}' is not supported on target '{}' in Step 4C\n",
+                        "error: native shim '{name}' is not supported on target '{}' in Step 4D\n",
                         req.target.triple
                     ));
                 }
@@ -342,24 +337,18 @@ fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
                 }
             }
             LinkLib::System(name) => {
-                if name == "pthread" {
-                    return Err(format!(
-                        "error: POSIX library 'pthread' is not supported on target '{}' \
-                         (Windows threading support is deferred past Step 4C)\n",
-                        req.target.triple
-                    ));
-                }
                 if name == "ssl" || name == "crypto" {
                     return Err(format!(
                         "error: TLS library '{name}' is not supported on target '{}' \
-                         (Windows TLS support is deferred past Step 4C)\n",
+                         (Windows TLS/crypto support is deferred to Step 4E)\n",
                         req.target.triple
                     ));
                 }
-                if name != "m" {
+                // `m` lives in UCRT and `pthread` semantics live in Win32 `kernel32` (via artha_sys_windows.c).
+                if name != "m" && name != "pthread" {
                     return Err(format!(
                         "error: system library linking ('{name}') is not yet supported on target '{}' \
-                         (deferred past Step 4C)\n",
+                         (deferred past Step 4D)\n",
                         req.target.triple
                     ));
                 }

@@ -80,7 +80,7 @@ jobs:
           done
 
   windows-x86_64:
-    name: "Windows x86-64 (Step 4C: Winsock2 Net)"
+    name: "Windows x86-64 (Step 4D: Win32 Threads)"
     runs-on: windows-latest
     defaults:
       run:
@@ -324,6 +324,44 @@ jobs:
           }
           $global:LASTEXITCODE = 0
 
+      - name: "Windows Step 4D: Win32 Threads, Sync, Atomics, Math, config_proc & tcp_echo_server (dev & o3)"
+        run: |
+          $outDir = "win out dir"
+          foreach ($opt in @("dev", "o3")) {
+            .\target\release\arthac.exe tests\windows\win_thread_acceptance.artha --opt=$opt --verify-ir -o "$outDir\win_thread_$opt.exe"
+            if ($LASTEXITCODE -ne 0) { throw "win_thread_acceptance ($opt) failed to compile" }
+            $thOut = (& "$outDir\win_thread_$opt.exe" 2>&1 | Out-String).Trim()
+            Write-Host "win_thread_acceptance ($opt): $thOut"
+            if ($LASTEXITCODE -ne 0 -or $thOut -notmatch "win_thread_acceptance PASSED") {
+              throw "win_thread_acceptance ($opt) failed: exit=$LASTEXITCODE out='$thOut'"
+            }
+
+            .\target\release\arthac.exe examples\config_proc.artha --opt=$opt --verify-ir -o "$outDir\config_proc_$opt.exe"
+            if ($LASTEXITCODE -ne 0) { throw "examples/config_proc.artha ($opt) failed to compile" }
+            $cpOut = (& "$outDir\config_proc_$opt.exe" 2>&1 | Out-String).Trim()
+            Write-Host "examples/config_proc.artha ($opt): $cpOut"
+            if ($LASTEXITCODE -ne 0 -or $cpOut -notmatch 'artha-svc') {
+              throw "examples/config_proc.artha ($opt) failed: exit=$LASTEXITCODE out='$cpOut'"
+            }
+
+            .\target\release\arthac.exe examples\tcp_echo_server.artha --opt=$opt --verify-ir -o "$outDir\tcp_echo_$opt.exe"
+            if ($LASTEXITCODE -ne 0) { throw "examples/tcp_echo_server.artha ($opt) failed to compile" }
+            $teOut = (& "$outDir\tcp_echo_$opt.exe" 2>&1 | Out-String).Trim()
+            Write-Host "examples/tcp_echo_server.artha ($opt): $teOut"
+            if ($LASTEXITCODE -ne 0 -or $teOut -notmatch "requests handled: 1") {
+              throw "examples/tcp_echo_server.artha ($opt) failed: exit=$LASTEXITCODE out='$teOut'"
+            }
+          }
+
+          & "$env:ARTHA_LLVM_PREFIX\bin\clang.exe" --target=x86_64-pc-windows-msvc -O2 -Wall -Wextra -Istdlib\native tests\windows\thread_concurrent_test.c stdlib\native\artha_sys_windows.c -o "$outDir\thread_concurrent.exe"
+          if ($LASTEXITCODE -ne 0) { throw "thread_concurrent_test compile failed" }
+          $tcOut = (& "$outDir\thread_concurrent.exe" 2>&1 | Out-String).Trim()
+          Write-Host "thread_concurrent_test: $tcOut"
+          if ($LASTEXITCODE -ne 0 -or $tcOut -notmatch "thread_concurrent_test PASSED") {
+            throw "thread_concurrent_test failed: exit=$LASTEXITCODE out='$tcOut'"
+          }
+          $global:LASTEXITCODE = 0
+
       - name: Verify explicit rejection of unsupported Windows features
         run: |
           $outDir = "win out dir"
@@ -331,11 +369,6 @@ jobs:
           Write-Host $out1a
           if ($LASTEXITCODE -eq 0) { throw "reject_sys.artha (artha.tls) unexpectedly succeeded on Windows" }
           if ($out1a -notmatch "artha_tls_windows\.c|ssl|crypto") { throw "reject_sys.artha failed for the wrong reason: $out1a" }
-
-          $out1b = (& .\target\release\arthac.exe tests\windows\reject_thread.artha -o "$outDir\reject_thread.exe" 2>&1 | Out-String)
-          Write-Host $out1b
-          if ($LASTEXITCODE -eq 0) { throw "reject_thread.artha unexpectedly succeeded on Windows" }
-          if ($out1b -notmatch "artha_sys_windows\.c|pthread") { throw "reject_thread.artha failed for the wrong reason: $out1b" }
 
           $out2 = (& .\target\release\arthac.exe tests\windows\reject_c_aggregate.artha --emit-obj -o "$outDir\reject_agg.obj" 2>&1 | Out-String)
           Write-Host $out2
