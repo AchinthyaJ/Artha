@@ -16,9 +16,18 @@ pub struct TypeLayout {
     pub enum_payload_size: u64,
 }
 
-#[derive(Default)]
 pub struct LayoutCache {
+    pointer_bytes: u64,
     cache: HashMap<TypeId, TypeLayout>,
+}
+
+impl Default for LayoutCache {
+    fn default() -> Self {
+        LayoutCache {
+            pointer_bytes: 8,
+            cache: HashMap::new(),
+        }
+    }
 }
 
 #[inline]
@@ -37,6 +46,18 @@ pub fn align_up(offset: u64, align: u64) -> u64 {
 impl LayoutCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_pointer_width(pointer_bytes: u64) -> Self {
+        debug_assert!(pointer_bytes == 4 || pointer_bytes == 8, "pointer width must be 4 or 8 bytes");
+        LayoutCache {
+            pointer_bytes,
+            cache: HashMap::new(),
+        }
+    }
+
+    pub fn pointer_bytes(&self) -> u64 {
+        self.pointer_bytes
     }
 
     pub fn layout_of(
@@ -71,23 +92,24 @@ impl LayoutCache {
             TypeKind::Bool | TypeKind::I8 | TypeKind::U8 => scalar(1),
             TypeKind::I16 | TypeKind::U16 => scalar(2),
             TypeKind::I32 | TypeKind::U32 | TypeKind::F32 | TypeKind::Char => scalar(4),
-            TypeKind::I64 | TypeKind::U64 | TypeKind::ISize | TypeKind::USize | TypeKind::F64 | TypeKind::RawPtr { .. } => scalar(8),
+            TypeKind::I64 | TypeKind::U64 | TypeKind::F64 => scalar(8),
+            TypeKind::ISize | TypeKind::USize | TypeKind::RawPtr { .. } => {
+                scalar(self.pointer_bytes)
+            }
             TypeKind::Slice { .. } => TypeLayout {
-                size: 16,
-                align: 8,
-                field_offsets: vec![0, 8],
+                size: self.pointer_bytes * 2,
+                align: self.pointer_bytes,
+                field_offsets: vec![0, self.pointer_bytes],
                 physical_order: vec![0, 1],
                 enum_tag_size: 0,
                 enum_payload_offset: 0,
                 enum_payload_size: 0,
             },
-            // { ptr: *mut T, len: usize, cap: usize } — not yet backed by an
-            // allocator (ADR-017 Phase C), but the layout is fixed now so struct
-            // fields of this type can be sized.
+            // { ptr: *mut T, len: usize, cap: usize } — layout parameterized by target pointer width.
             TypeKind::GrowArray { .. } => TypeLayout {
-                size: 24,
-                align: 8,
-                field_offsets: vec![0, 8, 16],
+                size: self.pointer_bytes * 3,
+                align: self.pointer_bytes,
+                field_offsets: vec![0, self.pointer_bytes, self.pointer_bytes * 2],
                 physical_order: vec![0, 1, 2],
                 enum_tag_size: 0,
                 enum_payload_offset: 0,

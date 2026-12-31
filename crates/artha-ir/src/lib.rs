@@ -4,7 +4,13 @@
 //! (ADR-003, ADR-004, ADR-006, ADR-012, ADR-014).
 
 pub mod opt;
+pub mod target;
 pub mod verify;
+
+pub use target::{
+    ArtifactConventions, CallingConv, Endianness, HostSpec, ObjectFormat, PointerWidth,
+    TargetAbi, TargetArch, TargetCapabilities, TargetError, TargetOs, TargetSpec,
+};
 
 use artha_sema::layout::LayoutCache;
 use artha_sema::{
@@ -313,29 +319,9 @@ impl AirModule {
 }
 
 #[derive(Clone, Debug)]
-pub struct TargetSpec {
-    pub triple: String,
-    pub cpu: String,
-    pub features: String,
-    pub unwind: UnwindMode,
-    pub pic: bool,
-}
-
-impl TargetSpec {
-    pub fn host_x86_64_linux() -> Self {
-        TargetSpec {
-            triple: "x86_64-unknown-linux-gnu".to_owned(),
-            cpu: "x86-64".to_owned(),
-            features: String::new(),
-            unwind: UnwindMode::Abort,
-            pic: true,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
 pub struct ObjectArtifact {
     pub bytes: Vec<u8>,
+    pub format: ObjectFormat,
     pub backend_name: &'static str,
     pub llvm_ir_text: Option<String>,
 }
