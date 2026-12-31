@@ -16,7 +16,7 @@ artha-cli         (hand-parsed CLI, --target, diagnostics renderer, exit codes)
         ├── artha-syntax   (lexer, parser, arena AST, Symbol(u32) interner, spans)
         ├── artha-sema     (name resolve, typecheck, HIR, MVS safety analysis, LayoutCache)
         ├── artha-ir       (AIR SSA CFG, verifier, basic opts, target.rs HostSpec/TargetSpec)
-        └── artha-cg-llvm  (isolated LLVM C API FFI, abi.rs boundary, sysv.rs)
+        └── artha-cg-llvm  (isolated LLVM C API FFI, abi.rs, sysv.rs, win64.rs)
 ```
 
 Strict isolation rule: `artha-syntax`, `artha-sema`, and `artha-ir` have **zero** LLVM dependency or FFI code, keeping `AIR` completely backend-independent so Cranelift or a custom backend can plug into `CodegenBackend` later without touching the frontend.
@@ -142,7 +142,7 @@ Complexities use source bytes `B`, tokens `T`, AST nodes `N`, definitions `D`, I
 - **Risk:** Primary compile-time bottleneck for **both** dev and release (Cranelift deferred). See [CODEGEN.md](CODEGEN.md) §3.
 
 ### Stage 12 — Linking (`ACCEPTED`, ADR-010, ADR-019)
-Isolated behind `artha-driver/src/platform.rs`, validating `HostSpec` / `TargetSpec` capabilities before dispatching by `TargetOs`. On Linux `x86_64`, invokes `mold 3.0.0` (fallback `ld.lld`, then `ld`) to link `.o` files + `core`/`std` + reachable native shims and C libs (or `-nostdlib` freestanding). Non-Linux targets fail deterministically until platform linker backends are implemented. See [PORTABILITY.md](PORTABILITY.md). **Complexity:** Near-linear in `.o` bytes and symbol count.
+Isolated behind `artha-driver/src/platform.rs`, validating `HostSpec` / `TargetSpec` capabilities before dispatching by `TargetOs`. On Linux `x86_64` (**verified**), invokes `mold 3.0.0` (fallback `ld.lld`, then `ld`) to link `.o` files + `core`/`std` + reachable native shims and C libs (or `-nostdlib` freestanding). On Windows `x86_64` (**Step 2 implemented, unverified pending `windows-latest` CI**), invokes discovered `clang.exe` targeting `x86_64-pc-windows-msvc` with `-fuse-ld=lld` (fallback default MSVC `link.exe`) and `-llegacy_stdio_definitions`, explicitly rejecting unimplemented `artha_sys` and POSIX libraries. macOS targets fail deterministically. See [PORTABILITY.md](PORTABILITY.md). **Complexity:** Near-linear in `.o` bytes and symbol count.
 
 ---
 

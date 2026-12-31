@@ -75,7 +75,11 @@ Both **dev** and **release** builds initially go through `artha-cg-llvm` via `LL
 
 ## 5. Target Support, SIMD, LTO, PGO & Debug Info
 
-- **Initial supported target:** `x86_64-unknown-linux-gnu` (ELF64, System V AMD64). Recognized future targets (`x86_64-pc-windows-msvc`, `x86_64-apple-darwin`, `aarch64-apple-darwin`) are typed in `artha-ir/src/target.rs` (`TargetSpec` / `HostSpec`) with `supports_codegen = false` and fail deterministically via `artha-cg-llvm/src/abi.rs` — never silently falling back to System V AMD64. Target initialization is isolated per `TargetArch` (`sys::init_target`), LLVM version is queried via `LLVMGetVersion`, and LLVM's authoritative `DataLayout` is applied directly from `LLVMTargetMachine`. See [PORTABILITY.md](PORTABILITY.md).
+- **Target support status:**
+  - `x86_64-unknown-linux-gnu`: **verified** (ELF64, full System V AMD64 aggregate C ABI in `sysv.rs`, sanitizers).
+  - `x86_64-pc-windows-msvc`: **Step 2 minimal pipeline implemented (unverified pending `windows-latest` CI)** — COFF (`0x8664`), minimal Win64 scalar C ABI + internal `byval`/`sret` aggregates in `win64.rs` (explicitly rejecting `extern "C"` aggregate-by-value until Step 3 and rejecting sanitizers).
+  - `x86_64-apple-darwin`, `aarch64-apple-darwin`: **unsupported**; fail deterministically via `artha-cg-llvm/src/abi.rs` — never silently falling back to System V AMD64.
+  - Cross-compilation from Linux is rejected in Step 2 (`ensure_native_host`). Target initialization is isolated per `TargetArch` (`sys::init_target`), LLVM version is queried via `LLVMGetVersion`, and LLVM's authoritative `DataLayout` is applied directly from `LLVMTargetMachine`. See [PORTABILITY.md](PORTABILITY.md).
 - **CPU features:** Match `rustc` flags per Track A/B (`x86-64` baseline vs `x86-64-v3`/`native`, reported separately in [BENCHMARKS.md](BENCHMARKS.md)).
 - **SIMD:** Post-prototype `simd[T; N]` lowers directly to LLVM `<N x T>` vectors.
 - **LTO / PGO:** `DEFERRED` for Dec 29; opt-in `--lto=thin` via `lto.h` for Jan 20 comparison against `rustc -C lto=thin`.

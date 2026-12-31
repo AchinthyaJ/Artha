@@ -1,9 +1,10 @@
 # Cross-Platform Portability Architecture (`PORTABILITY.md`)
 
-> **Status:** Step 1 (`Host and Target Abstraction`) **`IMPLEMENTED`** on `main`.
-> **Currently supported host & target:** **`x86_64-unknown-linux-gnu` ONLY**.
-> Windows (`x86_64-pc-windows-msvc`) and macOS (`x86_64-apple-darwin`, `aarch64-apple-darwin`) are **recognized** in `TargetSpec` solely as typed specifications; their codegen, C ABI lowering, linking, sanitizers, and stdlib adapters are **`DEFERRED`** (not yet implemented) and fail deterministically with explicit errors.
-> Cross-references: [ARCHITECTURE.md](ARCHITECTURE.md), [CODEGEN.md](CODEGEN.md), [ABI.md](ABI.md), [STDLIB.md](STDLIB.md), [ROADMAP.md](ROADMAP.md), [DECISIONS.md](DECISIONS.md).
+> **Status:** Step 1 (`Host and Target Abstraction`) **`IMPLEMENTED`** and verified on Linux. Step 2 (`Native Windows x86-64 Compiler`) **`IMPLEMENTED (unverified on native Windows pending windows-latest CI)`**.
+> **Verified host & target:** **`x86_64-unknown-linux-gnu`**.
+> **Implemented, pending native Windows CI verification:** `x86_64-pc-windows-msvc` minimal pipeline (LLVM discovery via `LLVM-C.lib`/`LLVM-C.dll`, `win64.rs` scalar C ABI + internal indirect aggregates, `clang.exe` + `lld-link`/`link.exe`, PE/COFF `.obj`/`.exe`, hosted C-prelude I/O).
+> **Unsupported / Deferred:** Windows `extern "C"` aggregate ABI (Step 3), Windows sanitizers, Windows stdlib OS shims (`artha_sys_windows.c`), cross-compilation from Linux, macOS (`x86_64-apple-darwin`, `aarch64-apple-darwin`).
+> Cross-references: [ARCHITECTURE.md](ARCHITECTURE.md), [CODEGEN.md](CODEGEN.md), [ABI.md](ABI.md), [STDLIB.md](STDLIB.md), [TESTING.md](TESTING.md), [ROADMAP.md](ROADMAP.md), [DECISIONS.md](DECISIONS.md).
 
 ---
 
@@ -41,15 +42,15 @@
 - `artifacts()` -> `ArtifactConventions` (`obj_ext`, `exe_ext`, `static_lib_prefix`/`ext`, `shared_lib_prefix`/`ext`, `native_shim_suffix`).
 - `capabilities()` -> `TargetCapabilities` (`supports_codegen`, `supports_linking`, `supports_c_abi`, `supports_sanitizers`).
 
-### Capability Matrix (Step 1)
+### Capability Matrix (Step 2)
 
-| Target Triple | Recognized | Object Format | Calling Conv | Codegen | Linking | C ABI | Sanitizers |
-|---|---|---|---|---|---|---|---|
-| `x86_64-unknown-linux-gnu` | Yes | ELF64 | SysV AMD64 | **Yes** | **Yes** | **Yes** | **Yes** |
-| `x86_64-pc-windows-msvc` | Yes | COFF | Win64 | No | No | No | No |
-| `x86_64-apple-darwin` | Yes | Mach-O 64 | SysV AMD64 (Darwin) | No | No | No | No |
-| `aarch64-apple-darwin` | Yes | Mach-O 64 | AAPCS64 (Darwin) | No | No | No | No |
-| All other / near-miss triples | No (`UnknownTarget`) | — | — | No | No | No | No |
+| Target Triple | Status | Object Format | Calling Conv | Codegen | Linking | Scalar C ABI | Aggregate C ABI | Sanitizers |
+|---|---|---|---|---|---|---|---|---|
+| `x86_64-unknown-linux-gnu` | **Verified** (Linux host) | ELF64 | SysV AMD64 | Yes | Yes | Yes | Yes | Yes |
+| `x86_64-pc-windows-msvc` | **Implemented, unverified** (needs `windows-latest` CI) | COFF (`0x8664`) | Win64 (minimal) | Yes (native host only) | Yes (native host only) | Yes | **No (Step 3)** | **No** |
+| `x86_64-apple-darwin` | Unsupported | Mach-O 64 | SysV AMD64 (Darwin) | No | No | No | No | No |
+| `aarch64-apple-darwin` | Unsupported | Mach-O 64 | AAPCS64 (Darwin) | No | No | No | No | No |
+| All other / near-miss triples | Rejected (`UnknownTarget`) | — | — | No | No | No | No | No |
 
 ### Deterministic Rejection
 
@@ -128,21 +129,47 @@
 
 ## 6. Cross-Platform CI Foundations
 
-- `.github/workflows/ci.yml` executes the **mandatory Linux `x86_64` job** (`cargo test --workspace --offline`, release build, unsupported-target rejection checks, SysV ABI under ASan+UBSan, all 6 acceptance examples).
-- **No placeholder jobs** claim Windows or macOS pass without actually building and executing Artha binaries on those OSes.
-- Planned future runners (documented in `.github/workflows/ci.yml` comments):
-  - `windows-x86_64` (`runs-on: windows-latest`) — MSVC / `lld-link`, Win64 C ABI suite, `artha_sys_windows.c`.
-  - `macos-x86_64` (`runs-on: macos-15-intel`) — Homebrew LLVM, Mach-O `ld64`, Darwin x86-64 ABI suite, `artha_sys_macos.c`.
-  - `macos-aarch64` (`runs-on: macos-15`) — Homebrew LLVM, AArch64 LLVM backend, Apple AAPCS64 ABI suite, `artha_sys_macos.c`.
+- `.github/workflows/ci.yml` defines two executable jobs on `main`, `portability/**`, and PRs:
+  - `linux-x86_64` (`ubuntu-24.04`) — **mandatory & verified**: full workspace test suite, release build, cross-compile/unsupported-target rejection, SysV ABI under ASan+UBSan, all 6 acceptance examples.
+  - `windows-x86_64` (`windows-latest`) — **implemented, awaiting CI execution**: installs official LLVM installer (`LLVM-C.lib` + `LLVM-C.dll` + `clang.exe`), builds `arthac.exe`, validates `--version`/`--smoke-llvm`, validates COFF `0x8664` header (including a directory path with spaces), compiles/links/runs `tests/windows/*.artha` in `dev` and `o3` against `win_core_ref.c`, verifies exit codes `0` and `42`, verifies explicit rejection of `artha.fs`/`extern "C"` aggregate/`--sanitize`/macOS, runs Windows-applicable Rust tests, and uploads `arthac.exe` + `LLVM-C.dll`.
+- Planned future runners (not yet enabled): `macos-x86_64` (`macos-15-intel`), `macos-aarch64` (`macos-15`).
 
 ---
 
-## 7. Prerequisites for Step 2: Native Windows x86-64 Compiler Support
+## 7. Windows x86-64 Build Instructions (Step 2)
 
-1. **Host LLVM discovery (`crates/artha-cg-llvm/build.rs`):** Add `windows` / `x86_64` configuration locating prebuilt LLVM 23 headers and import/static libraries (`LLVM-C.lib` or static LLVM libs + Windows system libs).
-2. **Microsoft x64 calling convention (`crates/artha-cg-llvm/src/win64.rs`):** Implement exact Win64 C ABI classification in `abi.rs` (4 GPR `rcx`/`rdx`/`r8`/`r9` + 4 XMM `xmm0`–`xmm3` positional slots, 32-byte shadow space, indirect passing/returning for aggregates whose size is not 1/2/4/8 bytes, `sret` in `rcx` or `rdx` for methods). Verify bidirectionally with `clang-cl`/`cl.exe` under a new `tests/abi/` Win64 suite.
-3. **MSVC / `lld-link` platform linker (`crates/artha-driver/src/platform.rs`):** Implement `link_windows_coff` using `lld-link` or `clang` targeting `x86_64-pc-windows-msvc`, emitting `.obj`/`.exe`, compiling native shims without `-D_GNU_SOURCE`/`-fPIC`, and linking UCRT/Winsock2 (`ws2_32.lib`) instead of `-lpthread`/`-lm`.
-4. **Opaque handle revision for `stdlib/native/artha_sys.h`:** Replace raw `int32_t fd` (or back it with a thread-safe handle table inside `artha_sys_windows.c`) so 64-bit `HANDLE`/`SOCKET` values are never truncated; split `artha_sys_windows.c` cleanly with UTF-16 conversion, `CreateProcessW`, `SRWLOCK`/`CONDITION_VARIABLE`, Winsock2, and MSVC-compatible atomics.
-5. **Conditional platform link attributes & stdlib adapters:** Support OS-conditional `#[link(...)]` (or remove unconditional `-lpthread`/`-lm` from `sys/mod.artha`/`math.artha`), route `time.artha`/`collections.artha` through `artha_sys`, and add Windows separator/drive/UNC handling in `path.artha`.
-6. **Runtime `artha.driver` host hooks:** Implement Windows `GetProcessMemoryInfo` in `timings.rs` if RSS reporting is needed on Windows hosts.
-7. **Enable `windows-x86_64` in `.github/workflows/ci.yml`** only once all tests, Win64 ABI tests, and acceptance examples execute green on `windows-latest`.
+### Prerequisites
+- Rust `1.98.1` (`x86_64-pc-windows-msvc` toolchain)
+- Visual Studio Build Tools (MSVC + Windows SDK + UCRT + `legacy_stdio_definitions.lib`)
+- Official LLVM **23.x** Windows x64 installer (typically `C:\Program Files\LLVM`), providing:
+  - `include\llvm-c\Core.h`
+  - `lib\LLVM-C.lib` (import library; **no `llvm-config.exe` required** for dynamic linking!)
+  - `bin\LLVM-C.dll` (runtime DLL — must be on `PATH` or copied next to `arthac.exe`)
+  - `bin\clang.exe` and `bin\lld-link.exe`
+  *(Static linking via `ARTHA_LLVM_STATIC=1` requires a build that includes `llvm-config.exe`, e.g., built from source or community dev builds.)*
+
+### Build & Run (PowerShell)
+```powershell
+$env:ARTHA_LLVM_PREFIX = "C:\Program Files\LLVM"
+cargo build --release --locked -p artha-cli
+Copy-Item "$env:ARTHA_LLVM_PREFIX\bin\LLVM-C.dll" "target\release\LLVM-C.dll" -Force
+.\target\release\arthac.exe --version
+.\target\release\arthac.exe --smoke-llvm
+.\target\release\arthac.exe tests\windows\hello_win.artha --opt=o3 --verify-ir -o hello.exe
+.\hello.exe
+```
+
+### Environment Variables
+| Variable | Purpose |
+|---|---|
+| `ARTHA_LLVM_PREFIX` | Root of LLVM installation (e.g. `C:\Program Files\LLVM`; spaces supported) |
+| `ARTHA_CLANG` | Explicit path to `clang.exe` used for Windows PE/COFF linking |
+| `ARTHA_LLVM_STATIC` | Optional static LLVM link (`1`; requires `llvm-config.exe`) |
+| `ARTHA_CACHE_DIR` | Override default `%LOCALAPPDATA%\artha\cache` directory |
+| `ARTHA_NO_CACHE` | Disable disk caching (`1`) |
+
+### Step 3 Plan: Comprehensive Microsoft x64 C ABI Interoperability
+1. Replace minimal `win64.rs` aggregate rejection with exact Microsoft x64 classification (4 positional GPR/XMM slots, 1/2/4/8-byte integer-passed aggregates vs indirect pointer passing, hidden `sret` in `rcx` / `rdx` for methods, varargs mirroring FP args into GPRs).
+2. Add paired `clang-cl`/`cl.exe` + Artha bidirectional Win64 ABI suite (`tests/abi/`).
+3. Flip `TargetCapabilities::WINDOWS_X86_64_MINIMAL` `supports_c_aggregate_abi` to `true` only after bidirectional Win64 ABI tests pass on `windows-latest`.
+4. Subsequent step (Step 4): revise `stdlib/native/artha_sys.h` opaque handle ABI (avoiding `int32_t fd` truncation of 64-bit `HANDLE`/`SOCKET`) and implement `artha_sys_windows.c`.
