@@ -405,6 +405,8 @@ jobs:
           }
           Write-Host "Using zlib prefix: $zlibPrefix"
           Select-String -Path "$zlibPrefix\include\zlib.h" -Pattern '#define ZLIB_VERSION' | Select-Object -First 1 | ForEach-Object { Write-Host $_.Line }
+          Write-Host "zlib lib files:"
+          Get-ChildItem "$zlibPrefix\lib" -Filter "*z*" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | ForEach-Object { Write-Host "  $_" }
           $env:ARTHA_ZLIB_PREFIX = $zlibPrefix
           Add-Content -Path $env:GITHUB_ENV -Value "ARTHA_ZLIB_PREFIX=$zlibPrefix"
           if (Test-Path "$zlibPrefix\bin") {

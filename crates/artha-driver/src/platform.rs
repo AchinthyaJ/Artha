@@ -342,7 +342,11 @@ fn find_win_lib_name(prefix: &Path, candidates: &[&str]) -> Option<(&'static str
             if dir.join(format!("{name}.lib")).is_file() {
                 let leaked: &'static str = match *name {
                     "zlib" => "zlib",
+                    "zlib1" => "zlib1",
+                    "zdll" => "zdll",
+                    "zlibwapi" => "zlibwapi",
                     "zlibstatic" => "zlibstatic",
+                    "libz" => "libz",
                     "z" => "z",
                     "zs" => "zs",
                     "libssl" => "libssl",
@@ -430,9 +434,12 @@ fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
                 req.target.triple
             ));
         };
-        let Some((zlib_name, zlib_dir)) = find_win_lib_name(&zp, &["zlib", "zlibstatic", "z", "zs"]) else {
+        let Some((zlib_name, zlib_dir)) = find_win_lib_name(
+            &zp,
+            &["zlib", "zlib1", "zdll", "zlibwapi", "zlibstatic", "libz", "z", "zs"],
+        ) else {
             return Err(format!(
-                "error: zlib import/static library not found under '{}' (expected zlib.lib/zlibstatic.lib/z.lib/zs.lib).\n",
+                "error: zlib import/static library not found under '{}' (expected zlib/zlib1/zdll/zlibstatic/libz/z/zs .lib).\n",
                 zp.display()
             ));
         };
