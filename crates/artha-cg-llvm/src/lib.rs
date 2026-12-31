@@ -367,9 +367,13 @@ fn lower_module(
                 PassAbi::Ignore => void_ty,
                 PassAbi::IndirectSret => {
                     let sret_ty = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, ptr_width, f.ret);
+                    let sret_lay = layouts.layout_of_all(f.ret, types, structs, enums);
                     llvm_params.push(ptr_ty);
                     if sret_kind != 0 {
                         attr_queue.push((1, sys::LLVMCreateTypeAttribute(ctx.raw, sret_kind, sret_ty)));
+                    }
+                    if align_kind != 0 {
+                        attr_queue.push((1, sys::LLVMCreateEnumAttribute(ctx.raw, align_kind, sret_lay.align.max(1))));
                     }
                     void_ty
                 }
@@ -381,7 +385,7 @@ fn lower_module(
                     let mut els = [llvm_eightbyte_ty(ctx.raw, *e0), llvm_eightbyte_ty(ctx.raw, *e1)];
                     sys::LLVMStructTypeInContext(ctx.raw, els.as_mut_ptr(), 2, 0)
                 }
-                PassAbi::IndirectByVal => unreachable!(),
+                PassAbi::IndirectByVal | PassAbi::IndirectPtr => unreachable!(),
             };
             // The process entry point is always a C `int main(...)`. An Artha
             // `fn main():` with no declared return type lowers to a void Artha
@@ -404,6 +408,13 @@ fn lower_module(
                         if byval_kind != 0 {
                             attr_queue.push((param_start_idx, sys::LLVMCreateTypeAttribute(ctx.raw, byval_kind, agg_ty)));
                         }
+                        if align_kind != 0 {
+                            attr_queue.push((param_start_idx, sys::LLVMCreateEnumAttribute(ctx.raw, align_kind, lay.align.max(1))));
+                        }
+                    }
+                    PassAbi::IndirectPtr => {
+                        let lay = layouts.layout_of_all(p.ty, types, structs, enums);
+                        llvm_params.push(ptr_ty);
                         if align_kind != 0 {
                             attr_queue.push((param_start_idx, sys::LLVMCreateEnumAttribute(ctx.raw, align_kind, lay.align.max(1))));
                         }
@@ -564,7 +575,7 @@ fn lower_module(
                         llvm_arg_cursor += 1;
                         v
                     }
-                    PassAbi::IndirectByVal => {
+                    PassAbi::IndirectByVal | PassAbi::IndirectPtr => {
                         let src_ptr = sys::LLVMGetParam(fn_val, llvm_arg_cursor);
                         llvm_arg_cursor += 1;
                         let st_ty = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, ptr_width, p.ty);
@@ -1234,10 +1245,16 @@ fn lower_module(
                             let mut llvm_args: Vec<sys::LLVMValueRef> = Vec::new();
                             let mut call_attrs: Vec<(u32, sys::LLVMAttributeRef)> = Vec::new();
                             let sret_slot = if cabi.ret == PassAbi::IndirectSret {
+                                let callee_ret_ty = unit.fns.iter().find(|cf| cf.id == *callee).map(|cf| cf.ret).unwrap_or(inst.ty);
+                                let sret_lay = layouts.layout_of_all(callee_ret_ty, types, structs, enums);
                                 let slot = entry_alloca(ty);
+                                sys::LLVMSetAlignment(slot, sret_lay.align.max(1) as u32);
                                 llvm_args.push(slot);
                                 if sret_kind != 0 {
                                     call_attrs.push((1, sys::LLVMCreateTypeAttribute(ctx.raw, sret_kind, ty)));
+                                }
+                                if align_kind != 0 {
+                                    call_attrs.push((1, sys::LLVMCreateEnumAttribute(ctx.raw, align_kind, sret_lay.align.max(1))));
                                 }
                                 Some(slot)
                             } else {
@@ -1254,7 +1271,7 @@ fn lower_module(
                                         let lay = layouts.layout_of_all(a_ty, types, structs, enums);
                                         let st_ty = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, ptr_width, a_ty);
                                         let tmp = entry_alloca(st_ty);
-                                        sys::LLVMSetAlignment(tmp, lay.align as u32);
+                                        sys::LLVMSetAlignment(tmp, lay.align.max(1) as u32);
                                         sys::LLVMBuildStore(builder.raw, a_val, tmp);
                                         llvm_args.push(tmp);
                                         if byval_kind != 0 {
@@ -1263,6 +1280,22 @@ fn lower_module(
                                                 sys::LLVMCreateTypeAttribute(ctx.raw, byval_kind, st_ty),
                                             ));
                                         }
+                                        if align_kind != 0 {
+                                            call_attrs.push((
+                                                llvm_args.len() as u32,
+                                                sys::LLVMCreateEnumAttribute(ctx.raw, align_kind, lay.align.max(1)),
+                                            ));
+                                        }
+                                    }
+                                    PassAbi::IndirectPtr => {
+                                        // Caller allocates a fresh aligned copy so callee mutations
+                                        // never affect the caller's original value (Win64 ABI rule).
+                                        let lay = layouts.layout_of_all(a_ty, types, structs, enums);
+                                        let st_ty = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, ptr_width, a_ty);
+                                        let tmp = entry_alloca(st_ty);
+                                        sys::LLVMSetAlignment(tmp, lay.align.max(1) as u32);
+                                        sys::LLVMBuildStore(builder.raw, a_val, tmp);
+                                        llvm_args.push(tmp);
                                         if align_kind != 0 {
                                             call_attrs.push((
                                                 llvm_args.len() as u32,
@@ -1321,7 +1354,7 @@ fn lower_module(
                                         sys::LLVMBuildStore(builder.raw, call_res, tmp);
                                         sys::LLVMBuildLoad2(builder.raw, ty, tmp, empty.as_ptr())
                                     }
-                                    PassAbi::IndirectByVal | PassAbi::IndirectSret => unreachable!(),
+                                    PassAbi::IndirectByVal | PassAbi::IndirectPtr | PassAbi::IndirectSret => unreachable!(),
                                 }
                             }
                         }
@@ -1354,9 +1387,10 @@ fn lower_module(
                                 let lay = layouts.layout_of_all(f.ret, types, structs, enums);
                                 let st_ty = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, ptr_width, f.ret);
                                 let tmp = entry_alloca(st_ty);
+                                sys::LLVMSetAlignment(tmp, lay.align.max(1) as u32);
                                 sys::LLVMBuildStore(builder.raw, rv, tmp);
                                 let sz = sys::LLVMConstInt(i64_ty, lay.size, 0);
-                                sys::LLVMBuildMemCpy(builder.raw, sret_ptr, lay.align as u32, tmp, lay.align as u32, sz);
+                                sys::LLVMBuildMemCpy(builder.raw, sret_ptr, lay.align.max(1) as u32, tmp, lay.align.max(1) as u32, sz);
                                 sys::LLVMBuildRetVoid(builder.raw);
                             }
                             PassAbi::Direct(DirectKind::One(eb)) => {
@@ -1376,7 +1410,7 @@ fn lower_module(
                                 let coerced = sys::LLVMBuildLoad2(builder.raw, pair_ty, tmp, empty.as_ptr());
                                 sys::LLVMBuildRet(builder.raw, coerced);
                             }
-                            PassAbi::IndirectByVal => unreachable!(),
+                            PassAbi::IndirectByVal | PassAbi::IndirectPtr => unreachable!(),
                         }
                     }
                     Terminator::Return(None) => {

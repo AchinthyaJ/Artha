@@ -38,6 +38,10 @@ pub enum PassAbi {
     Ignore,
     Direct(DirectKind),
     IndirectByVal,
+    /// Plain pointer to a caller-owned aligned copy (no `byval` attribute).
+    /// Matches Microsoft x64 (`x86_64-pc-windows-msvc`) indirect aggregate passing
+    /// as emitted by MSVC `cl.exe` and `clang-cl` / `clang`.
+    IndirectPtr,
     IndirectSret,
 }
 
@@ -259,7 +263,7 @@ pub fn classify_fn(
         }
         let mut abi = classify_type(ty, types, structs, enums, layouts, false);
         match &abi {
-            PassAbi::Ignore | PassAbi::IndirectByVal | PassAbi::IndirectSret => {}
+            PassAbi::Ignore | PassAbi::IndirectByVal | PassAbi::IndirectPtr | PassAbi::IndirectSret => {}
             PassAbi::Direct(DirectKind::Scalar) => {
                 if matches!(types.kind(ty), TypeKind::F32 | TypeKind::F64) {
                     if rem_sse > 0 {
