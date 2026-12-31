@@ -221,8 +221,11 @@ jobs:
       - name: Run Windows-applicable Rust tests
         run: |
           cargo test --locked -p artha-syntax -p artha-sema -p artha-ir -p artha-cg-llvm
+          if ($LASTEXITCODE -ne 0) { throw "core crate tests failed ($LASTEXITCODE)" }
           cargo test --locked -p artha-driver --lib
+          if ($LASTEXITCODE -ne 0) { throw "artha-driver lib tests failed ($LASTEXITCODE)" }
           cargo test --locked -p artha-driver --test windows_acceptance
+          if ($LASTEXITCODE -ne 0) { throw "windows_acceptance tests failed ($LASTEXITCODE)" }
 
       - name: Upload Windows build artifact
         if: always()

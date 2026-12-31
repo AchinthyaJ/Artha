@@ -55,7 +55,87 @@ pub fn read_rusage(children: bool) -> ResourceUsage {
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+pub fn read_rusage(children: bool) -> ResourceUsage {
+    if children {
+        return ResourceUsage::default();
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn GetProcessTimes(
+            process: *mut core::ffi::c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        fn K32GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    let mut creation = FileTime::default();
+    let mut exit = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    let mut pmc = std::mem::MaybeUninit::<ProcessMemoryCounters>::zeroed();
+    let cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+
+    // SAFETY: Valid writable structs sized for Win64 kernel32 APIs; pseudo-handle
+    // returned by `GetCurrentProcess` does not require closing.
+    unsafe {
+        let proc = GetCurrentProcess();
+        let ft_to_us = |ft: FileTime| -> u64 {
+            (((ft.dw_high_date_time as u64) << 32) | (ft.dw_low_date_time as u64)) / 10
+        };
+        let (user_us, sys_us) = if GetProcessTimes(proc, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
+            (ft_to_us(user), ft_to_us(kernel))
+        } else {
+            (0, 0)
+        };
+        let max_rss_kib = if K32GetProcessMemoryInfo(proc, pmc.as_mut_ptr(), cb) != 0 {
+            (pmc.assume_init().peak_working_set_size / 1024) as u64
+        } else {
+            0
+        };
+        ResourceUsage {
+            user_us,
+            sys_us,
+            max_rss_kib,
+        }
+    }
+}
+
+#[cfg(not(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "windows", target_arch = "x86_64"),
+)))]
 pub fn read_rusage(_children: bool) -> ResourceUsage {
     ResourceUsage::default()
 }
