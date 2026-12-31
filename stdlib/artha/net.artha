@@ -4,6 +4,8 @@
 
 import artha.core.option
 import artha.string
+import artha.sys.types
+import artha.sys.fs
 import artha.sys
 
 pub enum NetError:

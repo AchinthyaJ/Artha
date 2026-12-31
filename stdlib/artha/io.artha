@@ -4,7 +4,8 @@
 import artha.core.option
 import artha.alloc.vec
 import artha.string
-import artha.sys
+import artha.sys.types
+import artha.sys.fs
 
 pub const usize DEFAULT_BUF_CAP = 8192usize
 
@@ -15,6 +16,7 @@ pub enum StreamError:
     TimedOut
     BrokenPipe
     PermissionDenied
+    Unsupported
     IoFailed
 
 pub fn StreamError stream_err_from_sys(i32 code):
@@ -30,6 +32,8 @@ pub fn StreamError stream_err_from_sys(i32 code):
         return StreamError.BrokenPipe
     if(code == SYS_ERR_PERM):
         return StreamError.PermissionDenied
+    if(code == SYS_ERR_UNSUPPORTED):
+        return StreamError.Unsupported
     return StreamError.IoFailed
 
 pub fn str stream_error_message(StreamError e):
@@ -46,11 +50,53 @@ pub fn str stream_error_message(StreamError e):
             return "broken pipe"
         case StreamError.PermissionDenied:
             return "permission denied"
+        case StreamError.Unsupported:
+            return "stream operation not supported on this platform"
         case StreamError.IoFailed:
             return "input/output stream error"
     return "stream error"
 
-// Handles partial writes reliably across signals/short writes.
+// Portable handle write-all / read-some helpers.
+pub fn Result[usize, StreamError] res_write_all(Resource handle, Slice[u8] data):
+    if(not handle.is_valid()):
+        return Result::[usize, StreamError].Err(StreamError.InvalidData)
+    usize total = 0usize
+    while(total < data.length):
+        i32 err = 0
+        i64 n = 0i64
+        unsafe:
+            n = artha_res_write(addr_of(handle), data.as_ptr().add(total), data.length - total, addr_of_mut(err))
+        if(n < 0i64):
+            return Result::[usize, StreamError].Err(stream_err_from_sys(err))
+        if(n == 0i64):
+            return Result::[usize, StreamError].Err(StreamError.IoFailed)
+        total += n as usize
+    return Result::[usize, StreamError].Ok(total)
+
+pub fn Result[usize, StreamError] res_read_some(Resource handle, MutSlice[u8] buf):
+    if(not handle.is_valid()):
+        return Result::[usize, StreamError].Err(StreamError.InvalidData)
+    if(buf.length == 0usize):
+        return Result::[usize, StreamError].Ok(0usize)
+    i32 err = 0
+    i64 n = 0i64
+    unsafe:
+        n = artha_res_read(addr_of(handle), buf.as_mut_ptr(), buf.length, addr_of_mut(err))
+    if(n < 0i64):
+        return Result::[usize, StreamError].Err(stream_err_from_sys(err))
+    return Result::[usize, StreamError].Ok(n as usize)
+
+fn Resource wrap_posix_fd(i32 fd, bool owns_fd):
+    Resource h = Resource.invalid()
+    u32 owned = 0u32
+    if(owns_fd):
+        owned = RES_OWNED
+    unsafe:
+        if(artha_res_from_posix_fd(fd, RES_FILE, owned, addr_of_mut(h)) != SYS_OK):
+            return Resource.invalid()
+    return h
+
+// Handles partial writes reliably across signals/short writes (POSIX/CRT fd compat).
 pub fn Result[usize, StreamError] fd_write_all(i32 fd, Slice[u8] data):
     usize total = 0usize
     while(total < data.length):
@@ -65,7 +111,7 @@ pub fn Result[usize, StreamError] fd_write_all(i32 fd, Slice[u8] data):
         total += n as usize
     return Result::[usize, StreamError].Ok(total)
 
-// Reads up to `buf.length` bytes, retrying EINTR inside the native shim.
+// Reads up to `buf.length` bytes, retrying EINTR inside the native shim (POSIX/CRT fd compat).
 pub fn Result[usize, StreamError] fd_read_some(i32 fd, MutSlice[u8] buf):
     if(buf.length == 0usize):
         return Result::[usize, StreamError].Ok(0usize)
@@ -77,27 +123,35 @@ pub fn Result[usize, StreamError] fd_read_some(i32 fd, MutSlice[u8] buf):
         return Result::[usize, StreamError].Err(stream_err_from_sys(err))
     return Result::[usize, StreamError].Ok(n as usize)
 
-// Buffered reader over any POSIX/OS file descriptor (does NOT close fd unless owned).
+// Buffered reader over any portable `Resource` handle (closes only if owned).
 pub struct BufReader:
-    i32 fd
-    bool owns_fd
+    Resource handle
     Vec[u8] buf
     usize pos
     usize filled
     bool eof
 
-    pub fn Self from_fd(i32 fd, bool owns_fd):
-        return BufReader.with_capacity(fd, owns_fd, DEFAULT_BUF_CAP)
+    pub fn Self from_handle(Resource handle):
+        return BufReader.with_handle_capacity(handle, DEFAULT_BUF_CAP)
 
-    pub fn Self with_capacity(i32 fd, bool owns_fd, usize cap):
+    pub fn Self with_handle_capacity(Resource handle, usize cap):
         usize c = cap
         if(c < 64usize):
             c = 64usize
         Vec[u8] b = Vec::[u8].with_capacity(c)
-        return BufReader(fd: fd, owns_fd: owns_fd, buf: move b, pos: 0usize, filled: 0usize, eof: false)
+        return BufReader(handle: handle, buf: move b, pos: 0usize, filled: 0usize, eof: false)
+
+    pub fn Self from_fd(i32 fd, bool owns_fd):
+        return BufReader.with_capacity(fd, owns_fd, DEFAULT_BUF_CAP)
+
+    pub fn Self with_capacity(i32 fd, bool owns_fd, usize cap):
+        return BufReader.with_handle_capacity(wrap_posix_fd(fd, owns_fd), cap)
 
     pub fn Self stdin():
-        return BufReader.from_fd(0, false)
+        Resource h = Resource.invalid()
+        unsafe:
+            artha_res_std_stream(STD_INPUT, addr_of_mut(h))
+        return BufReader.from_handle(h)
 
     pub fn bool is_eof(self):
         return self.eof and self.pos >= self.filled
@@ -105,13 +159,16 @@ pub struct BufReader:
     fn Result[usize, StreamError] refill(inout self):
         self.pos = 0usize
         self.filled = 0usize
+        if(not self.handle.is_valid()):
+            return Result::[usize, StreamError].Err(StreamError.InvalidData)
         if(self.eof):
             return Result::[usize, StreamError].Ok(0usize)
         usize cap = self.buf.capacity()
+        Resource h = self.handle
         i32 err = 0
         i64 n = 0i64
         unsafe:
-            n = artha_fd_read(self.fd, self.buf.ptr, cap, addr_of_mut(err))
+            n = artha_res_read(addr_of(h), self.buf.ptr, cap, addr_of_mut(err))
         if(n < 0i64):
             return Result::[usize, StreamError].Err(stream_err_from_sys(err))
         if(n == 0i64):
@@ -126,7 +183,7 @@ pub struct BufReader:
         if(self.pos >= self.filled):
             // Bypass internal buffer for large direct reads.
             if(dst.length >= self.buf.capacity()):
-                return fd_read_some(self.fd, dst)
+                return res_read_some(self.handle, dst)
             usize got = try self.refill()
             if(got == 0usize):
                 return Result::[usize, StreamError].Ok(0usize)
@@ -224,44 +281,57 @@ pub struct BufReader:
             self.pos = self.filled
 
     pub fn close_now(inout self):
-        if(self.owns_fd and self.fd >= 0):
+        if(self.handle.is_valid()):
+            Resource h = self.handle
+            self.handle = Resource.invalid()
             unsafe:
-                artha_fd_close(self.fd)
-            self.fd = -1
+                artha_res_close(addr_of_mut(h))
 
     fn drop(inout self):
-        if(self.owns_fd and self.fd >= 0):
+        if(self.handle.is_valid()):
+            Resource h = self.handle
+            self.handle = Resource.invalid()
             unsafe:
-                artha_fd_close(self.fd)
-            self.fd = -1
+                artha_res_close(addr_of_mut(h))
 
-// Buffered writer over any POSIX/OS file descriptor.
+// Buffered writer over any portable `Resource` handle (closes only if owned).
 pub struct BufWriter:
-    i32 fd
-    bool owns_fd
+    Resource handle
     Vec[u8] buf
     usize cap
+
+    pub fn Self from_handle(Resource handle):
+        return BufWriter.with_handle_capacity(handle, DEFAULT_BUF_CAP)
+
+    pub fn Self with_handle_capacity(Resource handle, usize cap):
+        usize c = cap
+        if(c < 64usize):
+            c = 64usize
+        Vec[u8] b = Vec::[u8].with_capacity(c)
+        return BufWriter(handle: handle, buf: move b, cap: c)
 
     pub fn Self from_fd(i32 fd, bool owns_fd):
         return BufWriter.with_capacity(fd, owns_fd, DEFAULT_BUF_CAP)
 
     pub fn Self with_capacity(i32 fd, bool owns_fd, usize cap):
-        usize c = cap
-        if(c < 64usize):
-            c = 64usize
-        Vec[u8] b = Vec::[u8].with_capacity(c)
-        return BufWriter(fd: fd, owns_fd: owns_fd, buf: move b, cap: c)
+        return BufWriter.with_handle_capacity(wrap_posix_fd(fd, owns_fd), cap)
 
     pub fn Self stdout():
-        return BufWriter.from_fd(1, false)
+        Resource h = Resource.invalid()
+        unsafe:
+            artha_res_std_stream(STD_OUTPUT, addr_of_mut(h))
+        return BufWriter.from_handle(h)
 
     pub fn Self stderr():
-        return BufWriter.from_fd(2, false)
+        Resource h = Resource.invalid()
+        unsafe:
+            artha_res_std_stream(STD_ERROR, addr_of_mut(h))
+        return BufWriter.from_handle(h)
 
     pub fn Result[(), StreamError] flush(inout self):
         if(self.buf.len == 0usize):
             return Result::[(), StreamError].Ok(())
-        usize _w = try fd_write_all(self.fd, self.buf.as_slice())
+        usize _w = try res_write_all(self.handle, self.buf.as_slice())
         self.buf.clear()
         return Result::[(), StreamError].Ok(())
 
@@ -270,7 +340,7 @@ pub struct BufWriter:
             return Result::[usize, StreamError].Ok(0usize)
         if(data.length >= self.cap):
             try self.flush()
-            return fd_write_all(self.fd, data)
+            return res_write_all(self.handle, data)
         if(self.buf.len + data.length > self.cap):
             try self.flush()
         self.buf.reserve(data.length)
@@ -291,22 +361,52 @@ pub struct BufWriter:
 
     pub fn Result[(), StreamError] close_now(inout self):
         Result[(), StreamError] fres = self.flush()
-        if(self.owns_fd and self.fd >= 0):
+        i32 crc = SYS_OK
+        if(self.handle.is_valid()):
+            Resource h = self.handle
+            self.handle = Resource.invalid()
             unsafe:
-                artha_fd_close(self.fd)
-            self.fd = -1
-        return fres
+                crc = artha_res_close(addr_of_mut(h))
+        match(fres):
+            case Result.Err(e):
+                return Result::[(), StreamError].Err(e)
+            case Result.Ok(_):
+                if(crc != SYS_OK):
+                    return Result::[(), StreamError].Err(stream_err_from_sys(crc))
+                return Result::[(), StreamError].Ok(())
+        return Result::[(), StreamError].Ok(())
 
     fn drop(inout self):
-        if(self.fd >= 0 and self.buf.len > 0usize):
-            fd_write_all(self.fd, self.buf.as_slice())
+        if(self.handle.is_valid() and self.buf.len > 0usize):
+            res_write_all(self.handle, self.buf.as_slice())
             self.buf.clear()
-        if(self.owns_fd and self.fd >= 0):
+        if(self.handle.is_valid()):
+            Resource h = self.handle
+            self.handle = Resource.invalid()
             unsafe:
-                artha_fd_close(self.fd)
-            self.fd = -1
+                artha_res_close(addr_of_mut(h))
 
-// Stream copy between file descriptors without buffering the whole file in memory.
+// Portable stream copy between `Resource` handles without buffering the whole file in memory.
+pub fn Result[u64, StreamError] copy_stream(Resource src, Resource dst):
+    if(not src.is_valid() or not dst.is_valid()):
+        return Result::[u64, StreamError].Err(StreamError.InvalidData)
+    Vec[u8] chunk = Vec::[u8].with_capacity(65536usize)
+    u64 total = 0u64
+    loop:
+        i32 rerr = 0
+        i64 n = 0i64
+        unsafe:
+            n = artha_res_read(addr_of(src), chunk.ptr, 65536usize, addr_of_mut(rerr))
+        if(n < 0i64):
+            return Result::[u64, StreamError].Err(stream_err_from_sys(rerr))
+        if(n == 0i64):
+            return Result::[u64, StreamError].Ok(total)
+        unsafe:
+            Slice[u8] view = slice_from_raw_parts::[u8](chunk.ptr as *const u8, n as usize)
+            usize _w = try res_write_all(dst, view)
+        total += n as u64
+
+// Stream copy between POSIX file descriptors (kept for Linux compatibility).
 pub fn Result[u64, StreamError] copy_fd(i32 src_fd, i32 dst_fd):
     Vec[u8] chunk = Vec::[u8].with_capacity(65536usize)
     u64 total = 0u64

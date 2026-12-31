@@ -10,7 +10,14 @@ import artha.io
 import artha.process
 
 fn int run_self_demo():
-    match(create_temp_dir("/tmp", "artha_filetool_")):
+    str base = ""
+    match(temp_dir()):
+        case Result.Ok(td):
+            base = move td
+        case Result.Err(e):
+            output("error:", io_error_message(e))
+            return 1
+    match(create_temp_dir(base, "artha_filetool_")):
         case Result.Err(e):
             output("error:", io_error_message(e))
             return 1

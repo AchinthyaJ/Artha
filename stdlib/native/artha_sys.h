@@ -18,13 +18,19 @@
  *   - Architecture-specific: atomic memory-order lowering (__atomic_* on
  *     GCC/Clang vs Interlocked/stdatomic on MSVC).
  *
- * Current implementation: stdlib/native/artha_sys_linux.c (Linux x86_64 only).
- * Windows and macOS adapters are NOT yet implemented.
+ * Current implementations:
+ *   - Linux x86_64: stdlib/native/artha_fs_linux.c (resources/fs/dir/io) +
+ *                   stdlib/native/artha_sys_linux.c (time/proc/net/thread).
+ *   - Windows x86_64 (Step 4A): stdlib/native/artha_fs_windows.c (resources/fs/dir/io).
+ *                   Networking, process, threading, and macOS remain unimplemented.
  *
- * NOTE (Step 1 audit): `int32_t fd` and POSIX signal/mode parameters below
- * reflect the initial POSIX contract. Before implementing Windows support,
- * socket/file handles must transition to an opaque or handle-table ABI so
- * 64-bit Windows SOCKET/HANDLE values are never truncated to int32_t.
+ * Portable Resource Handle ABI (Step 4A):
+ *   - `ArthaResource` is a 16-byte tagged descriptor (`raw: uint64_t`, `kind: uint32_t`,
+ *     `flags: uint32_t`). It NEVER truncates 64-bit Windows HANDLE/SOCKET values.
+ *   - Invalid state is strictly `{ raw = ARTHA_INVALID_HANDLE_VALUE, kind = ARTHA_RES_NONE, flags = 0 }`.
+ *   - `ARTHA_RES_STD_STREAM` handles are borrowed (`ARTHA_RES_BORROWED`) and never closed on drop.
+ *   - `artha_res_close` resets the descriptor to invalid, preventing double-close and use-after-close.
+ *   - Legacy `artha_fd_*` and `artha_dir_*` remain for existing Linux callers (net/proc).
  *
  * Convention: functions returning int32_t return 0 on success or a stable
  * negative ARTHA_ERR_* code (or non-negative count/fd where documented).
@@ -92,6 +98,31 @@ extern "C" {
 #define ARTHA_ORD_ACQ_REL 3
 #define ARTHA_ORD_SEQ_CST 4
 
+/* Portable native OS resource descriptor (16 bytes, zero handle truncation) */
+#define ARTHA_INVALID_HANDLE_VALUE UINT64_MAX
+
+#define ARTHA_RES_NONE       0u
+#define ARTHA_RES_FILE       1u
+#define ARTHA_RES_STD_STREAM 2u /* borrowed stdin/stdout/stderr — never closed */
+#define ARTHA_RES_DIR        3u
+#define ARTHA_RES_SOCKET     4u /* reserved for Step 4B */
+#define ARTHA_RES_PROCESS    5u /* reserved for Step 4C */
+#define ARTHA_RES_THREAD     6u /* reserved for Step 4D */
+
+#define ARTHA_RES_BORROWED   0u
+#define ARTHA_RES_OWNED      1u
+
+#define ARTHA_STD_INPUT  0u
+#define ARTHA_STD_OUTPUT 1u
+#define ARTHA_STD_ERROR  2u
+
+/* Matches #[repr(C)] struct Resource in artha.sys.types */
+typedef struct ArthaResource {
+    uint64_t raw;
+    uint32_t kind;
+    uint32_t flags;
+} ArthaResource;
+
 /* Metadata snapshot (matches #[repr(C)] struct RawStat in artha.fs) */
 typedef struct ArthaStat {
     uint64_t size;
@@ -125,11 +156,32 @@ typedef struct ArthaProcResult {
     int32_t status; /* ARTHA_OK or ARTHA_ERR_* */
 } ArthaProcResult;
 
-/* Error helper */
+/* Error & platform capability helpers */
 int32_t artha_sys_errno_to_code(int err);
 int32_t artha_sys_error_msg(int32_t code, uint8_t *buf, size_t cap, size_t *out_len);
+int32_t artha_fs_is_windows(void);
+uint8_t artha_fs_path_sep(void);
 
-/* Low-level FD / IO */
+/* Portable native resource handle API (Step 4A) */
+int32_t artha_res_is_valid(const ArthaResource *res);
+int32_t artha_res_std_stream(uint32_t which, ArthaResource *out_res);
+int32_t artha_res_from_posix_fd(int32_t fd, uint32_t kind, uint32_t owned, ArthaResource *out_res);
+int32_t artha_res_open(const uint8_t *path, size_t path_len, uint32_t flags, uint32_t mode, ArthaResource *out_res);
+int32_t artha_res_close(ArthaResource *res);
+int64_t artha_res_read(const ArthaResource *res, uint8_t *buf, size_t len, int32_t *out_err);
+int64_t artha_res_write(const ArthaResource *res, const uint8_t *buf, size_t len, int32_t *out_err);
+int64_t artha_res_seek(const ArthaResource *res, int64_t offset, int32_t whence, int32_t *out_err);
+int32_t artha_res_flush(const ArthaResource *res);
+int32_t artha_res_truncate(const ArthaResource *res, uint64_t size);
+int32_t artha_res_stat(const ArthaResource *res, ArthaStat *out);
+int32_t artha_fs_mkstemp_res(const uint8_t *dir, size_t dir_len, const uint8_t *prefix, size_t p_len,
+                             uint8_t *out_path, size_t cap, size_t *out_len, ArthaResource *out_res);
+int32_t artha_fs_temp_dir(uint8_t *buf, size_t cap, size_t *out_len);
+int32_t artha_dir_res_open(const uint8_t *path, size_t path_len, ArthaResource *out_res);
+int32_t artha_dir_res_next(const ArthaResource *res, uint8_t *name_buf, size_t cap, size_t *out_len, uint32_t *out_type);
+int32_t artha_dir_res_close(ArthaResource *res);
+
+/* Legacy low-level POSIX FD / IO (kept for Linux net/proc compatibility) */
 int32_t artha_fd_open(const uint8_t *path, size_t path_len, uint32_t flags, uint32_t mode, int32_t *out_fd);
 int32_t artha_fd_close(int32_t fd);
 int64_t artha_fd_read(int32_t fd, uint8_t *buf, size_t len, int32_t *out_err);

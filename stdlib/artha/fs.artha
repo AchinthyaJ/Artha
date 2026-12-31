@@ -1,5 +1,5 @@
-// Comprehensive safe filesystem module built over `artha.sys`.
-// Supports binary & UTF-8 text I/O, deterministic FD cleanup, streaming large
+// Comprehensive safe filesystem module built over `artha.sys.fs` and portable `Resource` handles.
+// Supports binary & UTF-8 text I/O, deterministic handle cleanup, streaming large
 // files, metadata/timestamps, directories/traversal, copy/move/rename/delete,
 // temp files & directories, atomic file replacement, symlinks, and permissions.
 
@@ -7,7 +7,8 @@ import artha.core.option
 import artha.alloc.vec
 import artha.string
 import artha.path
-import artha.sys
+import artha.sys.types
+import artha.sys.fs
 
 pub enum IoError:
     InvalidPath
@@ -19,6 +20,7 @@ pub enum IoError:
     OpenFailed
     InvalidUtf8
     TooLarge
+    Unsupported
     IoFailed
 
 pub fn IoError io_err_from_sys(i32 code):
@@ -36,6 +38,8 @@ pub fn IoError io_err_from_sys(i32 code):
         return IoError.IsDirectory
     if(code == SYS_ERR_TOO_LARGE):
         return IoError.TooLarge
+    if(code == SYS_ERR_UNSUPPORTED):
+        return IoError.Unsupported
     return IoError.IoFailed
 
 pub fn str io_error_message(IoError e):
@@ -45,7 +49,7 @@ pub fn str io_error_message(IoError e):
         case IoError.NotFound:
             return "file or directory not found"
         case IoError.PermissionDenied:
-            return "permission denied"
+            return "permission denied or sharing violation"
         case IoError.AlreadyExists:
             return "file or directory already exists"
         case IoError.NotDirectory:
@@ -53,11 +57,13 @@ pub fn str io_error_message(IoError e):
         case IoError.IsDirectory:
             return "expected a file, found a directory"
         case IoError.OpenFailed:
-            return "failed to open file"
+            return "failed to open file or handle is closed"
         case IoError.InvalidUtf8:
             return "file contents are not valid UTF-8"
         case IoError.TooLarge:
             return "file or buffer exceeds limit"
+        case IoError.Unsupported:
+            return "operation is not supported on this platform"
         case IoError.IoFailed:
             return "input/output operation failed"
     return "io error"
@@ -131,20 +137,35 @@ pub enum SeekFrom:
     Current
     End
 
-// Owning file handle with deterministic close on drop.
+// Owning portable file handle with deterministic close on drop.
+// Holds a 16-byte tagged `Resource` so 64-bit Windows HANDLEs are never truncated.
 pub struct File:
-    pub i32 fd
+    pub Resource handle
+
+    pub fn Self from_handle(Resource h):
+        return File(handle: h)
+
+    pub fn Resource borrow_handle(self):
+        return self.handle.borrowed_copy()
+
+    pub fn Resource into_raw_handle(inout self):
+        Resource out = self.handle
+        self.handle = Resource.invalid()
+        return out
+
+    pub fn bool is_open(self):
+        return self.handle.is_valid()
 
     pub fn Result[Self, IoError] open_flags(str path, u32 flags, u32 mode):
         Slice[u8] ps = path.as_slice()
         if(ps.length == 0usize or has_nul(ps)):
             return Result::[Self, IoError].Err(IoError.InvalidPath)
-        i32 fd = -1
+        Resource h = Resource.invalid()
         unsafe:
-            i32 rc = artha_fd_open(ps.as_ptr(), ps.length, flags, mode, addr_of_mut(fd))
+            i32 rc = artha_res_open(ps.as_ptr(), ps.length, flags, mode, addr_of_mut(h))
             if(rc != SYS_OK):
                 return Result::[Self, IoError].Err(io_err_from_sys(rc))
-        return Result::[Self, IoError].Ok(File(fd: fd))
+        return Result::[Self, IoError].Ok(File(handle: h))
 
     pub fn Result[Self, IoError] open(str path):
         return File.open_flags(path, OPEN_READ, 420u32)
@@ -159,27 +180,29 @@ pub struct File:
         return File.open_flags(path, OPEN_READ | OPEN_WRITE | OPEN_CREATE, 420u32)
 
     pub fn Result[usize, IoError] read_some(self, MutSlice[u8] buf):
-        if(self.fd < 0):
+        if(not self.handle.is_valid()):
             return Result::[usize, IoError].Err(IoError.OpenFailed)
         if(buf.length == 0usize):
             return Result::[usize, IoError].Ok(0usize)
+        Resource h = self.handle
         i32 err = 0
         i64 n = 0i64
         unsafe:
-            n = artha_fd_read(self.fd, buf.as_mut_ptr(), buf.length, addr_of_mut(err))
+            n = artha_res_read(addr_of(h), buf.as_mut_ptr(), buf.length, addr_of_mut(err))
         if(n < 0i64):
             return Result::[usize, IoError].Err(io_err_from_sys(err))
         return Result::[usize, IoError].Ok(n as usize)
 
     pub fn Result[usize, IoError] write_all(self, Slice[u8] data):
-        if(self.fd < 0):
+        if(not self.handle.is_valid()):
             return Result::[usize, IoError].Err(IoError.OpenFailed)
+        Resource h = self.handle
         usize total = 0usize
         while(total < data.length):
             i32 err = 0
             i64 n = 0i64
             unsafe:
-                n = artha_fd_write(self.fd, data.as_ptr().add(total), data.length - total, addr_of_mut(err))
+                n = artha_res_write(addr_of(h), data.as_ptr().add(total), data.length - total, addr_of_mut(err))
             if(n < 0i64):
                 return Result::[usize, IoError].Err(io_err_from_sys(err))
             if(n == 0i64):
@@ -191,8 +214,9 @@ pub struct File:
         return self.write_all(text.as_slice())
 
     pub fn Result[i64, IoError] seek(self, i64 offset, SeekFrom origin):
-        if(self.fd < 0):
+        if(not self.handle.is_valid()):
             return Result::[i64, IoError].Err(IoError.OpenFailed)
+        Resource h = self.handle
         i32 w = SEEK_SET_VAL
         match(origin):
             case SeekFrom.Start:
@@ -204,56 +228,70 @@ pub struct File:
         i32 err = 0
         i64 pos = 0i64
         unsafe:
-            pos = artha_fd_seek(self.fd, offset, w, addr_of_mut(err))
+            pos = artha_res_seek(addr_of(h), offset, w, addr_of_mut(err))
         if(pos < 0i64):
             return Result::[i64, IoError].Err(io_err_from_sys(err))
         return Result::[i64, IoError].Ok(pos)
 
     pub fn Result[(), IoError] flush(self):
-        if(self.fd < 0):
+        if(not self.handle.is_valid()):
             return Result::[(), IoError].Err(IoError.OpenFailed)
+        Resource h = self.handle
         unsafe:
-            i32 rc = artha_fd_flush(self.fd)
+            i32 rc = artha_res_flush(addr_of(h))
             if(rc != SYS_OK):
                 return Result::[(), IoError].Err(io_err_from_sys(rc))
         return Result::[(), IoError].Ok(())
 
     pub fn Result[(), IoError] truncate(self, u64 size):
-        if(self.fd < 0):
+        if(not self.handle.is_valid()):
             return Result::[(), IoError].Err(IoError.OpenFailed)
+        Resource h = self.handle
         unsafe:
-            i32 rc = artha_fd_truncate(self.fd, size)
+            i32 rc = artha_res_truncate(addr_of(h), size)
             if(rc != SYS_OK):
                 return Result::[(), IoError].Err(io_err_from_sys(rc))
         return Result::[(), IoError].Ok(())
 
     pub fn Result[Metadata, IoError] metadata(self):
-        if(self.fd < 0):
+        if(not self.handle.is_valid()):
             return Result::[Metadata, IoError].Err(IoError.OpenFailed)
+        Resource h = self.handle
         RawStat rs = RawStat(size: 0u64, mtime_sec: 0i64, mtime_nsec: 0i64, atime_sec: 0i64, atime_nsec: 0i64, ctime_sec: 0i64, ctime_nsec: 0i64, mode: 0u32, file_type: 0u32)
         unsafe:
-            i32 rc = artha_fd_stat(self.fd, addr_of_mut(rs))
+            i32 rc = artha_res_stat(addr_of(h), addr_of_mut(rs))
             if(rc != SYS_OK):
                 return Result::[Metadata, IoError].Err(io_err_from_sys(rc))
         return Result::[Metadata, IoError].Ok(metadata_from_raw(rs))
 
     pub fn Result[(), IoError] close_now(inout self):
-        if(self.fd >= 0):
+        if(self.handle.is_valid()):
+            Resource h = self.handle
+            self.handle = Resource.invalid()
             i32 rc = 0
             unsafe:
-                rc = artha_fd_close(self.fd)
-            self.fd = -1
+                rc = artha_res_close(addr_of_mut(h))
             if(rc != SYS_OK):
                 return Result::[(), IoError].Err(io_err_from_sys(rc))
         return Result::[(), IoError].Ok(())
 
     fn drop(inout self):
-        if(self.fd >= 0):
+        if(self.handle.is_valid()):
+            Resource h = self.handle
+            self.handle = Resource.invalid()
             unsafe:
-                artha_fd_close(self.fd)
-            self.fd = -1
+                artha_res_close(addr_of_mut(h))
 
 // ---- Convenience whole-file helpers ----
+
+pub fn Result[str, IoError] temp_dir():
+    u8[4096] buf = [0u8; 4096]
+    usize olen = 0usize
+    unsafe:
+        i32 rc = artha_fs_temp_dir(buf.as_mut_ptr(), 4096usize, addr_of_mut(olen))
+        if(rc != SYS_OK):
+            return Result::[str, IoError].Err(io_err_from_sys(rc))
+        return Result::[str, IoError].Ok(str_from_raw_utf8(buf.as_ptr(), olen))
 
 pub fn bool exists(str path):
     Slice[u8] ps = path.as_slice()
@@ -323,8 +361,9 @@ pub fn Result[Vec[u8], IoError] read_bytes(str path):
         usize avail = out.capacity() - out.len
         i32 err = 0
         i64 n = 0i64
+        Resource fh = f.handle
         unsafe:
-            n = artha_fd_read(f.fd, out.ptr.add(out.len), avail, addr_of_mut(err))
+            n = artha_res_read(addr_of(fh), out.ptr.add(out.len), avail, addr_of_mut(err))
         if(n < 0i64):
             return Result::[Vec[u8], IoError].Err(io_err_from_sys(err))
         if(n == 0i64):
@@ -363,13 +402,13 @@ pub fn Result[TempFile, IoError] create_temp_file(str dir, str prefix):
         return Result::[TempFile, IoError].Err(IoError.InvalidPath)
     u8[4096] buf = [0u8; 4096]
     usize olen = 0usize
-    i32 fd = -1
+    Resource h = Resource.invalid()
     unsafe:
-        i32 rc = artha_fs_mkstemp(ds.as_ptr(), ds.length, ps.as_ptr(), ps.length, buf.as_mut_ptr(), 4096usize, addr_of_mut(olen), addr_of_mut(fd))
+        i32 rc = artha_fs_mkstemp_res(ds.as_ptr(), ds.length, ps.as_ptr(), ps.length, buf.as_mut_ptr(), 4096usize, addr_of_mut(olen), addr_of_mut(h))
         if(rc != SYS_OK):
             return Result::[TempFile, IoError].Err(io_err_from_sys(rc))
         str p = str_from_raw_utf8(buf.as_ptr(), olen)
-        return Result::[TempFile, IoError].Ok(TempFile(path: p, file: File(fd: fd)))
+        return Result::[TempFile, IoError].Ok(TempFile(path: p, file: File(handle: h)))
 
 pub fn Result[str, IoError] create_temp_dir(str dir, str prefix):
     Slice[u8] ds = dir.as_slice()
@@ -384,7 +423,8 @@ pub fn Result[str, IoError] create_temp_dir(str dir, str prefix):
             return Result::[str, IoError].Err(io_err_from_sys(rc))
         return Result::[str, IoError].Ok(str_from_raw_utf8(buf.as_ptr(), olen))
 
-// Writes data to a sibling temp file, fsyncs it, closes it, and atomically renames over `path`.
+// Writes data to a sibling temp file, flushes it to disk, closes it, and atomically
+// renames over `path` (POSIX rename(2) or Windows MoveFileExW replace+write-through).
 pub fn Result[usize, IoError] atomic_write_bytes(str path, Slice[u8] data):
     str dir = parent(path)
     if(dir.len() == 0usize):
@@ -405,7 +445,12 @@ pub fn Result[usize, IoError] atomic_write_bytes(str path, Slice[u8] data):
             return Result::[usize, IoError].Err(e)
         case Result.Ok(_):
             usize _ok = 0usize
-    tf.file.close_now()
+    match(tf.file.close_now()):
+        case Result.Err(e):
+            remove_file(tmp_path)
+            return Result::[usize, IoError].Err(e)
+        case Result.Ok(_):
+            usize _ok = 0usize
     match(rename(tmp_path, path)):
         case Result.Err(e):
             remove_file(tmp_path)
@@ -424,7 +469,7 @@ pub fn Result[(), IoError] create_dir(str path):
     if(ps.length == 0usize or has_nul(ps)):
         return Result::[(), IoError].Err(IoError.InvalidPath)
     unsafe:
-        i32 rc = artha_fs_mkdir(ps.as_ptr(), ps.length, 493u32) // 0755
+        i32 rc = artha_fs_mkdir(ps.as_ptr(), ps.length, 493u32) // 0755 on POSIX
         if(rc != SYS_OK):
             return Result::[(), IoError].Err(io_err_from_sys(rc))
     return Result::[(), IoError].Ok(())
@@ -490,8 +535,9 @@ pub fn Result[u64, IoError] copy_file(str src, str dst):
     loop:
         i32 rerr = 0
         i64 n = 0i64
+        Resource rfh = rf.handle
         unsafe:
-            n = artha_fd_read(rf.fd, chunk.ptr, 65536usize, addr_of_mut(rerr))
+            n = artha_res_read(addr_of(rfh), chunk.ptr, 65536usize, addr_of_mut(rerr))
         if(n < 0i64):
             return Result::[u64, IoError].Err(io_err_from_sys(rerr))
         if(n == 0i64):
@@ -553,29 +599,30 @@ pub fn Result[(), IoError] chdir(str path):
             return Result::[(), IoError].Err(io_err_from_sys(rc))
     return Result::[(), IoError].Ok(())
 
-// Deterministic directory iterator handle.
+// Deterministic directory iterator handle using portable `Resource`.
 pub struct DirIter:
-    *mut u8 handle
+    Resource handle
 
     pub fn Result[Self, IoError] open(str path):
         Slice[u8] ps = path.as_slice()
         if(ps.length == 0usize or has_nul(ps)):
             return Result::[Self, IoError].Err(IoError.InvalidPath)
-        i32 err = 0
+        Resource h = Resource.invalid()
         unsafe:
-            *mut u8 h = artha_dir_open(ps.as_ptr(), ps.length, addr_of_mut(err))
-            if(h.is_null()):
-                return Result::[Self, IoError].Err(io_err_from_sys(err))
+            i32 rc = artha_dir_res_open(ps.as_ptr(), ps.length, addr_of_mut(h))
+            if(rc != SYS_OK):
+                return Result::[Self, IoError].Err(io_err_from_sys(rc))
             return Result::[Self, IoError].Ok(DirIter(handle: h))
 
     pub fn Result[Option[str], IoError] next_name(inout self):
-        if(self.handle.is_null()):
+        if(not self.handle.is_valid()):
             return Result::[Option[str], IoError].Ok(Option::[str].None)
+        Resource h = self.handle
         u8[1024] buf = [0u8; 1024]
         usize olen = 0usize
         u32 ft = 0u32
         unsafe:
-            i32 rc = artha_dir_next(self.handle, buf.as_mut_ptr(), 1024usize, addr_of_mut(olen), addr_of_mut(ft))
+            i32 rc = artha_dir_res_next(addr_of(h), buf.as_mut_ptr(), 1024usize, addr_of_mut(olen), addr_of_mut(ft))
             if(rc == 0):
                 return Result::[Option[str], IoError].Ok(Option::[str].None)
             if(rc < 0):
@@ -586,13 +633,14 @@ pub struct DirIter:
             return Result::[Option[str], IoError].Ok(Option::[str].Some(str_from_raw_utf8(buf.as_ptr(), olen)))
 
     pub fn Result[Option[Vec[u8]], IoError] next_name_bytes(inout self):
-        if(self.handle.is_null()):
+        if(not self.handle.is_valid()):
             return Result::[Option[Vec[u8]], IoError].Ok(Option::[Vec[u8]].None)
+        Resource h = self.handle
         u8[1024] buf = [0u8; 1024]
         usize olen = 0usize
         u32 ft = 0u32
         unsafe:
-            i32 rc = artha_dir_next(self.handle, buf.as_mut_ptr(), 1024usize, addr_of_mut(olen), addr_of_mut(ft))
+            i32 rc = artha_dir_res_next(addr_of(h), buf.as_mut_ptr(), 1024usize, addr_of_mut(olen), addr_of_mut(ft))
             if(rc == 0):
                 return Result::[Option[Vec[u8]], IoError].Ok(Option::[Vec[u8]].None)
             if(rc < 0):
@@ -604,13 +652,25 @@ pub struct DirIter:
                 i += 1usize
             return Result::[Option[Vec[u8]], IoError].Ok(Option::[Vec[u8]].Some(move out))
 
-    fn drop(inout self):
-        if(not self.handle.is_null()):
+    pub fn Result[(), IoError] close_now(inout self):
+        if(self.handle.is_valid()):
+            Resource h = self.handle
+            self.handle = Resource.invalid()
+            i32 rc = 0
             unsafe:
-                artha_dir_close(self.handle)
-            self.handle = 0 as *mut u8
+                rc = artha_dir_res_close(addr_of_mut(h))
+            if(rc != SYS_OK):
+                return Result::[(), IoError].Err(io_err_from_sys(rc))
+        return Result::[(), IoError].Ok(())
 
-// Recursive directory removal (never follows symlinks!).
+    fn drop(inout self):
+        if(self.handle.is_valid()):
+            Resource h = self.handle
+            self.handle = Resource.invalid()
+            unsafe:
+                artha_dir_res_close(addr_of_mut(h))
+
+// Recursive directory removal (never follows symlinks or Windows junctions/reparse points!).
 pub fn Result[(), IoError] remove_dir_all(str path):
     Metadata md = try symlink_metadata(path)
     if(not md.is_dir()):
@@ -632,6 +692,8 @@ pub fn Result[(), IoError] remove_dir_all(str path):
                     unsafe:
                         packed.push(*(nb.ptr.add(j)))
                     j += 1usize
+    // Release the directory handle before unlinking children (required on Windows!).
+    try it.close_now()
     usize i = 0usize
     while(i < starts.len):
         usize st = 0usize

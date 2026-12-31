@@ -6,6 +6,8 @@ import artha.core.option
 import artha.alloc.vec
 import artha.bytes
 import artha.string
+import artha.sys.types
+import artha.sys.fs
 import artha.sys
 
 pub enum ProcessError:

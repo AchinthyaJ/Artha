@@ -1,0 +1,69 @@
+// Native filesystem, directory, and portable Resource handle boundary.
+// Implemented in stdlib/native/artha_fs_linux.c (Linux) and
+// stdlib/native/artha_fs_windows.c (Windows). Does NOT link pthread,
+// networking, process management, or threading shims.
+
+import artha.core.option
+import artha.sys.types
+
+#[link(native = "artha_fs")]
+extern "C":
+    pub fn i32 artha_sys_error_msg(i32 code, *mut u8 buf, usize cap, *mut usize out_len)
+    pub fn i32 artha_fs_is_windows()
+    pub fn u8 artha_fs_path_sep()
+
+    // Portable native resource handle API (Step 4A)
+    pub fn i32 artha_res_is_valid(*const Resource res)
+    pub fn i32 artha_res_std_stream(u32 which, *mut Resource out_res)
+    pub fn i32 artha_res_from_posix_fd(i32 fd, u32 kind, u32 owned, *mut Resource out_res)
+    pub fn i32 artha_res_open(*const u8 path, usize path_len, u32 flags, u32 mode, *mut Resource out_res)
+    pub fn i32 artha_res_close(*mut Resource res)
+    pub fn i64 artha_res_read(*const Resource res, *mut u8 buf, usize len, *mut i32 out_err)
+    pub fn i64 artha_res_write(*const Resource res, *const u8 buf, usize len, *mut i32 out_err)
+    pub fn i64 artha_res_seek(*const Resource res, i64 offset, i32 whence, *mut i32 out_err)
+    pub fn i32 artha_res_flush(*const Resource res)
+    pub fn i32 artha_res_truncate(*const Resource res, u64 size)
+    pub fn i32 artha_res_stat(*const Resource res, *mut RawStat out)
+    pub fn i32 artha_fs_mkstemp_res(*const u8 dir, usize dir_len, *const u8 prefix, usize p_len, *mut u8 out_path, usize cap, *mut usize out_len, *mut Resource out_res)
+    pub fn i32 artha_fs_temp_dir(*mut u8 buf, usize cap, *mut usize out_len)
+    pub fn i32 artha_dir_res_open(*const u8 path, usize path_len, *mut Resource out_res)
+    pub fn i32 artha_dir_res_next(*const Resource res, *mut u8 name_buf, usize cap, *mut usize out_len, *mut u32 out_type)
+    pub fn i32 artha_dir_res_close(*mut Resource res)
+
+    // Legacy POSIX file descriptor I/O (kept for Linux net/proc compatibility)
+    pub fn i32 artha_fd_open(*const u8 path, usize path_len, u32 flags, u32 mode, *mut i32 out_fd)
+    pub fn i32 artha_fd_close(i32 fd)
+    pub fn i64 artha_fd_read(i32 fd, *mut u8 buf, usize len, *mut i32 out_err)
+    pub fn i64 artha_fd_write(i32 fd, *const u8 buf, usize len, *mut i32 out_err)
+    pub fn i64 artha_fd_seek(i32 fd, i64 offset, i32 whence, *mut i32 out_err)
+    pub fn i32 artha_fd_flush(i32 fd)
+    pub fn i32 artha_fd_truncate(i32 fd, u64 size)
+    pub fn i32 artha_fd_stat(i32 fd, *mut RawStat out)
+
+    // Filesystem
+    pub fn i32 artha_fs_exists(*const u8 path, usize path_len, i32 follow)
+    pub fn i32 artha_fs_stat(*const u8 path, usize path_len, i32 follow, *mut RawStat out)
+    pub fn i32 artha_fs_mkdir(*const u8 path, usize path_len, u32 mode)
+    pub fn i32 artha_fs_rmdir(*const u8 path, usize path_len)
+    pub fn i32 artha_fs_unlink(*const u8 path, usize path_len)
+    pub fn i32 artha_fs_rename(*const u8 old_p, usize old_len, *const u8 new_p, usize new_len)
+    pub fn i32 artha_fs_symlink(*const u8 target, usize t_len, *const u8 link_p, usize l_len)
+    pub fn i32 artha_fs_readlink(*const u8 path, usize path_len, *mut u8 buf, usize cap, *mut usize out_len)
+    pub fn i32 artha_fs_chmod(*const u8 path, usize path_len, u32 mode)
+    pub fn i32 artha_fs_realpath(*const u8 path, usize path_len, *mut u8 buf, usize cap, *mut usize out_len)
+    pub fn i32 artha_fs_getcwd(*mut u8 buf, usize cap, *mut usize out_len)
+    pub fn i32 artha_fs_chdir(*const u8 path, usize path_len)
+    pub fn i32 artha_fs_mkstemp(*const u8 dir, usize dir_len, *const u8 prefix, usize p_len, *mut u8 out_path, usize cap, *mut usize out_len, *mut i32 out_fd)
+    pub fn i32 artha_fs_mkdtemp(*const u8 dir, usize dir_len, *const u8 prefix, usize p_len, *mut u8 out_path, usize cap, *mut usize out_len)
+    pub fn *mut u8 artha_dir_open(*const u8 path, usize path_len, *mut i32 out_err)
+    pub fn i32 artha_dir_next(*mut u8 dir, *mut u8 name_buf, usize cap, *mut usize out_len, *mut u32 out_type)
+    pub fn i32 artha_dir_close(*mut u8 dir)
+
+pub fn str sys_code_message(i32 code):
+    u8[128] buf = [0u8; 128]
+    usize olen = 0usize
+    unsafe:
+        artha_sys_error_msg(code, buf.as_mut_ptr(), 128usize, addr_of_mut(olen))
+        if(olen > 128usize):
+            olen = 128usize
+        return str_from_raw_utf8(buf.as_ptr(), olen)

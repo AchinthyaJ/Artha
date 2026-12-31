@@ -3,6 +3,8 @@
 // Strictly distinguishes monotonic `Instant` from wall-clock `SystemTime`.
 
 import artha.core.option
+import artha.sys.types
+import artha.sys.fs
 import artha.sys
 
 #[repr(C)]

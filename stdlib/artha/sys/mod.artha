@@ -1,42 +1,14 @@
 // Audited platform-independent native boundary for hosted Artha stdlib modules.
-// Platform implementations live in stdlib/native/artha_sys_<os>.c.
+// Filesystem/resource APIs live in `artha.sys.fs` (native shim `artha_fs`).
+// Time, process, networking, and threading remain in `artha_sys` (+ `pthread`).
 
 import artha.core.option
+import artha.sys.types
+import artha.sys.fs
 
 #[link(native = "artha_sys")]
 #[link(name = "pthread")]
 extern "C":
-    pub fn i32 artha_sys_error_msg(i32 code, *mut u8 buf, usize cap, *mut usize out_len)
-
-    // File descriptor I/O
-    pub fn i32 artha_fd_open(*const u8 path, usize path_len, u32 flags, u32 mode, *mut i32 out_fd)
-    pub fn i32 artha_fd_close(i32 fd)
-    pub fn i64 artha_fd_read(i32 fd, *mut u8 buf, usize len, *mut i32 out_err)
-    pub fn i64 artha_fd_write(i32 fd, *const u8 buf, usize len, *mut i32 out_err)
-    pub fn i64 artha_fd_seek(i32 fd, i64 offset, i32 whence, *mut i32 out_err)
-    pub fn i32 artha_fd_flush(i32 fd)
-    pub fn i32 artha_fd_truncate(i32 fd, u64 size)
-    pub fn i32 artha_fd_stat(i32 fd, *mut RawStat out)
-
-    // Filesystem
-    pub fn i32 artha_fs_exists(*const u8 path, usize path_len, i32 follow)
-    pub fn i32 artha_fs_stat(*const u8 path, usize path_len, i32 follow, *mut RawStat out)
-    pub fn i32 artha_fs_mkdir(*const u8 path, usize path_len, u32 mode)
-    pub fn i32 artha_fs_rmdir(*const u8 path, usize path_len)
-    pub fn i32 artha_fs_unlink(*const u8 path, usize path_len)
-    pub fn i32 artha_fs_rename(*const u8 old_p, usize old_len, *const u8 new_p, usize new_len)
-    pub fn i32 artha_fs_symlink(*const u8 target, usize t_len, *const u8 link_p, usize l_len)
-    pub fn i32 artha_fs_readlink(*const u8 path, usize path_len, *mut u8 buf, usize cap, *mut usize out_len)
-    pub fn i32 artha_fs_chmod(*const u8 path, usize path_len, u32 mode)
-    pub fn i32 artha_fs_realpath(*const u8 path, usize path_len, *mut u8 buf, usize cap, *mut usize out_len)
-    pub fn i32 artha_fs_getcwd(*mut u8 buf, usize cap, *mut usize out_len)
-    pub fn i32 artha_fs_chdir(*const u8 path, usize path_len)
-    pub fn i32 artha_fs_mkstemp(*const u8 dir, usize dir_len, *const u8 prefix, usize p_len, *mut u8 out_path, usize cap, *mut usize out_len, *mut i32 out_fd)
-    pub fn i32 artha_fs_mkdtemp(*const u8 dir, usize dir_len, *const u8 prefix, usize p_len, *mut u8 out_path, usize cap, *mut usize out_len)
-    pub fn *mut u8 artha_dir_open(*const u8 path, usize path_len, *mut i32 out_err)
-    pub fn i32 artha_dir_next(*mut u8 dir, *mut u8 name_buf, usize cap, *mut usize out_len, *mut u32 out_type)
-    pub fn i32 artha_dir_close(*mut u8 dir)
-
     // Time
     pub fn i32 artha_time_monotonic_ns(*mut u64 out_ns)
     pub fn i32 artha_time_realtime_ns(*mut i64 out_sec, *mut i64 out_nsec)
@@ -109,83 +81,3 @@ extern "C":
     pub fn u64 artha_atomic_fetch_add_u64(*mut u64 p, u64 v, i32 order)
     pub fn u64 artha_atomic_fetch_sub_u64(*mut u64 p, u64 v, i32 order)
     pub fn i32 artha_atomic_cas_u64(*mut u64 p, *mut u64 expected, u64 desired, i32 succ_ord, i32 fail_ord)
-
-#[repr(C)]
-pub struct RawStat:
-    pub u64 size
-    pub i64 mtime_sec
-    pub i64 mtime_nsec
-    pub i64 atime_sec
-    pub i64 atime_nsec
-    pub i64 ctime_sec
-    pub i64 ctime_nsec
-    pub u32 mode
-    pub u32 file_type
-
-#[repr(C)]
-pub struct RawDateTime:
-    pub i32 year
-    pub i32 month
-    pub i32 day
-    pub i32 hour
-    pub i32 minute
-    pub i32 second
-    pub i32 weekday
-    pub i32 yearday
-
-#[repr(C)]
-pub struct RawProcResult:
-    pub i32 exit_code
-    pub i32 term_signal
-    pub i32 timed_out
-    pub i32 status
-
-pub const i32 SYS_OK = 0
-pub const i32 SYS_ERR_INVALID = -1
-pub const i32 SYS_ERR_NOT_FOUND = -2
-pub const i32 SYS_ERR_PERM = -3
-pub const i32 SYS_ERR_EXISTS = -4
-pub const i32 SYS_ERR_NOT_DIR = -5
-pub const i32 SYS_ERR_IS_DIR = -6
-pub const i32 SYS_ERR_WOULD_BLOCK = -7
-pub const i32 SYS_ERR_TIMEOUT = -8
-pub const i32 SYS_ERR_INTERRUPTED = -9
-pub const i32 SYS_ERR_PIPE = -10
-pub const i32 SYS_ERR_CONN_REFUSED = -11
-pub const i32 SYS_ERR_CONN_RESET = -12
-pub const i32 SYS_ERR_ADDR_IN_USE = -13
-pub const i32 SYS_ERR_NOT_EMPTY = -14
-pub const i32 SYS_ERR_TOO_LARGE = -15
-pub const i32 SYS_ERR_OOM = -16
-pub const i32 SYS_ERR_IO = -17
-pub const i32 SYS_ERR_UNSUPPORTED = -18
-pub const i32 SYS_ERR_DNS = -19
-pub const i32 SYS_ERR_VERIFY = -20
-pub const i32 SYS_ERR_EOF = -21
-
-pub const u32 OPEN_READ = 1u32
-pub const u32 OPEN_WRITE = 2u32
-pub const u32 OPEN_APPEND = 4u32
-pub const u32 OPEN_CREATE = 8u32
-pub const u32 OPEN_TRUNC = 16u32
-pub const u32 OPEN_EXCL = 32u32
-pub const u32 OPEN_NOFOLLOW = 64u32
-
-pub const i32 SEEK_SET_VAL = 0
-pub const i32 SEEK_CUR_VAL = 1
-pub const i32 SEEK_END_VAL = 2
-
-pub const u32 FT_UNKNOWN = 0u32
-pub const u32 FT_FILE = 1u32
-pub const u32 FT_DIR = 2u32
-pub const u32 FT_SYMLINK = 3u32
-pub const u32 FT_OTHER = 4u32
-
-pub fn str sys_code_message(i32 code):
-    u8[128] buf = [0u8; 128]
-    usize olen = 0usize
-    unsafe:
-        artha_sys_error_msg(code, buf.as_mut_ptr(), 128usize, addr_of_mut(olen))
-        if(olen > 128usize):
-            olen = 128usize
-        return str_from_raw_utf8(buf.as_ptr(), olen)

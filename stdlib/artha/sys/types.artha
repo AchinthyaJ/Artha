@@ -1,0 +1,114 @@
+// Pure platform-independent types and constants for Artha's native ABI contract.
+// Contains NO #[link] attributes so importing these types never pulls in OS shims.
+
+// Invalid raw handle sentinel (UINT64_MAX). Never collides with POSIX fd 0 (stdin).
+pub const u64 INVALID_HANDLE_RAW = 18446744073709551615u64
+
+// Resource kind tags matching ArthaResourceKind in stdlib/native/artha_sys.h.
+pub const u32 RES_NONE = 0u32
+pub const u32 RES_FILE = 1u32
+pub const u32 RES_STD_STREAM = 2u32
+pub const u32 RES_DIR = 3u32
+pub const u32 RES_SOCKET = 4u32   // reserved for Step 4B
+pub const u32 RES_PROCESS = 5u32  // reserved for Step 4C
+pub const u32 RES_THREAD = 6u32   // reserved for Step 4D
+
+pub const u32 RES_BORROWED = 0u32
+pub const u32 RES_OWNED = 1u32
+
+pub const u32 STD_INPUT = 0u32
+pub const u32 STD_OUTPUT = 1u32
+pub const u32 STD_ERROR = 2u32
+
+// Portable, zero-truncation native OS resource descriptor (16 bytes).
+// Matches `typedef struct ArthaResource` in stdlib/native/artha_sys.h.
+#[repr(C)]
+pub struct Resource:
+    pub u64 raw
+    pub u32 kind
+    pub u32 flags
+
+    pub fn Self invalid():
+        return Resource(raw: INVALID_HANDLE_RAW, kind: RES_NONE, flags: RES_BORROWED)
+
+    pub fn bool is_valid(self):
+        return self.kind != RES_NONE and self.raw != INVALID_HANDLE_RAW
+
+    pub fn bool is_owned(self):
+        return self.is_valid() and (self.flags & RES_OWNED) != 0u32
+
+    pub fn Self borrowed_copy(self):
+        if(not self.is_valid()):
+            return Resource.invalid()
+        return Resource(raw: self.raw, kind: self.kind, flags: RES_BORROWED)
+
+#[repr(C)]
+pub struct RawStat:
+    pub u64 size
+    pub i64 mtime_sec
+    pub i64 mtime_nsec
+    pub i64 atime_sec
+    pub i64 atime_nsec
+    pub i64 ctime_sec
+    pub i64 ctime_nsec
+    pub u32 mode
+    pub u32 file_type
+
+#[repr(C)]
+pub struct RawDateTime:
+    pub i32 year
+    pub i32 month
+    pub i32 day
+    pub i32 hour
+    pub i32 minute
+    pub i32 second
+    pub i32 weekday
+    pub i32 yearday
+
+#[repr(C)]
+pub struct RawProcResult:
+    pub i32 exit_code
+    pub i32 term_signal
+    pub i32 timed_out
+    pub i32 status
+
+pub const i32 SYS_OK = 0
+pub const i32 SYS_ERR_INVALID = -1
+pub const i32 SYS_ERR_NOT_FOUND = -2
+pub const i32 SYS_ERR_PERM = -3
+pub const i32 SYS_ERR_EXISTS = -4
+pub const i32 SYS_ERR_NOT_DIR = -5
+pub const i32 SYS_ERR_IS_DIR = -6
+pub const i32 SYS_ERR_WOULD_BLOCK = -7
+pub const i32 SYS_ERR_TIMEOUT = -8
+pub const i32 SYS_ERR_INTERRUPTED = -9
+pub const i32 SYS_ERR_PIPE = -10
+pub const i32 SYS_ERR_CONN_REFUSED = -11
+pub const i32 SYS_ERR_CONN_RESET = -12
+pub const i32 SYS_ERR_ADDR_IN_USE = -13
+pub const i32 SYS_ERR_NOT_EMPTY = -14
+pub const i32 SYS_ERR_TOO_LARGE = -15
+pub const i32 SYS_ERR_OOM = -16
+pub const i32 SYS_ERR_IO = -17
+pub const i32 SYS_ERR_UNSUPPORTED = -18
+pub const i32 SYS_ERR_DNS = -19
+pub const i32 SYS_ERR_VERIFY = -20
+pub const i32 SYS_ERR_EOF = -21
+
+pub const u32 OPEN_READ = 1u32
+pub const u32 OPEN_WRITE = 2u32
+pub const u32 OPEN_APPEND = 4u32
+pub const u32 OPEN_CREATE = 8u32
+pub const u32 OPEN_TRUNC = 16u32
+pub const u32 OPEN_EXCL = 32u32
+pub const u32 OPEN_NOFOLLOW = 64u32
+
+pub const i32 SEEK_SET_VAL = 0
+pub const i32 SEEK_CUR_VAL = 1
+pub const i32 SEEK_END_VAL = 2
+
+pub const u32 FT_UNKNOWN = 0u32
+pub const u32 FT_FILE = 1u32
+pub const u32 FT_DIR = 2u32
+pub const u32 FT_SYMLINK = 3u32
+pub const u32 FT_OTHER = 4u32

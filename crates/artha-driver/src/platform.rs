@@ -205,16 +205,117 @@ pub fn link_executable(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
     }
 }
 
+fn compile_native_shims(
+    req: &LinkRequest<'_>,
+    clang: &Path,
+    cflags: &[String],
+    san_flag: Option<&str>,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>, Vec<&'static str>, LinkStats), String> {
+    let mut native_objs: Vec<PathBuf> = Vec::new();
+    let mut temp_native_objs: Vec<PathBuf> = Vec::new();
+    let mut sys_libs: Vec<&'static str> = Vec::new();
+    let mut stats = LinkStats::default();
+    let use_cache = cache::cache_enabled();
+    let _ = &mut sys_libs;
+
+    for lib in req.link_libs {
+        let LinkLib::Native(name) = lib else { continue };
+        let Some(src) = resolve_native_shim(req.stdlib_roots, req.target, name) else {
+            for p in &temp_native_objs {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(format!(
+                "error: cannot find native shim '{name}' for target '{}' in stdlib/native/\n",
+                req.target.triple
+            ));
+        };
+        let src_bytes = std::fs::read(&src).map_err(|e| {
+            format!("error: failed to read native shim '{}': {e}\n", src.display())
+        })?;
+        let cached_path = use_cache
+            .then(|| {
+                let key = cache::native_shim_cache_key(
+                    name,
+                    req.target,
+                    cflags,
+                    &src,
+                    &src_bytes,
+                    san_flag,
+                );
+                cache::native_obj_path(&key, req.target)
+            })
+            .flatten();
+        if let Some(ref cp) = cached_path {
+            if cache::load_valid_obj(cp, req.target).is_some() {
+                stats.native_cache_hits += 1;
+                native_objs.push(cp.clone());
+                continue;
+            }
+        }
+        stats.native_cache_misses += 1;
+        let nobj_path = temp_native_obj_path(req.out, req.target, name);
+        let mut cc = Command::new(clang);
+        cc.args(cflags);
+        if let Some(inc) = src.parent() {
+            cc.arg("-I").arg(inc);
+        }
+        cc.arg(&src).arg("-o").arg(&nobj_path);
+        match cc.output() {
+            Ok(res) if res.status.success() => {
+                if let Some(ref cp) = cached_path {
+                    if let Ok(bytes) = std::fs::read(&nobj_path) {
+                        if cache::store_atomic(cp, &bytes).is_ok() {
+                            let _ = std::fs::remove_file(&nobj_path);
+                            native_objs.push(cp.clone());
+                            continue;
+                        }
+                    }
+                }
+                native_objs.push(nobj_path.clone());
+                temp_native_objs.push(nobj_path);
+            }
+            Ok(res) => {
+                for p in &temp_native_objs {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(format!(
+                    "error: failed to compile native shim '{}' ({}): {}\n",
+                    src.display(),
+                    res.status,
+                    String::from_utf8_lossy(&res.stderr)
+                ));
+            }
+            Err(e) => {
+                for p in &temp_native_objs {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(format!(
+                    "failed to invoke clang '{}' for native shim: {e}\n",
+                    clang.display()
+                ));
+            }
+        }
+    }
+    Ok((native_objs, temp_native_objs, sys_libs, stats))
+}
+
 fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
-    // Reject POSIX-only native shims and libraries explicitly rather than
-    // failing with cryptic unresolved-symbol errors from link.exe / lld-link.
+    // Allow `artha_fs` (Step 4A native resources/fs/dir/io). Continue rejecting
+    // unimplemented OS subsystems (networking, process, threading, time) loudly.
     for lib in req.link_libs {
         match lib {
             LinkLib::Native(name) => {
                 if name == "artha_sys" {
                     return Err(format!(
                         "error: Windows native OS shim 'artha_sys_windows.c' is not yet implemented \
-                         (target '{}'); stdlib modules using artha.sys are deferred past Step 2\n",
+                         (target '{}'); networking, process management, threading, and OS time shims \
+                         remain deferred past Step 4A\n",
+                        req.target.triple
+                    ));
+                }
+                if name != "artha_fs" {
+                    return Err(format!(
+                        "error: native shim '{name}' is not supported on target '{}' in Step 4A\n",
                         req.target.triple
                     ));
                 }
@@ -229,14 +330,14 @@ fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
                 if name == "pthread" {
                     return Err(format!(
                         "error: POSIX library 'pthread' is not supported on target '{}' \
-                         (Windows threading/stdlib support is deferred past Step 2)\n",
+                         (Windows threading/networking/process support is deferred past Step 4A)\n",
                         req.target.triple
                     ));
                 }
                 if name != "m" {
                     return Err(format!(
                         "error: system library linking ('{name}') is not yet supported on target '{}' \
-                         (deferred past Step 2)\n",
+                         (deferred past Step 4A)\n",
                         req.target.triple
                     ));
                 }
@@ -245,8 +346,13 @@ fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
     }
 
     let clang = find_clang_binary(req.target);
+    let cflags = native_shim_cflags(req.target, req.sanitize)?;
+    let (native_objs, temp_native_objs, _sys_libs, stats) =
+        compile_native_shims(req, &clang, &cflags, None)?;
+
     let linkers = ["-fuse-ld=lld", ""];
     let mut last_err = String::new();
+    let mut succeeded = false;
     for flag in linkers {
         let mut cmd = Command::new(&clang);
         cmd.arg(format!("--target={}", req.target.triple));
@@ -257,11 +363,17 @@ fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
         for obj in req.objs {
             cmd.arg(obj);
         }
+        for obj in &native_objs {
+            cmd.arg(obj);
+        }
         // Ensure UCRT `printf` resolves cleanly across MSVC toolset versions.
         cmd.arg("-llegacy_stdio_definitions");
         cmd.arg("-o").arg(req.out);
         match cmd.output() {
-            Ok(res) if res.status.success() => return Ok(LinkStats::default()),
+            Ok(res) if res.status.success() => {
+                succeeded = true;
+                break;
+            }
             Ok(res) => {
                 last_err = format!(
                     "error: '{}' {} failed ({}):\nstdout: {}\nstderr: {}\n",
@@ -284,108 +396,38 @@ fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
             }
         }
     }
-    Err(last_err)
+    for p in &temp_native_objs {
+        let _ = std::fs::remove_file(p);
+    }
+    if succeeded {
+        Ok(stats)
+    } else {
+        Err(last_err)
+    }
 }
 
 fn link_linux_elf(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
     let linkers = ["-fuse-ld=mold", "-fuse-ld=lld", ""];
     let san_flag = sanitize_flag_string(req.sanitize);
     let cflags = native_shim_cflags(req.target, req.sanitize)?;
+    let clang = PathBuf::from("clang");
 
-    let mut native_objs: Vec<PathBuf> = Vec::new();
-    let mut temp_native_objs: Vec<PathBuf> = Vec::new();
     let mut sys_libs: Vec<&str> = Vec::new();
-    let mut stats = LinkStats::default();
-    let use_cache = cache::cache_enabled();
-
     for lib in req.link_libs {
-        match lib {
-            LinkLib::System(name) => {
-                if !sys_libs.contains(&name.as_str()) {
-                    sys_libs.push(name.as_str());
-                }
-            }
-            LinkLib::Native(name) => {
-                let Some(src) = resolve_native_shim(req.stdlib_roots, req.target, name) else {
-                    for p in &temp_native_objs {
-                        let _ = std::fs::remove_file(p);
-                    }
-                    return Err(format!(
-                        "error: cannot find native shim '{name}' for target '{}' in stdlib/native/",
-                        req.target.triple
-                    ));
-                };
-                let src_bytes = std::fs::read(&src).map_err(|e| {
-                    format!("error: failed to read native shim '{}': {e}", src.display())
-                })?;
-                let cached_path = use_cache
-                    .then(|| {
-                        let key = cache::native_shim_cache_key(
-                            name,
-                            req.target,
-                            &cflags,
-                            &src,
-                            &src_bytes,
-                            san_flag.as_deref(),
-                        );
-                        cache::native_obj_path(&key, req.target)
-                    })
-                    .flatten();
-                if let Some(ref cp) = cached_path {
-                    if cache::load_valid_obj(cp, req.target).is_some() {
-                        stats.native_cache_hits += 1;
-                        native_objs.push(cp.clone());
-                        continue;
-                    }
-                }
-                stats.native_cache_misses += 1;
-                let nobj_path = temp_native_obj_path(req.out, req.target, name);
-                let mut cc = Command::new("clang");
-                cc.args(&cflags);
-                if let Some(inc) = src.parent() {
-                    cc.arg("-I").arg(inc);
-                }
-                cc.arg(&src).arg("-o").arg(&nobj_path);
-                match cc.output() {
-                    Ok(res) if res.status.success() => {
-                        if let Some(ref cp) = cached_path {
-                            if let Ok(bytes) = std::fs::read(&nobj_path) {
-                                if cache::store_atomic(cp, &bytes).is_ok() {
-                                    let _ = std::fs::remove_file(&nobj_path);
-                                    native_objs.push(cp.clone());
-                                    continue;
-                                }
-                            }
-                        }
-                        native_objs.push(nobj_path.clone());
-                        temp_native_objs.push(nobj_path);
-                    }
-                    Ok(res) => {
-                        for p in &temp_native_objs {
-                            let _ = std::fs::remove_file(p);
-                        }
-                        return Err(format!(
-                            "error: failed to compile native shim '{}' ({}): {}",
-                            src.display(),
-                            res.status,
-                            String::from_utf8_lossy(&res.stderr)
-                        ));
-                    }
-                    Err(e) => {
-                        for p in &temp_native_objs {
-                            let _ = std::fs::remove_file(p);
-                        }
-                        return Err(format!("failed to invoke clang for native shim: {e}"));
-                    }
-                }
+        if let LinkLib::System(name) = lib {
+            if !sys_libs.contains(&name.as_str()) {
+                sys_libs.push(name.as_str());
             }
         }
     }
 
+    let (native_objs, temp_native_objs, _, stats) =
+        compile_native_shims(req, &clang, &cflags, san_flag.as_deref())?;
+
     let mut last_err = String::new();
     let mut succeeded = false;
     for flag in linkers {
-        let mut cmd = Command::new("clang");
+        let mut cmd = Command::new(&clang);
         if !flag.is_empty() {
             cmd.arg(flag);
         }

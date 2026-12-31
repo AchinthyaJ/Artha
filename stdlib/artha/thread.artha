@@ -5,6 +5,8 @@
 import artha.core.option
 import artha.alloc.vec
 import artha.collections
+import artha.sys.types
+import artha.sys.fs
 import artha.sys
 
 extern "C":
