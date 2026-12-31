@@ -164,17 +164,22 @@ pub fn native_shim_cflags(
             Ok(flags)
         }
         TargetOs::Windows => {
-            if sanitize != SanitizeFlags::default() {
+            if sanitize.undefined || sanitize.thread {
                 return Err(format!(
-                    "error: --sanitize is not yet supported on target '{}'",
+                    "error: only --sanitize=address is supported on target '{}' (--sanitize=undefined and --sanitize=thread remain unimplemented)",
                     target.triple
                 ));
             }
-            Ok(vec![
+            let mut flags = vec![
                 "-O2".to_owned(),
                 "-c".to_owned(),
                 format!("--target={}", target.triple),
-            ])
+            ];
+            if sanitize.address {
+                flags.push("-fsanitize=address".to_owned());
+                flags.push("-g".to_owned());
+            }
+            Ok(flags)
         }
         other => Err(format!(
             "error: native shim compiler flags are not yet implemented for target OS '{}'",
@@ -191,7 +196,11 @@ pub fn link_executable(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
         .map_err(|e| format!("error: {e}\n"))?;
     if req.sanitize != SanitizeFlags::default() {
         req.target
-            .ensure_sanitizers_supported()
+            .ensure_sanitize_flags_supported(
+                req.sanitize.address,
+                req.sanitize.undefined,
+                req.sanitize.thread,
+            )
             .map_err(|e| format!("error: {e}\n"))?;
     }
 
@@ -423,6 +432,7 @@ fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
 
     let clang = find_clang_binary(req.target);
     let mut cflags = native_shim_cflags(req.target, req.sanitize)?;
+    let san_flag = req.sanitize.address.then_some("-fsanitize=address");
     let mut extra_lib_dirs: Vec<PathBuf> = Vec::new();
     let mut extra_libs: Vec<&'static str> = Vec::new();
 
@@ -494,7 +504,7 @@ fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
     }
 
     let (native_objs, temp_native_objs, _sys_libs, stats) =
-        compile_native_shims(req, &clang, &cflags, None)?;
+        compile_native_shims(req, &clang, &cflags, san_flag)?;
 
     let linkers = ["-fuse-ld=lld", ""];
     let mut last_err = String::new();
@@ -504,6 +514,9 @@ fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
         cmd.arg(format!("--target={}", req.target.triple));
         if !flag.is_empty() {
             cmd.arg(flag);
+        }
+        if req.sanitize.address {
+            cmd.arg("-fsanitize=address");
         }
         // Pass each PathBuf as its own argv entry (safe for paths containing spaces).
         for obj in req.objs {
@@ -558,10 +571,47 @@ fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
         let _ = std::fs::remove_file(p);
     }
     if succeeded {
+        if req.sanitize.address {
+            if let Some(dll) = find_win_asan_dll(&clang) {
+                if let Some(parent) = req.out.parent() {
+                    let dst = parent.join("clang_rt.asan_dynamic-x86_64.dll");
+                    if !dst.is_file() {
+                        let _ = std::fs::copy(&dll, &dst);
+                    }
+                }
+            }
+        }
         Ok(stats)
     } else {
         Err(last_err)
     }
+}
+
+fn find_win_asan_dll(clang: &Path) -> Option<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(bin) = clang.parent() {
+        if let Some(prefix) = bin.parent() {
+            roots.push(prefix.to_path_buf());
+        }
+    }
+    if let Some(p) = std::env::var_os("ARTHA_LLVM_PREFIX") {
+        roots.push(PathBuf::from(p));
+    }
+    for root in roots {
+        let clang_lib = root.join("lib").join("clang");
+        let Ok(entries) = std::fs::read_dir(&clang_lib) else { continue };
+        for entry in entries.flatten() {
+            let cand = entry
+                .path()
+                .join("lib")
+                .join("windows")
+                .join("clang_rt.asan_dynamic-x86_64.dll");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
 
 fn link_linux_elf(req: &LinkRequest<'_>) -> Result<LinkStats, String> {

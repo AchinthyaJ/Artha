@@ -31,7 +31,7 @@ pub fn validate_target_for_codegen(
         .map_err(|e| CodegenError::new(e.to_string()))?;
     if sanitize != SanitizeFlags::default() {
         target
-            .ensure_sanitizers_supported()
+            .ensure_sanitize_flags_supported(sanitize.address, sanitize.undefined, sanitize.thread)
             .map_err(|e| CodegenError::new(e.to_string()))?;
     }
     Ok(())
@@ -138,6 +138,24 @@ mod tests {
                 address: true,
                 undefined: false,
                 thread: false
+            }
+        )
+        .is_ok());
+        assert!(validate_target_for_codegen(
+            &win,
+            SanitizeFlags {
+                address: false,
+                undefined: true,
+                thread: false
+            }
+        )
+        .is_err());
+        assert!(validate_target_for_codegen(
+            &win,
+            SanitizeFlags {
+                address: false,
+                undefined: false,
+                thread: true
             }
         )
         .is_err());

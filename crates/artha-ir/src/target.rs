@@ -678,8 +678,33 @@ impl TargetSpec {
         Err(TargetError::UnsupportedOperation {
             target: self.triple.clone(),
             operation: "--sanitize",
-            reason: "sanitizers are only implemented for x86_64-unknown-linux-gnu",
+            reason: "full sanitizer suite (address, undefined, thread) is only implemented for x86_64-unknown-linux-gnu",
         })
+    }
+
+    pub fn ensure_sanitize_flags_supported(
+        &self,
+        address: bool,
+        undefined: bool,
+        thread: bool,
+    ) -> Result<(), TargetError> {
+        if !address && !undefined && !thread {
+            return Ok(());
+        }
+        if self.capabilities().supports_sanitizers {
+            return Ok(());
+        }
+        if self.os == TargetOs::Windows && self.arch == TargetArch::X86_64 && address && !undefined && !thread {
+            return Ok(());
+        }
+        if self.os == TargetOs::Windows && self.arch == TargetArch::X86_64 {
+            return Err(TargetError::UnsupportedOperation {
+                target: self.triple.clone(),
+                operation: "--sanitize",
+                reason: "only --sanitize=address is supported on x86_64-pc-windows-msvc (--sanitize=undefined and --sanitize=thread remain unimplemented)",
+            });
+        }
+        self.ensure_sanitizers_supported()
     }
 
     pub fn with_cpu(mut self, cpu: impl Into<String>) -> Self {

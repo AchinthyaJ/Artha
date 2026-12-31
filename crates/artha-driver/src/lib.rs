@@ -95,7 +95,7 @@ pub fn compile_file_with_target(
         .map_err(|e| format!("error: {e}\n"))?;
     if sanitize != SanitizeFlags::default() {
         target
-            .ensure_sanitizers_supported()
+            .ensure_sanitize_flags_supported(sanitize.address, sanitize.undefined, sanitize.thread)
             .map_err(|e| format!("error: {e}\n"))?;
     }
     if !opts.emit_obj {

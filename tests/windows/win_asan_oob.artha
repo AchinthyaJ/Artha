@@ -1,0 +1,14 @@
+// Deliberate heap-buffer-overflow fixture for verifying --sanitize=address
+// on BOTH Linux and native Windows x86-64.
+extern "C":
+    fn *mut u8 malloc(usize size)
+    fn free(*mut u8 ptr)
+
+fn int main():
+    unsafe:
+        *mut u8 p = malloc(8usize)
+        if(p.is_null()):
+            return 2
+        *(p.add(16usize)) = 88u8
+        free(p)
+    return 0

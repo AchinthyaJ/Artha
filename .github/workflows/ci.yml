@@ -80,7 +80,7 @@ jobs:
           done
 
   windows-x86_64:
-    name: "Windows x86-64 (Step 4E: Compress/Crypto/TLS + ASan Probe)"
+    name: "Windows x86-64 (Step 4F: Full Stdlib + ASan)"
     runs-on: windows-latest
     defaults:
       run:
@@ -460,6 +460,24 @@ jobs:
       - name: Verify explicit rejection of unsupported Windows features
         run: |
           $outDir = "win out dir"
+          # Step 4F: Verify genuine Artha --sanitize=address works (clean + OOB detection)
+          .\target\release\arthac.exe tests\windows\win_core_acceptance.artha --opt=o2 --verify-ir --sanitize=address -o "$outDir\core_asan.exe"
+          if ($LASTEXITCODE -ne 0) { throw "core_acceptance --sanitize=address failed to compile" }
+          $caOut = (& "$outDir\core_asan.exe" 2>&1 | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $caOut -notmatch "118 9 55 76 298 8 100 408 150") {
+            throw "core_asan failed: exit=$LASTEXITCODE out='$caOut'"
+          }
+          Write-Host "Artha Windows --sanitize=address (clean): PASSED ($caOut)"
+
+          .\target\release\arthac.exe tests\windows\win_asan_oob.artha --opt=o2 --verify-ir --sanitize=address -o "$outDir\artha_oob_asan.exe"
+          if ($LASTEXITCODE -ne 0) { throw "win_asan_oob --sanitize=address failed to compile" }
+          $oobOut = (& "$outDir\artha_oob_asan.exe" 2>&1 | Out-String)
+          $oobRc = $LASTEXITCODE
+          if ($oobRc -eq 0 -or $oobOut -notmatch "AddressSanitizer|heap-buffer-overflow") {
+            throw "Artha win_asan_oob was NOT caught by ASan: exit=$oobRc out='$oobOut'"
+          }
+          Write-Host "Artha Windows --sanitize=address (OOB detect): PASSED (exit=$oobRc)"
+
           $out2 = (& .\target\release\arthac.exe tests\windows\reject_c_aggregate.artha --emit-obj -o "$outDir\reject_agg.obj" 2>&1 | Out-String)
           Write-Host $out2
           if ($LASTEXITCODE -eq 0) { throw "reject_c_aggregate.artha unexpectedly succeeded on Windows" }
@@ -480,10 +498,15 @@ jobs:
           if ($LASTEXITCODE -eq 0) { throw "reject_c_enum_payload.artha unexpectedly succeeded on Windows" }
           if ($out2d -notmatch "payload enum") { throw "reject_c_enum_payload.artha failed for the wrong reason: $out2d" }
 
-          $out3 = (& .\target\release\arthac.exe tests\windows\hello_win.artha --sanitize=address -o "$outDir\san.exe" 2>&1 | Out-String)
-          Write-Host $out3
-          if ($LASTEXITCODE -eq 0) { throw "--sanitize=address unexpectedly succeeded on Windows" }
-          if ($out3 -notmatch "--sanitize") { throw "--sanitize=address failed for the wrong reason: $out3" }
+          $out3u = (& .\target\release\arthac.exe tests\windows\hello_win.artha --sanitize=undefined -o "$outDir\san_ub.exe" 2>&1 | Out-String)
+          Write-Host $out3u
+          if ($LASTEXITCODE -eq 0) { throw "--sanitize=undefined unexpectedly succeeded on Windows" }
+          if ($out3u -notmatch "only --sanitize=address") { throw "--sanitize=undefined failed for the wrong reason: $out3u" }
+
+          $out3t = (& .\target\release\arthac.exe tests\windows\hello_win.artha --sanitize=thread -o "$outDir\san_t.exe" 2>&1 | Out-String)
+          Write-Host $out3t
+          if ($LASTEXITCODE -eq 0) { throw "--sanitize=thread unexpectedly succeeded on Windows" }
+          if ($out3t -notmatch "only --sanitize=address") { throw "--sanitize=thread failed for the wrong reason: $out3t" }
 
           $out4 = (& .\target\release\arthac.exe tests\windows\hello_win.artha --target=aarch64-apple-darwin --emit-obj -o "$outDir\mac.o" 2>&1 | Out-String)
           Write-Host $out4
