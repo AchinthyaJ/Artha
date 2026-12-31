@@ -192,6 +192,7 @@ jobs:
             if ($LASTEXITCODE -ne 42) { throw "win_exit_nonzero ($opt) returned $LASTEXITCODE (expected 42)" }
             Write-Host "Acceptance ($opt) PASSED: $core"
           }
+          $global:LASTEXITCODE = 0
 
       - name: Verify explicit rejection of unsupported Windows features
         run: |
@@ -207,6 +208,7 @@ jobs:
 
           .\target\release\arthac.exe tests\windows\hello_win.artha --target=aarch64-apple-darwin --emit-obj -o "$outDir\mac.o" 2>&1 | Tee-Object -Variable out4
           if ($LASTEXITCODE -eq 0) { throw "aarch64-apple-darwin unexpectedly succeeded on Windows" }
+          $global:LASTEXITCODE = 0
 
       - name: Run Windows-applicable Rust tests
         run: |
