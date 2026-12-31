@@ -133,6 +133,20 @@ fn windows_rejects_unimplemented_stdlib_and_c_aggregates() {
     let _ = std::fs::remove_dir_all(sys_out.parent().unwrap());
     assert!(err.contains("artha_sys_windows.c") || err.contains("pthread"), "{err}");
 
+    for fx in ["reject_process.artha", "reject_thread.artha"] {
+        let out = temp_out(fx, "exe");
+        let mut tp = Timings::start();
+        let e = compile_file_with_target(
+            &opts(fixture(fx), out.clone(), OptLevel::Dev, false),
+            None,
+            SanitizeFlags::default(),
+            &mut tp,
+        )
+        .unwrap_err();
+        let _ = std::fs::remove_dir_all(out.parent().unwrap());
+        assert!(e.contains("artha_sys_windows.c") || e.contains("pthread"), "{fx}: {e}");
+    }
+
     let agg_out = temp_out("reject_agg", "obj");
     let mut t2 = Timings::start();
     let err2 = compile_file_with_target(

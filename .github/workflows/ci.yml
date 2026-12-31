@@ -80,7 +80,7 @@ jobs:
           done
 
   windows-x86_64:
-    name: "Windows x86-64 (Step 3: Win64 C ABI)"
+    name: "Windows x86-64 (Step 4A: Resources & FS)"
     runs-on: windows-latest
     defaults:
       run:
@@ -234,18 +234,60 @@ jobs:
             Write-Host "NOTE: vswhere.exe not found; MSVC cl.exe check skipped."
           }
 
-          # Probe whether clang-cl UBSan/ASan C runtime libraries exist (do not claim coverage if absent).
-          $rtFiles = Get-ChildItem "$env:ARTHA_LLVM_PREFIX\lib\clang" -Recurse -Filter "*asan*" -ErrorAction SilentlyContinue | Select-Object -First 3 -ExpandProperty Name
-          Write-Host ("Windows clang sanitizer runtime probe: " + ($(if ($rtFiles) { $rtFiles -join ", " } else { "none found (Artha --sanitize remains disabled on Windows)" })))
+          # Probe actual Windows AddressSanitizer compile/link/detect capability (do not claim coverage unless proven).
+          Write-Host "=== Windows ASan runtime & capability probe ==="
+          $asanLibs = Get-ChildItem "$env:ARTHA_LLVM_PREFIX\lib\clang" -Recurse -Include "*asan*x86_64*.lib","*asan*.dll" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+          Write-Host ("ASan runtime files: " + ($(if ($asanLibs) { $asanLibs -join ", " } else { "none" })))
+          $asanSrc = Join-Path $outDir "asan_probe.c"
+          $asanExe = Join-Path $outDir "asan_probe.exe"
+          $asanCode = "#include <stdlib.h>`r`nint main(void) { char *p = (char *)malloc(8); p[16] = 'X'; free(p); return 0; }`r`n"
+          Set-Content -Path $asanSrc -Value $asanCode -Encoding Ascii
+          $asanBuild = (& "$env:ARTHA_LLVM_PREFIX\bin\clang.exe" --target=x86_64-pc-windows-msvc -O1 -g -fsanitize=address $asanSrc -o $asanExe 2>&1 | Out-String)
+          if ($LASTEXITCODE -eq 0 -and (Test-Path $asanExe)) {
+            $asanRun = (& $asanExe 2>&1 | Out-String)
+            $asanRc = $LASTEXITCODE
+            Write-Host ("ASan probe exe exit=$asanRc")
+            if ($asanRun -match "AddressSanitizer") {
+              Write-Host "ASan probe RESULT: C heap-buffer-overflow DETECTED (Artha --sanitize remains disabled pending compiler/driver integration)"
+            } else {
+              Write-Host "ASan probe RESULT: linked/ran but no AddressSanitizer report observed: $asanRun"
+            }
+          } else {
+            Write-Host "ASan probe RESULT: compile/link unavailable in pinned LLVM 23.1.5 Windows archive: $asanBuild"
+          }
+          $global:LASTEXITCODE = 0
+
+      - name: "Windows Step 4A: Resources, filesystem, path, buffered I/O & file_tool (dev & o3)"
+        run: |
+          $outDir = "win out dir"
+          foreach ($opt in @("dev", "o3")) {
+            .\target\release\arthac.exe tests\windows\win_fs_io_acceptance.artha --opt=$opt --verify-ir -o "$outDir\win_fs_io_$opt.exe"
+            if ($LASTEXITCODE -ne 0) { throw "win_fs_io_acceptance ($opt) failed to compile" }
+            $fsOut = (& "$outDir\win_fs_io_$opt.exe" 2>&1 | Out-String).Trim()
+            Write-Host "win_fs_io_acceptance ($opt): $fsOut"
+            if ($LASTEXITCODE -ne 0 -or $fsOut -notmatch "win_fs_io_acceptance PASSED") {
+              throw "win_fs_io_acceptance ($opt) failed: exit=$LASTEXITCODE out='$fsOut'"
+            }
+
+            .\target\release\arthac.exe tests\windows\file_tool_win.artha --opt=$opt --verify-ir -o "$outDir\file_tool_$opt.exe"
+            if ($LASTEXITCODE -ne 0) { throw "file_tool_win ($opt) failed to compile" }
+            $ftOut = (& "$outDir\file_tool_$opt.exe" 2>&1 | Out-String).Trim()
+            Write-Host "file_tool_win ($opt): $ftOut"
+            if ($LASTEXITCODE -ne 0 -or $ftOut -notmatch "backup verified: size=29 file=true") {
+              throw "file_tool_win ($opt) failed: exit=$LASTEXITCODE out='$ftOut'"
+            }
+          }
           $global:LASTEXITCODE = 0
 
       - name: Verify explicit rejection of unsupported Windows features
         run: |
           $outDir = "win out dir"
-          $out1 = (& .\target\release\arthac.exe tests\windows\reject_sys.artha -o "$outDir\reject_sys.exe" 2>&1 | Out-String)
-          Write-Host $out1
-          if ($LASTEXITCODE -eq 0) { throw "reject_sys.artha unexpectedly succeeded on Windows" }
-          if ($out1 -notmatch "artha_sys_windows\.c|pthread") { throw "reject_sys.artha failed for the wrong reason: $out1" }
+          foreach ($fx in @("reject_sys.artha", "reject_process.artha", "reject_thread.artha")) {
+            $out1 = (& .\target\release\arthac.exe "tests\windows\$fx" -o "$outDir\$fx.exe" 2>&1 | Out-String)
+            Write-Host $out1
+            if ($LASTEXITCODE -eq 0) { throw "$fx unexpectedly succeeded on Windows" }
+            if ($out1 -notmatch "artha_sys_windows\.c|pthread") { throw "$fx failed for the wrong reason: $out1" }
+          }
 
           $out2 = (& .\target\release\arthac.exe tests\windows\reject_c_aggregate.artha --emit-obj -o "$outDir\reject_agg.obj" 2>&1 | Out-String)
           Write-Host $out2

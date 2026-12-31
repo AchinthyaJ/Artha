@@ -312,7 +312,7 @@ fn main():
             atomic_write(p, "alpha\nbeta\ngamma\n")
             match(File.open(p)):
                 case Result.Ok(f):
-                    BufReader br = BufReader.from_fd(f.fd, false)
+                    BufReader br = BufReader.from_handle(f.borrow_handle())
                     int lines = 0
                     loop:
                         match(br.read_line()):

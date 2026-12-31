@@ -1,0 +1,54 @@
+// Portable file_tool self-demo for Windows Step 4A (mirrors examples/file_tool.artha
+// without importing artha.process, which remains deferred past Step 4A).
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.path
+import artha.fs
+import artha.io
+
+fn int main():
+    str base = ""
+    match(temp_dir()):
+        case Result.Ok(td):
+            base = move td
+        case Result.Err(e):
+            output("error:", io_error_message(e))
+            return 1
+    match(create_temp_dir(base, "artha_filetool_")):
+        case Result.Err(e):
+            output("error:", io_error_message(e))
+            return 1
+        case Result.Ok(dir):
+            str src = join(dir, "notes.txt")
+            str bak = join(dir, "notes.bak")
+            str msg = "line one\nline two\nline three\n"
+            match(atomic_write(src, msg)):
+                case Result.Err(e):
+                    output("write error:", io_error_message(e))
+                    remove_dir_all(dir)
+                    return 1
+                case Result.Ok(written):
+                    output("wrote", written, "bytes to", file_name(src))
+            match(copy_file(src, bak)):
+                case Result.Err(e):
+                    output("copy error:", io_error_message(e))
+                    remove_dir_all(dir)
+                    return 1
+                case Result.Ok(copied):
+                    output("copied", copied, "bytes to", file_name(bak))
+            if(exists(bak)):
+                match(metadata(bak)):
+                    case Result.Ok(md):
+                        output("backup verified: size={md.size} file={md.is_file()}")
+                    case Result.Err(e):
+                        output("stat error:", io_error_message(e))
+                        remove_dir_all(dir)
+                        return 1
+            match(remove_dir_all(dir)):
+                case Result.Err(e):
+                    output("cleanup error:", io_error_message(e))
+                    return 1
+                case Result.Ok(_):
+                    return 0
+    return 1

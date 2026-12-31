@@ -1,0 +1,8 @@
+// Must fail explicitly on Windows in Step 4A (threading deferred).
+import artha.thread
+
+fn int main():
+    u64 tid = current_thread_id()
+    if(tid > 0u64):
+        return 0
+    return 1

@@ -1,9 +1,9 @@
-// Must fail explicitly on Windows in Step 2 (artha_sys_windows.c not yet implemented).
+// Must fail explicitly on Windows in Step 4A (networking deferred to Step 4B).
 import artha.core.option
-import artha.fs
+import artha.net
 
 fn int main():
-    match(read("nonexistent.txt")):
+    match(TcpListener.bind("127.0.0.1", 0u16, 4)):
         case Result.Ok(_):
             return 0
         case Result.Err(_):

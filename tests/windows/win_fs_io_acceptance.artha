@@ -1,0 +1,559 @@
+// Comprehensive Step 4A portable acceptance suite:
+// Native Resource handles, filesystem, path handling, confinement, and buffered I/O.
+// Runs identically on Linux x86-64 and native Windows x86-64.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.path
+import artha.fs
+import artha.io
+import artha.sys.types
+import artha.sys.fs
+
+fn int fail(str msg):
+    output("FAIL:", msg)
+    return 1
+
+fn bool is_win():
+    unsafe:
+        return artha_fs_is_windows() != 0
+
+fn int test_resources_and_std_streams(str root):
+    // Invalid resource state must not collide with fd 0.
+    Resource inv = Resource.invalid()
+    if(inv.is_valid() or inv.is_owned()):
+        return fail("invalid resource reported valid")
+
+    // Borrowed stdout must never be closed by close_now()/drop().
+    BufWriter so = BufWriter.stdout()
+    match(so.close_now()):
+        case Result.Err(_):
+            return fail("stdout close_now failed")
+        case Result.Ok(_):
+            int _ok = 0
+    BufWriter so2 = BufWriter.stdout()
+    match(so2.write_str("")):
+        case Result.Err(_):
+            return fail("stdout broken after borrowed close")
+        case Result.Ok(_):
+            int _ok2 = 0
+
+    // On Windows, CRT fd wrapping MUST explicitly return Unsupported.
+    if(is_win()):
+        Resource bad = Resource.invalid()
+        unsafe:
+            i32 rc = artha_res_from_posix_fd(0, RES_FILE, RES_BORROWED, addr_of_mut(bad))
+            if(rc != SYS_ERR_UNSUPPORTED):
+                return fail("expected SYS_ERR_UNSUPPORTED for CRT fd on Windows")
+
+    // Ownership transfer: into_raw_handle -> File.from_handle, double-close & use-after-close.
+    str p = join(root, "ownership.txt")
+    match(File.create(p)):
+        case Result.Err(_):
+            return fail("ownership create failed")
+        case Result.Ok(f1_in):
+            File f1 = move f1_in
+            Resource raw = f1.into_raw_handle()
+            if(f1.is_open()):
+                return fail("source File still open after into_raw_handle")
+            match(f1.write_str("bad")):
+                case Result.Ok(_):
+                    return fail("use-after-transfer succeeded")
+                case Result.Err(_):
+                    int _ok3 = 0
+            File f2 = File.from_handle(raw)
+            match(f2.write_str("transferred")):
+                case Result.Err(_):
+                    return fail("write on transferred File failed")
+                case Result.Ok(_):
+                    int _ok4 = 0
+            match(f2.close_now()):
+                case Result.Err(_):
+                    return fail("first close_now failed")
+                case Result.Ok(_):
+                    int _ok5 = 0
+            match(f2.close_now()):
+                case Result.Err(_):
+                    return fail("double close_now should be safe no-op")
+                case Result.Ok(_):
+                    int _ok6 = 0
+            match(f2.flush()):
+                case Result.Ok(_):
+                    return fail("flush after close succeeded")
+                case Result.Err(_):
+                    int _ok7 = 0
+
+    match(read(p)):
+        case Result.Ok(s):
+            if(not (s == "transferred")):
+                return fail("ownership content mismatch")
+        case Result.Err(_):
+            return fail("ownership read failed")
+    return 0
+
+fn int test_fs_ops_and_errors(str root):
+    // Empty file
+    str empty_p = join(root, "empty.bin")
+    match(write(empty_p, "")):
+        case Result.Err(_):
+            return fail("empty write failed")
+        case Result.Ok(n):
+            if(n != 0usize):
+                return fail("empty write count")
+    match(read_bytes(empty_p)):
+        case Result.Err(_):
+            return fail("empty read failed")
+        case Result.Ok(bs):
+            if(bs.len != 0usize):
+                return fail("empty read len")
+
+    // Spaces & Unicode filename
+    str spaced = join(root, "sub dir with spaces")
+    match(create_dir_all(spaced)):
+        case Result.Err(_):
+            return fail("create_dir_all spaces failed")
+        case Result.Ok(_):
+            int _ok = 0
+    str uni = join(spaced, "héllo_世界.txt")
+    match(write(uni, "unicode-ok")):
+        case Result.Err(_):
+            return fail("unicode write failed")
+        case Result.Ok(_):
+            int _ok2 = 0
+    match(read(uni)):
+        case Result.Ok(s):
+            if(not (s == "unicode-ok")):
+                return fail("unicode content mismatch")
+        case Result.Err(_):
+            return fail("unicode read failed")
+
+    // Large file (200 KiB > 64 KiB chunk buffer) + seek + append + truncate + metadata
+    Vec[u8] big = Vec::[u8].with_capacity(204800usize)
+    usize i = 0usize
+    while(i < 204800usize):
+        big.push(((i * 31usize + 7usize) & 255usize) as u8)
+        i += 1usize
+    str big_p = join(root, "large.bin")
+    match(write_bytes(big_p, big.as_slice())):
+        case Result.Err(_):
+            return fail("large write failed")
+        case Result.Ok(wn):
+            if(wn != 204800usize):
+                return fail("large write count mismatch")
+    str big_copy = join(root, "large_copy.bin")
+    match(copy_file(big_p, big_copy)):
+        case Result.Err(_):
+            return fail("large copy failed")
+        case Result.Ok(cn):
+            if(cn != 204800u64):
+                return fail("large copy count mismatch")
+    match(read_bytes(big_copy)):
+        case Result.Err(_):
+            return fail("large read failed")
+        case Result.Ok(got):
+            if(got.len != 204800usize):
+                return fail("large read len mismatch")
+            usize j = 0usize
+            Slice[u8] got_s = got.as_slice()
+            Slice[u8] big_s = big.as_slice()
+            while(j < got.len):
+                if(got_s[j] != big_s[j]):
+                    return fail("large byte mismatch")
+                j += 137usize
+
+    // Append, seek, truncate, f.metadata()
+    str seq_p = join(root, "seq.txt")
+    match(write(seq_p, "hello")):
+        case Result.Err(_):
+            return fail("seq write")
+        case Result.Ok(_):
+            int _a = 0
+    match(append_str(seq_p, " world")):
+        case Result.Err(_):
+            return fail("seq append")
+        case Result.Ok(_):
+            int _b = 0
+    match(File.open_rw(seq_p)):
+        case Result.Err(_):
+            return fail("seq open_rw")
+        case Result.Ok(sf):
+            match(sf.seek(0i64, SeekFrom.End)):
+                case Result.Ok(pos):
+                    if(pos != 11i64):
+                        return fail("seek end mismatch")
+                case Result.Err(_):
+                    return fail("seek end failed")
+            match(sf.truncate(5u64)):
+                case Result.Err(_):
+                    return fail("truncate failed")
+                case Result.Ok(_):
+                    int _c = 0
+            match(sf.flush()):
+                case Result.Err(_):
+                    return fail("flush failed")
+                case Result.Ok(_):
+                    int _d = 0
+            match(sf.metadata()):
+                case Result.Ok(md):
+                    if(md.size != 5u64 or not md.is_file()):
+                        return fail("fd metadata mismatch")
+                case Result.Err(_):
+                    return fail("fd metadata failed")
+    match(read(seq_p)):
+        case Result.Ok(s):
+            if(not (s == "hello")):
+                return fail("truncated content mismatch")
+        case Result.Err(_):
+            return fail("read truncated failed")
+
+    // Atomic replacement (create + overwrite existing)
+    str atom = join(root, "atomic.txt")
+    match(atomic_write(atom, "v1")):
+        case Result.Err(_):
+            return fail("atomic v1 failed")
+        case Result.Ok(_):
+            int _e = 0
+    match(atomic_write(atom, "version-2-replaced")):
+        case Result.Err(_):
+            return fail("atomic v2 failed")
+        case Result.Ok(_):
+            int _f = 0
+    match(read(atom)):
+        case Result.Ok(s):
+            if(not (s == "version-2-replaced")):
+                return fail("atomic content mismatch")
+        case Result.Err(_):
+            return fail("atomic read failed")
+
+    // Repeated open/close cycles (64x)
+    int cyc = 0
+    while(cyc < 64):
+        match(File.open(atom)):
+            case Result.Err(_):
+                return fail("cycle open failed")
+            case Result.Ok(cf_in):
+                File cf = move cf_in
+                match(cf.close_now()):
+                    case Result.Err(_):
+                        return fail("cycle close failed")
+                    case Result.Ok(_):
+                        int _g = 0
+        cyc += 1
+
+    // Temp file creation + explicit cleanup
+    match(create_temp_file(root, "tmp_")):
+        case Result.Err(_):
+            return fail("create_temp_file failed")
+        case Result.Ok(tf_in):
+            TempFile tf = move tf_in
+            str tp = clone_str(tf.path)
+            match(tf.file.write_str("tempdata")):
+                case Result.Err(_):
+                    return fail("temp write failed")
+                case Result.Ok(_):
+                    int _h = 0
+            match(tf.file.close_now()):
+                case Result.Err(_):
+                    return fail("temp close failed")
+                case Result.Ok(_):
+                    int _i = 0
+            match(remove_file(tp)):
+                case Result.Err(_):
+                    return fail("temp unlink failed")
+                case Result.Ok(_):
+                    int _j = 0
+            if(exists(tp)):
+                return fail("temp file still exists after unlink")
+
+    // DirIter traversal
+    match(DirIter.open(root)):
+        case Result.Err(_):
+            return fail("DirIter.open failed")
+        case Result.Ok(it_in):
+            DirIter it = move it_in
+            int count = 0
+            loop:
+                match(it.next_name()):
+                    case Result.Err(_):
+                        return fail("DirIter.next_name failed")
+                    case Result.Ok(opt):
+                        match(opt):
+                            case Option.Some(_):
+                                count += 1
+                            case Option.None:
+                                break
+            if(count < 5):
+                return fail("DirIter saw too few entries")
+            match(it.close_now()):
+                case Result.Err(_):
+                    return fail("DirIter close failed")
+                case Result.Ok(_):
+                    int _k = 0
+
+    // Error paths: missing, invalid NUL/empty, read dir as file, opendir on file
+    match(File.open(join(root, "does_not_exist.txt"))):
+        case Result.Ok(_):
+            return fail("missing file opened")
+        case Result.Err(e):
+            match(e):
+                case IoError.NotFound:
+                    int _m = 0
+                default:
+                    return fail("missing file wrong error kind")
+    match(File.open("")):
+        case Result.Ok(_):
+            return fail("empty path opened")
+        case Result.Err(e):
+            match(e):
+                case IoError.InvalidPath:
+                    int _m2 = 0
+                default:
+                    return fail("empty path wrong error kind")
+    match(read_bytes(spaced)):
+        case Result.Ok(_):
+            return fail("reading dir succeeded")
+        case Result.Err(e):
+            match(e):
+                case IoError.IsDirectory:
+                    int _m3 = 0
+                default:
+                    return fail("reading dir wrong error kind")
+    match(DirIter.open(atom)):
+        case Result.Ok(_):
+            return fail("DirIter on file succeeded")
+        case Result.Err(e):
+            match(e):
+                case IoError.NotDirectory:
+                    int _m4 = 0
+                default:
+                    return fail("DirIter on file wrong error kind")
+
+    // Permissions (coarse read-only toggle on Windows)
+    str ro_p = join(root, "readonly.txt")
+    match(write(ro_p, "ro")):
+        case Result.Err(_):
+            return fail("ro write failed")
+        case Result.Ok(_):
+            int _r1 = 0
+    match(set_permissions(ro_p, 292u32)): // 0444
+        case Result.Err(_):
+            return fail("chmod 0444 failed")
+        case Result.Ok(_):
+            int _r2 = 0
+    match(set_permissions(ro_p, 420u32)): // 0644 (must restore so cleanup succeeds on Windows)
+        case Result.Err(_):
+            return fail("chmod 0644 failed")
+        case Result.Ok(_):
+            int _r3 = 0
+    return 0
+
+fn int test_buffered_io(str root):
+    str crlf_p = join(root, "lines.txt")
+    str copy_p = join(root, "lines_copy.txt")
+
+    // Write via BufWriter with small capacity (64) to exercise flushing/chunking
+    match(File.create(crlf_p)):
+        case Result.Err(_):
+            return fail("lines create failed")
+        case Result.Ok(wf_in):
+            File wf = move wf_in
+            BufWriter bw = BufWriter.with_handle_capacity(wf.into_raw_handle(), 64usize)
+            match(bw.write_str("first line\r\nsecond line\nthird line without nl")):
+                case Result.Err(_):
+                    return fail("bw write_str failed")
+                case Result.Ok(_):
+                    int _a = 0
+            match(bw.close_now()):
+                case Result.Err(_):
+                    return fail("bw close_now failed")
+                case Result.Ok(_):
+                    int _b = 0
+
+    // Read lines via BufReader with small capacity (64) verifying CRLF stripping
+    match(File.open(crlf_p)):
+        case Result.Err(_):
+            return fail("lines open failed")
+        case Result.Ok(rf_in):
+            File rf = move rf_in
+            BufReader br = BufReader.with_handle_capacity(rf.into_raw_handle(), 64usize)
+            int ln = 0
+            loop:
+                match(br.read_line()):
+                    case Result.Err(_):
+                        return fail("br read_line failed")
+                    case Result.Ok(opt):
+                        match(opt):
+                            case Option.None:
+                                break
+                            case Option.Some(line):
+                                if(ln == 0 and not (line == "first line")):
+                                    return fail("CRLF line 0 mismatch")
+                                if(ln == 1 and not (line == "second line")):
+                                    return fail("LF line 1 mismatch")
+                                if(ln == 2 and not (line == "third line without nl")):
+                                    return fail("final line 2 mismatch")
+                                ln += 1
+            if(ln != 3):
+                return fail("expected 3 lines")
+
+    // Stream copy via copy_stream
+    match(File.open(crlf_p)):
+        case Result.Err(_):
+            return fail("copy_stream src open failed")
+        case Result.Ok(sf):
+            match(File.create(copy_p)):
+                case Result.Err(_):
+                    return fail("copy_stream dst open failed")
+                case Result.Ok(df):
+                    match(copy_stream(sf.borrow_handle(), df.borrow_handle())):
+                        case Result.Err(_):
+                            return fail("copy_stream failed")
+                        case Result.Ok(total):
+                            if(total != 45u64):
+                                return fail("copy_stream byte count mismatch")
+    return 0
+
+fn int test_paths_and_confinement(str root):
+    if(is_safe_relative("../escape.txt")):
+        return fail(".. accepted")
+    if(is_safe_relative("/abs.txt")):
+        return fail("leading / accepted")
+    if(is_safe_relative("a\\b.txt")):
+        return fail("backslash accepted")
+    if(is_safe_relative("C:foo.txt")):
+        return fail("drive prefix accepted")
+    if(not is_safe_relative("dir/sub/file.txt")):
+        return fail("safe rel rejected")
+
+    if(is_win()):
+        if(not is_absolute("C:\\Windows\\System32")):
+            return fail("win drive abs rejected")
+        if(not is_absolute("C:/Users/test")):
+            return fail("win drive slash abs rejected")
+        if(not is_absolute("\\\\server\\share\\file.txt")):
+            return fail("UNC abs rejected")
+        if(is_safe_relative("file.txt:stream")):
+            return fail("NTFS ADS accepted")
+        if(is_safe_relative("CON.txt")):
+            return fail("reserved CON.txt accepted")
+        if(is_safe_relative("dir/NUL")):
+            return fail("reserved NUL accepted")
+        if(is_safe_relative("dir/trailing.")):
+            return fail("trailing dot accepted")
+        if(not (normalize("C:/a/b/../c//d.txt") == "C:\\a\\c\\d.txt")):
+            return fail("win normalize failed")
+        if(not (parent("C:\\a\\b.txt") == "C:\\a")):
+            return fail("win parent failed")
+        if(not (parent("C:\\file.txt") == "C:\\")):
+            return fail("win root parent failed")
+        if(not (file_name("\\\\server\\share\\dir\\f.txt") == "f.txt")):
+            return fail("UNC file_name failed")
+        if(not (extension("C:\\dir\\foo.bar.txt") == "txt")):
+            return fail("win ext failed")
+    else:
+        if(not is_absolute("/tmp/x")):
+            return fail("posix abs rejected")
+        if(not (normalize("/a/b/../c//d.txt") == "/a/c/d.txt")):
+            return fail("posix normalize failed")
+
+    // Confinement inside `root`
+    str base = join(root, "jail")
+    str outside = join(root, "secret.txt")
+    match(create_dir_all(base)):
+        case Result.Err(_):
+            return fail("jail mkdir failed")
+        case Result.Ok(_):
+            int _a = 0
+    str inside = join(base, "ok.txt")
+    match(write(inside, "inside")):
+        case Result.Err(_):
+            return fail("jail write failed")
+        case Result.Ok(_):
+            int _b = 0
+    match(write(outside, "secret")):
+        case Result.Err(_):
+            return fail("outside write failed")
+        case Result.Ok(_):
+            int _c = 0
+
+    match(resolve_confined(base, "ok.txt")):
+        case Result.Err(_):
+            return fail("valid confined path rejected")
+        case Result.Ok(_):
+            int _d = 0
+    match(resolve_confined(base, "../secret.txt")):
+        case Result.Ok(_):
+            return fail("traversal escaped confinement")
+        case Result.Err(_):
+            int _e = 0
+
+    // Symlink / reparse point check (if unprivileged symlink denied on Windows, must fail loudly!)
+    str link_p = join(base, "escape_link")
+    match(symlink(outside, link_p)):
+        case Result.Ok(_):
+            match(symlink_metadata(link_p)):
+                case Result.Ok(smd):
+                    if(not smd.is_symlink()):
+                        return fail("symlink_metadata did not report Symlink")
+                case Result.Err(_):
+                    return fail("symlink_metadata failed")
+            match(read_link(link_p)):
+                case Result.Ok(_):
+                    int _rl = 0
+                case Result.Err(_):
+                    return fail("read_link failed")
+            match(resolve_confined(base, "escape_link")):
+                case Result.Ok(_):
+                    return fail("symlink escaped resolve_confined")
+                case Result.Err(_):
+                    int _blocked = 0
+            // Safe removal of jail must NOT delete `outside`.
+            match(remove_dir_all(base)):
+                case Result.Err(_):
+                    return fail("remove_dir_all jail failed")
+                case Result.Ok(_):
+                    int _rm = 0
+            if(not exists(outside)):
+                return fail("remove_dir_all followed symlink and deleted outside target")
+            output("symlink_tests=passed")
+        case Result.Err(e):
+            if(is_win()):
+                match(e):
+                    case IoError.PermissionDenied:
+                        output("symlink_tests=skipped_no_privilege")
+                    default:
+                        return fail("unexpected Windows symlink error")
+            else:
+                return fail("symlink creation failed on Linux")
+    return 0
+
+fn int main():
+    str td = ""
+    match(temp_dir()):
+        case Result.Ok(p):
+            td = move p
+        case Result.Err(_):
+            return fail("temp_dir failed")
+    match(create_temp_dir(td, "artha_4a_")):
+        case Result.Err(_):
+            return fail("create_temp_dir failed")
+        case Result.Ok(root):
+            int rc = test_resources_and_std_streams(root)
+            if(rc == 0):
+                rc = test_fs_ops_and_errors(root)
+            if(rc == 0):
+                rc = test_buffered_io(root)
+            if(rc == 0):
+                rc = test_paths_and_confinement(root)
+            match(remove_dir_all(root)):
+                case Result.Err(e):
+                    output("FAIL: cleanup:", io_error_message(e))
+                    return 1
+                case Result.Ok(_):
+                    int _done = 0
+            if(rc != 0):
+                return rc
+            output("win_fs_io_acceptance PASSED")
+            return 0
+    return 1

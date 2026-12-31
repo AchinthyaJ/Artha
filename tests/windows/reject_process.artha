@@ -1,0 +1,8 @@
+// Must fail explicitly on Windows in Step 4A (process management deferred).
+import artha.process
+
+fn int main():
+    i32 p = current_pid()
+    if(p > 0):
+        return 0
+    return 1
