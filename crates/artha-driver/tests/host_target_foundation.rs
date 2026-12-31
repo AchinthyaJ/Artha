@@ -87,8 +87,34 @@ fn unrecognized_and_unimplemented_targets_fail_deterministically() {
     let src = dir.join("app.artha");
     std::fs::write(&src, "fn int main():\n    return 0\n").unwrap();
 
-    // Cross-compilation is rejected on Linux; macOS targets remain unimplemented.
-    for triple in ["x86_64-pc-windows-msvc", "x86_64-apple-darwin", "aarch64-apple-darwin"] {
+    // Cross-target --emit-obj works between implemented x86-64 targets (Linux <-> Windows),
+    // while cross-linking (emit_obj=false) is still rejected cleanly.
+    // macOS targets remain unimplemented for both emit_obj=false and emit_obj=true.
+    let win_obj = dir.join("cross_win.obj");
+    let mut tw = Timings::start();
+    compile_file_with_target(
+        &base_opts(src.clone(), win_obj.clone(), true),
+        Some("x86_64-pc-windows-msvc"),
+        SanitizeFlags::default(),
+        &mut tw,
+    )
+    .expect("Linux->Win64 COFF --emit-obj should succeed");
+    let win_bytes = std::fs::read(&win_obj).unwrap();
+    assert!(win_bytes.len() >= 20 && u16::from_le_bytes([win_bytes[0], win_bytes[1]]) == 0x8664);
+
+    let win_exe = dir.join("cross_win.exe");
+    let mut tw2 = Timings::start();
+    let win_err = compile_file_with_target(
+        &base_opts(src.clone(), win_exe.clone(), false),
+        Some("x86_64-pc-windows-msvc"),
+        SanitizeFlags::default(),
+        &mut tw2,
+    )
+    .unwrap_err();
+    assert!(win_err.contains("cross-compilation") && win_err.contains("x86_64-pc-windows-msvc"), "{win_err}");
+    assert!(!win_exe.exists());
+
+    for triple in ["x86_64-apple-darwin", "aarch64-apple-darwin"] {
         for emit_obj in [false, true] {
             let out = dir.join(format!("out_{emit_obj}.bin"));
             let mut t = Timings::start();
@@ -99,13 +125,8 @@ fn unrecognized_and_unimplemented_targets_fail_deterministically() {
                 &mut t,
             )
             .unwrap_err();
-            let expected = if triple == "x86_64-pc-windows-msvc" {
-                err.contains("cross-compilation")
-            } else {
-                err.contains("not yet supported") || err.contains("cross-compilation")
-            };
             assert!(
-                expected && err.contains(triple),
+                (err.contains("not yet supported") || err.contains("cross-compilation")) && err.contains(triple),
                 "unexpected error for {triple} (emit_obj={emit_obj}): {err}"
             );
             assert!(!out.exists(), "must not emit artifact for rejected target {triple}");

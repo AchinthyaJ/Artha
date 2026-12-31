@@ -313,6 +313,9 @@ pub fn Result[JoinHandle, ThreadError] spawn_raw(*const u8 fn_ptr, *mut u8 arg):
 
 // ---- Thread-safe MPMC Channel[T] (enforces Send-safe usage via queue) ----
 
+// SAFETY: All fields are synchronized by `mutex` (or atomic `refs` counter);
+// `ChannelI64` never exposes raw inner pointers without locking.
+#[unsafe_send]
 #[repr(C)]
 struct RawChanI64:
     u64 refs

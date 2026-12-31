@@ -35,11 +35,11 @@ fn *mut u8 counter_worker(*mut u8 arg):
     return 0 as *mut u8
 
 fn bool test_atomics_and_send():
-    if(is_send::[str]()):
-        output("FAIL str must NOT be Send")
+    if(is_send::[str]() or is_send::[Vec[str]]()):
+        output("FAIL str/Vec[str] must NOT be Send")
         return false
-    if(not is_send::[AtomicU64]() or not is_send::[ArcStr]()):
-        output("FAIL AtomicU64/ArcStr must be Send")
+    if(not is_send::[AtomicU64]() or not is_send::[ArcStr]() or not is_send::[ChannelI64]() or not is_send::[Mutex]() or not is_send::[RwLock]() or not is_send::[Condvar]()):
+        output("FAIL concurrency primitives must be Send")
         return false
 
     AtomicU64 a = AtomicU64.new(10u64)

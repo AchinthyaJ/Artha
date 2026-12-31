@@ -1,5 +1,7 @@
 // Real-world Acceptance App 4: Process supervisor with explicit argv, timeout
 // detection, stdout/stderr capture, and deterministic cleanup.
+// Self-spawns with --child-echo / --child-sleep so all 6 acceptance examples
+// run identically on BOTH Linux and native Windows without shell invocation.
 // Demonstrates: artha.process, artha.time, artha.string.
 
 import artha.core.option
@@ -8,8 +10,34 @@ import artha.string
 import artha.time
 
 fn int main():
+    i32 argc = args_count()
+    if(argc >= 2):
+        match(arg_at(1)):
+            case Option.Some(mode):
+                if(mode == "--child-echo" and argc >= 3):
+                    match(arg_at(2)):
+                        case Option.Some(msg):
+                            output(msg)
+                            return 0
+                        case Option.None:
+                            return 2
+                if(mode == "--child-sleep"):
+                    sleep_ms(10000u64)
+                    return 0
+            case Option.None:
+                return 2
+
+    str self_exe = ""
+    match(arg_at(0)):
+        case Option.Some(p):
+            self_exe = move p
+        case Option.None:
+            output("missing argv[0]")
+            return 1
+
     // 1. Run a normal command without shell interpretation.
-    Command c1 = Command.new("/bin/echo")
+    Command c1 = Command.new(self_exe)
+    c1.arg("--child-echo")
     c1.arg("supervisor-ok; $(never-executed)")
     c1.capture_stdout(true)
     match(c1.spawn()):
@@ -34,8 +62,8 @@ fn int main():
                     return 1
 
     // 2. Supervise a slow child with a short timeout and kill its process group.
-    Command c2 = Command.new("/bin/sleep")
-    c2.arg("10")
+    Command c2 = Command.new(self_exe)
+    c2.arg("--child-sleep")
     match(c2.spawn()):
         case Result.Err(e):
             output("sleep err:", process_error_message(e))

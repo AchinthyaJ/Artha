@@ -87,9 +87,11 @@ pub fn compile_file_with_target(
     target
         .ensure_codegen_supported()
         .map_err(|e| format!("error: {e}\n"))?;
-    target
-        .ensure_native_host(&host)
-        .map_err(|e| format!("error: {e}\n"))?;
+    if !opts.emit_obj {
+        target
+            .ensure_native_host(&host)
+            .map_err(|e| format!("error: {e}\n"))?;
+    }
     target
         .ensure_c_abi_supported()
         .map_err(|e| format!("error: {e}\n"))?;

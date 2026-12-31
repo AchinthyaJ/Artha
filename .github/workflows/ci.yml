@@ -54,11 +54,19 @@ jobs:
           ARTHA_LLVM_CONFIG: /usr/lib/llvm-23/bin/llvm-config
         run: cargo build --release --offline -p artha-cli
 
-      - name: Verify host/target rejection for cross-compile and unimplemented targets
+      - name: Verify cross-target emit-obj and unsupported-target rejection
         run: |
           ./target/release/arthac --version
           ./target/release/arthac --smoke-llvm
-          for triple in x86_64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin bogus-target; do
+          # Linux -> Win64 COFF --emit-obj succeeds and produces valid x86-64 COFF header (0x8664)
+          ./target/release/arthac tests/windows/hello_win.artha --target=x86_64-pc-windows-msvc --emit-obj -o /tmp/cross_win.obj
+          python3 -c 'import struct; b = open("/tmp/cross_win.obj","rb").read(); m = struct.unpack_from("<H", b, 0)[0]; assert m == 0x8664, f"bad COFF machine {m:#x}"; print(f"Linux->Win64 COFF --emit-obj ok ({len(b)} bytes)")'
+          # Cross-linking without --emit-obj must still fail loudly
+          if ./target/release/arthac tests/windows/hello_win.artha --target=x86_64-pc-windows-msvc -o /tmp/should_fail.exe; then
+            echo "ERROR: cross-linking to Windows unexpectedly succeeded on Linux" >&2
+            exit 1
+          fi
+          for triple in x86_64-apple-darwin aarch64-apple-darwin bogus-target; do
             if ./target/release/arthac tests/run/vertical_slice.artha --target="$triple" --emit-obj -o /tmp/should_fail.o; then
               echo "ERROR: target '$triple' unexpectedly succeeded on Linux host" >&2
               exit 1
@@ -439,6 +447,14 @@ jobs:
             if ($LASTEXITCODE -ne 0 -or $drOut -notmatch "hash_len=64") {
               throw "examples/diag_reporter.artha ($opt) failed: exit=$LASTEXITCODE out='$drOut'"
             }
+
+            .\target\release\arthac.exe examples\proc_supervisor.artha --opt=$opt --verify-ir -o "$outDir\proc_supervisor_$opt.exe"
+            if ($LASTEXITCODE -ne 0) { throw "examples/proc_supervisor.artha ($opt) failed to compile" }
+            $psOut = (& "$outDir\proc_supervisor_$opt.exe" 2>&1 | Out-String).Trim()
+            Write-Host "examples/proc_supervisor.artha ($opt): $psOut"
+            if ($LASTEXITCODE -ne 0 -or $psOut -notmatch "child1 status: ok=true code=0") {
+              throw "examples/proc_supervisor.artha ($opt) failed: exit=$LASTEXITCODE out='$psOut'"
+            }
           }
 
           # Deterministic loopback TLS 1.2/1.3 test (Windows ROOT trust store rejects self-signed,
@@ -509,10 +525,58 @@ jobs:
           if ($LASTEXITCODE -eq 0) { throw "--sanitize=thread unexpectedly succeeded on Windows" }
           if ($out3t -notmatch "only --sanitize=address") { throw "--sanitize=thread failed for the wrong reason: $out3t" }
 
+          # Cross-emit Windows -> Linux ELF64 object check
+          .\target\release\arthac.exe tests\run\vertical_slice.artha --target=x86_64-unknown-linux-gnu --emit-obj -o "$outDir\cross_linux.o"
+          if ($LASTEXITCODE -ne 0) { throw "Win64->Linux ELF64 --emit-obj failed" }
+          $eb = [System.IO.File]::ReadAllBytes("$outDir\cross_linux.o")
+          if ($eb[0] -ne 0x7F -or $eb[1] -ne 0x45 -or $eb[2] -ne 0x4C -or $eb[3] -ne 0x46 -or $eb[4] -ne 2) {
+            throw "Unexpected ELF64 magic from Win64->Linux --emit-obj"
+          }
+          Write-Host ("Win64->Linux ELF64 --emit-obj ok ({0} bytes)" -f $eb.Length)
+
           $out4 = (& .\target\release\arthac.exe tests\windows\hello_win.artha --target=aarch64-apple-darwin --emit-obj -o "$outDir\mac.o" 2>&1 | Out-String)
           Write-Host $out4
           if ($LASTEXITCODE -eq 0) { throw "aarch64-apple-darwin unexpectedly succeeded on Windows" }
           if ($out4 -notmatch "not yet supported") { throw "aarch64-apple-darwin failed for the wrong reason: $out4" }
+          $global:LASTEXITCODE = 0
+
+      - name: "Windows benchmarks (B1/B6/B9) & UBSan/TSan runtime inventory probe"
+        run: |
+          $outDir = "win out dir"
+          foreach ($b in @("b1_nbody_primes", "b6_datastructs", "b9_voxel_bench")) {
+            $src = "benchmarks\workloads\$b\main.artha"
+            $exe = "$outDir\$b.exe"
+            Write-Host "=== Windows bench: $b (o3 --no-cache --timings) ==="
+            $tlog = (& .\target\release\arthac.exe $src --opt=o3 --verify-ir --no-cache --timings -o $exe 2>&1 | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) { throw "bench $b failed to compile: $tlog" }
+            ($tlog -split "`n" | Where-Object { $_ -match "10_11_llvm_codegen|12_link|total|peak_rss_kib" }) | ForEach-Object { Write-Host $_ }
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $bout = (& $exe 2>&1 | Out-String).Trim()
+            $sw.Stop()
+            if ($LASTEXITCODE -ne 0) { throw "bench $b exited $LASTEXITCODE" }
+            Write-Host ("bench $b run_ms={0:F2} out={1}" -f $sw.Elapsed.TotalMilliseconds, $bout)
+          }
+
+          Write-Host "=== Windows LLVM 23.1.5 sanitizer runtime inventory ==="
+          $resDir = (& "$env:ARTHA_LLVM_PREFIX\bin\clang.exe" --print-resource-dir).Trim()
+          Get-ChildItem "$resDir\lib\windows" -Filter "clang_rt.*" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | Sort-Object | ForEach-Object { Write-Host "  $_" }
+          $ubSrc = Join-Path $outDir "ub_probe.c"
+          Set-Content -Path $ubSrc -Value "#include <limits.h>`r`nint main(void){ volatile int a = INT_MAX; return a + 1; }`r`n" -Encoding Ascii
+          $ubBuild = (& "$env:ARTHA_LLVM_PREFIX\bin\clang.exe" --target=x86_64-pc-windows-msvc -O1 -fsanitize=undefined $ubSrc -o "$outDir\ub_probe.exe" 2>&1 | Out-String)
+          Write-Host ("UBSan link exit=$LASTEXITCODE")
+          if ($LASTEXITCODE -eq 0) {
+            $ubRun = (& "$outDir\ub_probe.exe" 2>&1 | Out-String)
+            Write-Host ("UBSan run exit=$LASTEXITCODE out=$ubRun")
+          } else {
+            Write-Host ("UBSan link err: " + ($ubBuild.Substring(0, [Math]::Min(300, $ubBuild.Length))))
+          }
+          $tsSrc = Join-Path $outDir "ts_probe.c"
+          Set-Content -Path $tsSrc -Value "int main(void){ return 0; }`r`n" -Encoding Ascii
+          $tsBuild = (& "$env:ARTHA_LLVM_PREFIX\bin\clang.exe" --target=x86_64-pc-windows-msvc -O1 -fsanitize=thread $tsSrc -o "$outDir\ts_probe.exe" 2>&1 | Out-String)
+          Write-Host ("TSan link exit=$LASTEXITCODE")
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host ("TSan link err: " + ($tsBuild.Substring(0, [Math]::Min(300, $tsBuild.Length))))
+          }
           $global:LASTEXITCODE = 0
 
       - name: Run Windows-applicable Rust tests
