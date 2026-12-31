@@ -1,8 +1,8 @@
 # Cross-Platform Portability Architecture (`PORTABILITY.md`)
 
-> **Status:** Step 1 (`Host and Target Abstraction`) **`IMPLEMENTED`** and verified on Linux. Step 2 (`Native Windows x86-64 Minimal Compiler`) **`IMPLEMENTED & VERIFIED`** (`windows-latest` CI [run 52932217911](https://github.com/AchinthyaJ/Artha/actions/runs/52932217911)). Step 3 (`Microsoft x64 C ABI Interoperability`) **`IMPLEMENTED & VERIFIED`** on `windows-latest` CI ([run 52933560536](https://github.com/AchinthyaJ/Artha/actions/runs/52933560536), branch `portability/win64-step3`, not yet merged into `main`).
-> **Verified hosts & targets:** **`x86_64-unknown-linux-gnu`** (full pipeline + SysV ABI + sanitizers + stdlib) and **`x86_64-pc-windows-msvc`** (LLVM 23.1.5 `LLVM-C.lib`/`LLVM-C.dll`, full scalar and `#[repr(C)]` aggregate Microsoft x64 C ABI verified bidirectionally against `clang-cl` and MSVC `cl.exe`, `clang.exe` + `lld-link`/`link.exe`, PE/COFF `.obj`/`.exe`, hosted C-prelude I/O).
-> **Unsupported / Deferred:** Windows variadic user FFI, Windows sanitizers (`--sanitize` remains disabled; `clang_rt.asan_dynamic_runtime_thunk-x86_64.lib` exists in the LLVM archive but compiler/linker integration is unverified), Windows stdlib OS shims (`artha_sys_windows.c`, Step 4), cross-compilation from Linux, macOS (`x86_64-apple-darwin`, `aarch64-apple-darwin`).
+> **Status:** Step 1 (`Host and Target Abstraction`) **`IMPLEMENTED`**. Step 2 (`Native Windows x86-64 Minimal Compiler`) **`VERIFIED`** ([run 52932217911](https://github.com/AchinthyaJ/Artha/actions/runs/52932217911)). Step 3 (`Microsoft x64 C ABI Interoperability`) **`VERIFIED`** ([run 52934541605](https://github.com/AchinthyaJ/Artha/actions/runs/52934541605)). Step 4A (`Windows Native Resources, Filesystem, Path & Buffered I/O`) **`IMPLEMENTED & VERIFIED`** on `windows-latest` CI ([run 52937336480](https://github.com/AchinthyaJ/Artha/actions/runs/52937336480), branch `portability/win64-step4a`, not yet merged into `main`).
+> **Verified hosts & targets:** **`x86_64-unknown-linux-gnu`** (full pipeline + SysV ABI + sanitizers + full stdlib) and **`x86_64-pc-windows-msvc`** (LLVM 23.1.5, full scalar and `#[repr(C)]` aggregate Microsoft x64 C ABI, portable 16-byte `ArthaResource` handles, Win32 Unicode `*W` `artha_fs_windows.c`, `artha.fs`, `artha.path`, `artha.io`).
+> **Unsupported / Deferred:** Windows networking (`artha.net`), process management (`artha.process`), threading (`artha.thread`), OS time shims (`artha_sys_windows.c`), Windows variadic user FFI, Windows `--sanitize` (probe confirmed `clang_rt.asan_dynamic-x86_64.dll` exists and links, returned `0xC0000135` without DLL on `PATH`; compiler/driver integration not yet implemented), cross-compilation from Linux, macOS (`x86_64-apple-darwin`, `aarch64-apple-darwin`).
 > Cross-references: [ARCHITECTURE.md](ARCHITECTURE.md), [CODEGEN.md](CODEGEN.md), [ABI.md](ABI.md), [STDLIB.md](STDLIB.md), [TESTING.md](TESTING.md), [ROADMAP.md](ROADMAP.md), [DECISIONS.md](DECISIONS.md).
 
 ---
@@ -41,12 +41,12 @@
 - `artifacts()` -> `ArtifactConventions` (`obj_ext`, `exe_ext`, `static_lib_prefix`/`ext`, `shared_lib_prefix`/`ext`, `native_shim_suffix`).
 - `capabilities()` -> `TargetCapabilities` (`supports_codegen`, `supports_linking`, `supports_c_abi`, `supports_sanitizers`).
 
-### Capability Matrix (Step 3)
+### Capability Matrix (Step 4A)
 
-| Target Triple | Status | Object Format | Calling Conv | Codegen | Linking | Scalar C ABI | Aggregate C ABI | Sanitizers |
+| Target Triple | Status | Object Format | Calling Conv | Codegen & Link | C ABI (Scalar + Agg) | Resources / FS / Path / IO | Net / Proc / Thread | Sanitizers |
 |---|---|---|---|---|---|---|---|---|
-| `x86_64-unknown-linux-gnu` | **Verified** (Linux host) | ELF64 | SysV AMD64 | Yes | Yes | Yes | Yes | Yes |
-| `x86_64-pc-windows-msvc` | **Verified (Win64 C ABI)** (`windows-latest` CI run `52933560536`) | COFF (`0x8664`) | Win64 (`win64.rs`) | Yes (native host only) | Yes (native host only) | Yes | **Yes (`#[repr(C)]`)** | **No** |
+| `x86_64-unknown-linux-gnu` | **Verified** | ELF64 | SysV AMD64 | Yes | Yes | Yes (`artha_fs_linux.c`) | Yes (`artha_sys_linux.c`) | Yes |
+| `x86_64-pc-windows-msvc` | **Verified (Step 4A)** (`run 52937336480`) | COFF (`0x8664`) | Win64 (`win64.rs`) | Yes (native only) | Yes (`#[repr(C)]`) | **Yes (`artha_fs_windows.c`)** | **No (rejected)** | **No** |
 | `x86_64-apple-darwin` | Unsupported | Mach-O 64 | SysV AMD64 (Darwin) | No | No | No | No | No |
 | `aarch64-apple-darwin` | Unsupported | Mach-O 64 | AAPCS64 (Darwin) | No | No | No | No | No |
 | All other / near-miss triples | Rejected (`UnknownTarget`) | — | — | No | No | No | No | No |
@@ -168,6 +168,12 @@ Copy-Item "$env:ARTHA_LLVM_PREFIX\bin\LLVM-C.dll" "target\release\LLVM-C.dll" -F
 | `ARTHA_CACHE_DIR` | Override default `%LOCALAPPDATA%\artha\cache` directory |
 | `ARTHA_NO_CACHE` | Disable disk caching (`1`) |
 
-### Step 3 Status & Step 4 Plan
-- **Step 3 (COMPLETE & VERIFIED):** `win64.rs` implements full Microsoft x64 scalar and `#[repr(C)]` aggregate classification, `PassAbi::IndirectPtr` caller-owned aligned copy lowering, and `align(A)` attributes on `sret`/`IndirectPtr`/`byval`. Verified bidirectionally on `windows-latest` CI ([run 52933560536](https://github.com/AchinthyaJ/Artha/actions/runs/52933560536)) against both `clang-cl` (`dev` & `o3`) and MSVC `cl.exe` (`o3`). `TargetCapabilities::WINDOWS_X86_64_MINIMAL.supports_c_aggregate_abi` is now `true`. User-declared variadic FFI remains unsupported in the language, and Windows `--sanitize` remains `false`.
-- **Step 4 Plan (Next — Deferred until approved):** Revise `stdlib/native/artha_sys.h` to use an opaque handle ABI (avoiding `int32_t fd` truncation of 64-bit Windows `HANDLE`/`SOCKET`), split platform-specific code out of `artha_sys_linux.c`, implement `artha_sys_windows.c` (filesystem, env, process, threading, Winsock2, UTC/monotonic clock), add conditional `#[link]` attributes, and port `path.artha`, `time.artha`, and `collections.artha`.
+### Step 4A Status & Deferred Subsystems
+- **Step 4A (COMPLETE & VERIFIED):** Portable 16-byte tagged `ArthaResource` handle (`raw: uint64_t`, `kind: uint32_t`, `flags: uint32_t`; invalid sentinel `UINT64_MAX`, borrowed standard streams, reset-on-close). Native shims split into `artha_fs` (`artha_fs_linux.c` / `artha_fs_windows.c`, no `pthread`) and `artha_sys` (`artha_sys_linux.c` + `pthread`). Verified on `windows-latest` CI ([run 52937336480](https://github.com/AchinthyaJ/Artha/actions/runs/52937336480)) in `dev` and `o3`, including `win_fs_io_acceptance.artha` (`symlink_tests=passed`), `file_tool_win.artha`, and explicit rejection of `artha.net`, `artha.process`, and `artha.thread`.
+- **Windows permission & atomic replacement semantics:**
+  - `set_permissions` / `artha_fs_chmod` maps only Windows' coarse `FILE_ATTRIBUTE_READONLY` flag (`(mode & 0222) == 0`); POSIX `rwx`/owner/group bits do not exist.
+  - `atomic_write` / `artha_fs_rename` uses `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` for atomic same-volume replacement (cross-volume moves fail with `ARTHA_ERR_IO` rather than silently copying).
+  - `artha_res_from_posix_fd` returns `ARTHA_ERR_UNSUPPORTED` on Windows so CRT integer fds are never confused with Win32 `HANDLE`s.
+  - Long paths (`>= 240` UTF-16 code units) automatically gain `\\?\` / `\\?\UNC\` prefixes for native `*W` Win32 calls.
+- **Windows ASan probe (run `52937336480`):** LLVM `23.1.5` Windows archive ships `clang_rt.asan_dynamic-x86_64.lib`, `clang_rt.asan_dynamic-x86_64.dll`, and runtime thunks. Compiling/linking a C heap-overflow probe succeeded with `clang.exe --target=x86_64-pc-windows-msvc -fsanitize=address`, and execution exited with `-1073741515` (`0xC0000135`, `STATUS_DLL_NOT_FOUND`) because the ASan DLL directory was not on `PATH` / copied next to the executable. Artha `--sanitize` remains disabled on Windows (`supports_sanitizers = false`); **no Windows sanitizer coverage is claimed**.
+- **Step 4B+ (Deferred until approved):** Windows networking (`Winsock2`), process management (`CreateProcessW`), threading (`SRWLOCK`/`CONDITION_VARIABLE`), OS time shims, Windows ASan driver/DLL integration, and macOS backends.

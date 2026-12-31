@@ -1,7 +1,7 @@
 # Artha Standard Library Reference (`STDLIB_REFERENCE.md`)
 
-> **Status:** `IMPLEMENTED` on Linux `x86_64` (`x86_64-unknown-linux-gnu`).
-> Platform-dependent OS contracts are isolated behind `stdlib/native/artha_sys.h` (`stdlib/native/artha_sys_linux.c`) so macOS and Windows backends can implement the same ABI without altering public Artha APIs.
+> **Status:** `IMPLEMENTED` on Linux `x86_64` (`x86_64-unknown-linux-gnu`); **Step 4A** (`artha.sys.types`, `artha.sys.fs`, `artha.path`, `artha.fs`, `artha.io`) **`IMPLEMENTED & VERIFIED`** on native Windows `x86_64` (`x86_64-pc-windows-msvc`, CI [run 52937336480](https://github.com/AchinthyaJ/Artha/actions/runs/52937336480)).
+> Platform-dependent OS contracts are isolated behind `stdlib/native/artha_sys.h` with split shims: `artha_fs_{linux,windows}.c` (portable 16-byte `ArthaResource` handles, filesystem, directory iteration, buffered I/O) and `artha_sys_linux.c` (time, process, networking, threading).
 > **Zero mandatory runtime:** binaries only link native C shims and system libraries (`-lm`, `-lpthread`, `-lz`, `-lcrypto`, `-lssl`) when the corresponding module is imported.
 
 ## Module Index
@@ -17,14 +17,16 @@
 | `artha.time` | `stdlib/artha/time.artha` | `artha_sys` | `IMPLEMENTED` |
 | `artha.std.time` | `stdlib/artha/std/time.artha` | compat wrapper | `IMPLEMENTED` |
 | `artha.string` | `stdlib/artha/string.artha` | None | `IMPLEMENTED` |
-| `artha.path` | `stdlib/artha/path.artha` | `artha_sys` (for `canonicalize`/`resolve_confined`) | `IMPLEMENTED` |
+| `artha.path` | `stdlib/artha/path.artha` | `artha_fs` (for `canonicalize`/`resolve_confined`/OS separator) | `IMPLEMENTED` (Linux + Windows) |
 | `artha.collections` | `stdlib/artha/collections.artha` | `artha_sys` (hash seeding) | `IMPLEMENTED` |
-| `artha.io` | `stdlib/artha/io.artha` | `artha_sys` | `IMPLEMENTED` |
-| `artha.fs` | `stdlib/artha/fs.artha` | `artha_sys` | `IMPLEMENTED` |
-| `artha.process` | `stdlib/artha/process.artha` | `artha_sys` | `IMPLEMENTED` |
-| `artha.net` | `stdlib/artha/net.artha` | `artha_sys` | `IMPLEMENTED` |
-| `artha.tls` | `stdlib/artha/tls.artha` | `artha_tls`, `-lssl -lcrypto` | `IMPLEMENTED` |
-| `artha.thread` | `stdlib/artha/thread.artha` | `artha_sys`, `-lpthread` | `IMPLEMENTED` |
+| `artha.io` | `stdlib/artha/io.artha` | `artha_fs` | `IMPLEMENTED` (Linux + Windows) |
+| `artha.fs` | `stdlib/artha/fs.artha` | `artha_fs` | `IMPLEMENTED` (Linux + Windows) |
+| `artha.sys.types` | `stdlib/artha/sys/types.artha` | None (pure types/constants) | `IMPLEMENTED` (Linux + Windows) |
+| `artha.sys.fs` | `stdlib/artha/sys/fs.artha` | `artha_fs` (no `pthread`) | `IMPLEMENTED` (Linux + Windows) |
+| `artha.process` | `stdlib/artha/process.artha` | `artha_sys` | `IMPLEMENTED` (Linux only) |
+| `artha.net` | `stdlib/artha/net.artha` | `artha_sys` | `IMPLEMENTED` (Linux only) |
+| `artha.tls` | `stdlib/artha/tls.artha` | `artha_tls`, `-lssl -lcrypto` | `IMPLEMENTED` (Linux only) |
+| `artha.thread` | `stdlib/artha/thread.artha` | `artha_sys`, `-lpthread` | `IMPLEMENTED` (Linux only) |
 | `artha.json` | `stdlib/artha/json.artha` | None | `IMPLEMENTED` |
 | `artha.toml` | `stdlib/artha/toml.artha` | None | `IMPLEMENTED` |
 | `artha.regex` | `stdlib/artha/regex.artha` | None | `IMPLEMENTED` |
@@ -34,9 +36,9 @@
 
 ## Safety & Security Contracts
 
-1. **Ownership & MVS:** Every resource handle (`File`, `DirIter`, `BufReader`, `BufWriter`, `TcpListener`, `TcpStream`, `UdpSocket`, `TlsStream`, `Child`, `JoinHandle`, `Mutex`, `RwLock`, `Condvar`, `ThreadLocal`, `AtomicU64`, `ArcStr`, `ChannelI64`) releases its OS/heap resource deterministically in `drop`.
+1. **Ownership & MVS:** Every resource handle (`File`, `DirIter`, `BufReader`, `BufWriter`, `TcpListener`, `TcpStream`, `UdpSocket`, `TlsStream`, `Child`, `JoinHandle`, `Mutex`, `RwLock`, `Condvar`, `ThreadLocal`, `AtomicU64`, `ArcStr`, `ChannelI64`) releases its OS/heap resource deterministically in `drop`. `File`, `DirIter`, `BufReader`, and `BufWriter` wrap a 16-byte tagged `Resource` descriptor (`raw: u64`, `kind: u32`, `flags: u32`) so 64-bit Windows `HANDLE`s are never truncated, invalid state (`UINT64_MAX`) never collides with fd `0`, borrowed standard streams are never closed on drop, and `close` resets the handle to invalid to prevent double-close and use-after-close.
 2. **Thread safety (`is_send::[T]()`):** `str` uses single-threaded non-atomic refcounting and is explicitly **not** `Send` (`is_send::[str]() == false`, `is_send::[Vec[str]]() == false`). Cross-thread text uses `ArcStr` (atomic refcount).
-3. **Path confinement:** `artha.path.normalize` is strictly lexical and never a security boundary. Use `resolve_confined(base_dir, user_path)` for untrusted paths (performs OS `realpath` check against symlinks and traversal).
+3. **Path confinement:** `artha.path.normalize` is strictly lexical and never a security boundary. Use `resolve_confined(base_dir, user_path)` for untrusted paths (performs OS `realpath` / `GetFinalPathNameByHandleW` check against symlinks, Windows junctions/reparse points, traversal, drive prefixes, NTFS alternate data streams, trailing dots/spaces, and reserved DOS names `CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9`). `remove_dir_all` uses `symlink_metadata` and unlinks directory symlinks/junctions via `RemoveDirectoryW` without touching their target.
 4. **No shell injection:** `artha.process.Command` passes explicit `argv`/`envp` arrays directly to `execvp`/`execvpe` — never invokes `/bin/sh`.
 5. **Bounded parsing & decompression:**
    - `artha.json`: strict RFC 8259, UTF-8 validation, surrogate pairs, duplicate-key rejection, `max_depth = 64`, `max_bytes = 64 MiB`.
