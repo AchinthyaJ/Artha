@@ -299,35 +299,97 @@ fn compile_native_shims(
     Ok((native_objs, temp_native_objs, sys_libs, stats))
 }
 
+fn find_win_prefix(env_var: &str, header_rel: &str, default_subdirs: &[&str]) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os(env_var) {
+        if !p.is_empty() {
+            let pb = PathBuf::from(p);
+            if pb.join(header_rel).is_file() {
+                return Some(pb);
+            }
+        }
+    }
+    for vcpkg_var in ["VCPKG_INSTALLATION_ROOT", "VCPKG_ROOT"] {
+        if let Some(root) = std::env::var_os(vcpkg_var) {
+            if !root.is_empty() {
+                let r = PathBuf::from(root);
+                for triplet in ["x64-windows", "x64-windows-static", "x64-windows-static-md"] {
+                    let cand = r.join("installed").join(triplet);
+                    if cand.join(header_rel).is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
+    for base_var in ["ProgramFiles", "SystemDrive"] {
+        if let Some(base) = std::env::var_os(base_var) {
+            let b = PathBuf::from(base);
+            for sub in default_subdirs {
+                let cand = b.join(sub);
+                if cand.join(header_rel).is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_win_lib_name(prefix: &Path, candidates: &[&str]) -> Option<(&'static str, PathBuf)> {
+    for dir_rel in ["lib", "lib/VC/x64/MD", "lib/VC"] {
+        let dir = prefix.join(dir_rel);
+        for name in candidates {
+            if dir.join(format!("{name}.lib")).is_file() {
+                let leaked: &'static str = match *name {
+                    "zlib" => "zlib",
+                    "zlibstatic" => "zlibstatic",
+                    "z" => "z",
+                    "zs" => "zs",
+                    "libssl" => "libssl",
+                    "ssl" => "ssl",
+                    "libcrypto" => "libcrypto",
+                    "crypto" => "crypto",
+                    _ => continue,
+                };
+                return Some((leaked, dir));
+            }
+        }
+    }
+    None
+}
+
 fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
-    // Allow `artha_fs` (Step 4A), `artha_proc` (Step 4B/4B.1), `artha_net` (Step 4C: Winsock2),
-    // and `artha_sys` (Step 4D: Win32 threading/sync/atomics).
-    // Link `ws2_32` ONLY when `artha_net` is used; `shell32` ONLY for `artha_proc`.
-    // Continue rejecting TLS (`artha_tls`/`ssl`/`crypto`) and compression (`artha_compress`/`z`)
-    // until Step 4E.
+    // Allow all implemented Windows native shims:
+    //   `artha_fs` (4A), `artha_proc` (4B/4B.1), `artha_net` (4C),
+    //   `artha_sys` (4D), `artha_compress` / `artha_crypto` / `artha_tls` (4E).
+    // System libs (`ws2_32`, `shell32`, `crypt32`, `zlib`, `openssl`) are linked
+    // strictly on demand when the corresponding module is imported.
     let mut need_shell32 = false;
     let mut need_ws2_32 = false;
+    let mut need_zlib = false;
+    let mut need_ssl = false;
+    let mut need_crypto = false;
+
     for lib in req.link_libs {
         match lib {
             LinkLib::Native(name) => {
-                if name == "artha_tls" {
-                    return Err(format!(
-                        "error: Windows TLS shim 'artha_tls_windows.c' is not yet implemented \
-                         (target '{}'); TLS portability remains deferred past Step 4D\n",
-                        req.target.triple
-                    ));
-                }
-                if name != "artha_fs" && name != "artha_proc" && name != "artha_net" && name != "artha_sys" {
-                    return Err(format!(
-                        "error: native shim '{name}' is not supported on target '{}' in Step 4D\n",
-                        req.target.triple
-                    ));
-                }
-                if name == "artha_proc" {
-                    need_shell32 = true;
-                }
-                if name == "artha_net" {
-                    need_ws2_32 = true;
+                match name.as_str() {
+                    "artha_fs" | "artha_sys" => {}
+                    "artha_proc" => need_shell32 = true,
+                    "artha_net" => need_ws2_32 = true,
+                    "artha_compress" => need_zlib = true,
+                    "artha_crypto" => need_crypto = true,
+                    "artha_tls" => {
+                        need_ssl = true;
+                        need_crypto = true;
+                        need_ws2_32 = true;
+                    }
+                    _ => {
+                        return Err(format!(
+                            "error: native shim '{name}' is not supported on target '{}'\n",
+                            req.target.triple
+                        ));
+                    }
                 }
                 if resolve_native_shim(req.stdlib_roots, req.target, name).is_none() {
                     return Err(format!(
@@ -336,28 +398,94 @@ fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
                     ));
                 }
             }
-            LinkLib::System(name) => {
-                if name == "ssl" || name == "crypto" {
+            LinkLib::System(name) => match name.as_str() {
+                // `m` lives in UCRT; `pthread` semantics live in Win32 kernel32 via artha_sys_windows.c.
+                "m" | "pthread" => {}
+                "z" => need_zlib = true,
+                "ssl" => {
+                    need_ssl = true;
+                    need_crypto = true;
+                }
+                "crypto" => need_crypto = true,
+                _ => {
                     return Err(format!(
-                        "error: TLS library '{name}' is not supported on target '{}' \
-                         (Windows TLS/crypto support is deferred to Step 4E)\n",
+                        "error: system library linking ('{name}') is not yet supported on target '{}'\n",
                         req.target.triple
                     ));
                 }
-                // `m` lives in UCRT and `pthread` semantics live in Win32 `kernel32` (via artha_sys_windows.c).
-                if name != "m" && name != "pthread" {
-                    return Err(format!(
-                        "error: system library linking ('{name}') is not yet supported on target '{}' \
-                         (deferred past Step 4D)\n",
-                        req.target.triple
-                    ));
-                }
-            }
+            },
         }
     }
 
     let clang = find_clang_binary(req.target);
-    let cflags = native_shim_cflags(req.target, req.sanitize)?;
+    let mut cflags = native_shim_cflags(req.target, req.sanitize)?;
+    let mut extra_lib_dirs: Vec<PathBuf> = Vec::new();
+    let mut extra_libs: Vec<&'static str> = Vec::new();
+
+    if need_zlib {
+        let Some(zp) = find_win_prefix("ARTHA_ZLIB_PREFIX", "include/zlib.h", &["zlib"]) else {
+            return Err(format!(
+                "error: zlib headers/library not found for target '{}'. \
+                 Install zlib (e.g. `vcpkg install zlib:x64-windows`) or set ARTHA_ZLIB_PREFIX.\n",
+                req.target.triple
+            ));
+        };
+        let Some((zlib_name, zlib_dir)) = find_win_lib_name(&zp, &["zlib", "zlibstatic", "z", "zs"]) else {
+            return Err(format!(
+                "error: zlib import/static library not found under '{}' (expected zlib.lib/zlibstatic.lib/z.lib/zs.lib).\n",
+                zp.display()
+            ));
+        };
+        cflags.push(format!("-I{}", zp.join("include").display()));
+        if !extra_lib_dirs.contains(&zlib_dir) {
+            extra_lib_dirs.push(zlib_dir);
+        }
+        extra_libs.push(zlib_name);
+    }
+
+    if need_crypto || need_ssl {
+        let Some(op) = find_win_prefix(
+            "ARTHA_OPENSSL_PREFIX",
+            "include/openssl/ssl.h",
+            &["OpenSSL-Win64", "OpenSSL"],
+        ) else {
+            return Err(format!(
+                "error: OpenSSL headers/libraries not found for target '{}'. \
+                 Install OpenSSL (e.g. `vcpkg install openssl:x64-windows`) or set ARTHA_OPENSSL_PREFIX.\n",
+                req.target.triple
+            ));
+        };
+        cflags.push(format!("-I{}", op.join("include").display()));
+        if need_ssl {
+            let Some((ssl_name, ssl_dir)) = find_win_lib_name(&op, &["libssl", "ssl"]) else {
+                return Err(format!(
+                    "error: OpenSSL libssl not found under '{}' (expected libssl.lib/ssl.lib).\n",
+                    op.display()
+                ));
+            };
+            if !extra_lib_dirs.contains(&ssl_dir) {
+                extra_lib_dirs.push(ssl_dir);
+            }
+            extra_libs.push(ssl_name);
+        }
+        if need_crypto {
+            let Some((cr_name, cr_dir)) = find_win_lib_name(&op, &["libcrypto", "crypto"]) else {
+                return Err(format!(
+                    "error: OpenSSL libcrypto not found under '{}' (expected libcrypto.lib/crypto.lib).\n",
+                    op.display()
+                ));
+            };
+            if !extra_lib_dirs.contains(&cr_dir) {
+                extra_lib_dirs.push(cr_dir);
+            }
+            extra_libs.push(cr_name);
+        }
+        extra_libs.push("crypt32");
+        extra_libs.push("advapi32");
+        extra_libs.push("user32");
+        need_ws2_32 = true;
+    }
+
     let (native_objs, temp_native_objs, _sys_libs, stats) =
         compile_native_shims(req, &clang, &cflags, None)?;
 
@@ -376,6 +504,12 @@ fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
         }
         for obj in &native_objs {
             cmd.arg(obj);
+        }
+        for dir in &extra_lib_dirs {
+            cmd.arg(format!("-L{}", dir.display()));
+        }
+        for lib in &extra_libs {
+            cmd.arg(format!("-l{lib}"));
         }
         if need_shell32 {
             cmd.arg("-lshell32");

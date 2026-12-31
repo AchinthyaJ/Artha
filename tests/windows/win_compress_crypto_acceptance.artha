@@ -1,0 +1,222 @@
+// Native Windows & Linux compression (zlib) and cryptography (OpenSSL libcrypto) acceptance suite (Step 4E).
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.bytes
+import artha.fs
+import artha.path
+import artha.compress
+import artha.crypto
+
+fn bool test_compress():
+    str payload = "Artha cross-platform compression payload! Repeated repeated repeated repeated repeated 1234567890."
+    Slice[u8] src = payload.as_slice()
+
+    // CRC-32 sanity (non-zero & deterministic)
+    u32 c1 = crc32(src)
+    u32 c2 = crc32(src)
+    if(c1 == 0u32 or c1 != c2):
+        output("FAIL crc32")
+        return false
+
+    // Round trip raw DEFLATE, zlib, and gzip
+    i32[3] fmts = [FORMAT_DEFLATE, FORMAT_ZLIB, FORMAT_GZIP]
+    i32 fi = 0
+    while(fi < 3):
+        i32 fmt = fmts[fi]
+        match(compress(src, fmt, LEVEL_DEFAULT)):
+            case Result.Err(e):
+                output("FAIL compress fmt=", fmt, compress_error_message(e))
+                return false
+            case Result.Ok(comp):
+                match(decompress_bounded(comp.as_slice(), fmt, 4096usize)):
+                    case Result.Err(e):
+                        output("FAIL decompress fmt=", fmt, compress_error_message(e))
+                        return false
+                    case Result.Ok(dec):
+                        if(not eq_bytes(dec.as_slice(), src)):
+                            output("FAIL roundtrip mismatch fmt=", fmt)
+                            return false
+                // Bomb / output limit check
+                match(decompress_bounded(comp.as_slice(), fmt, 16usize)):
+                    case Result.Ok(_):
+                        output("FAIL decompression limit not enforced fmt=", fmt)
+                        return false
+                    case Result.Err(e):
+                        match(e):
+                            case CompressError.OutputLimitExceeded:
+                                i32 _ok = 0
+                            case _:
+                                output("FAIL wrong limit error fmt=", fmt, compress_error_message(e))
+                                return false
+        fi += 1
+
+    // Safe ZIP archive + zip-slip rejection
+    str base_tmp = ""
+    match(temp_dir()):
+        case Result.Err(_):
+            return false
+        case Result.Ok(t):
+            base_tmp = move t
+    match(create_temp_dir(base_tmp, "artha_winzip_")):
+        case Result.Err(_):
+            return false
+        case Result.Ok(dir):
+            ZipWriter zw = ZipWriter.new()
+            match(zw.add_file("sub/hello.txt", src, LEVEL_DEFAULT)):
+                case Result.Err(_):
+                    remove_dir_all(dir)
+                    return false
+                case Result.Ok(_):
+                    i32 _ok = 0
+            match(zw.add_file("../escape.txt", src, LEVEL_DEFAULT)):
+                case Result.Ok(_):
+                    output("FAIL zip traversal allowed")
+                    remove_dir_all(dir)
+                    return false
+                case Result.Err(_):
+                    i32 _ok = 0
+            Vec[u8] arc = zw.finish()
+            str out_dir = join(dir, "out")
+            match(zip_extract_safe(arc.as_slice(), out_dir, 65536usize)):
+                case Result.Err(e):
+                    output("FAIL zip_extract_safe", compress_error_message(e))
+                    remove_dir_all(dir)
+                    return false
+                case Result.Ok(count):
+                    if(count != 1usize or not exists(join(out_dir, "sub/hello.txt"))):
+                        output("FAIL zip extracted missing")
+                        remove_dir_all(dir)
+                        return false
+            remove_dir_all(dir)
+    return true
+
+fn bool test_crypto():
+    // CSPRNG + constant-time eq + zeroize
+    Vec[u8] key = Vec::[u8].new()
+    Vec[u8] nonce = Vec::[u8].new()
+    match(random_bytes(32usize)):
+        case Result.Err(e):
+            output("FAIL random_bytes key", crypto_error_message(e))
+            return false
+        case Result.Ok(k):
+            key = move k
+    match(random_bytes(12usize)):
+        case Result.Err(_):
+            return false
+        case Result.Ok(n):
+            nonce = move n
+    if(not constant_time_eq(key.as_slice(), key.as_slice())):
+        output("FAIL ct_eq self")
+        return false
+
+    // SHA-256 known NIST vector for "abc"
+    str abc = "abc"
+    str exp_sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    match(sha256(abc.as_slice())):
+        case Result.Err(_):
+            output("FAIL sha256")
+            return false
+        case Result.Ok(d):
+            if(not (to_hex(d.as_slice()) == exp_sha256)):
+                output("FAIL sha256 vector mismatch")
+                return false
+
+    match(sha512(abc.as_slice())):
+        case Result.Err(_):
+            output("FAIL sha512")
+            return false
+        case Result.Ok(d512):
+            if(d512.as_slice().length != 64usize):
+                return false
+
+    // HMAC-SHA256
+    match(hmac_sha256(key.as_slice(), abc.as_slice())):
+        case Result.Err(_):
+            output("FAIL hmac_sha256")
+            return false
+        case Result.Ok(mac):
+            if(mac.as_slice().length != 32usize):
+                return false
+
+    // AES-256-GCM seal/open + tamper rejection
+    str aad = "header-aad"
+    str pt = "secret-artha-aead-payload"
+    match(aead_encrypt(key.as_slice(), nonce.as_slice(), aad.as_slice(), pt.as_slice())):
+        case Result.Err(e):
+            output("FAIL aead_encrypt", crypto_error_message(e))
+            return false
+        case Result.Ok(ct_in):
+            Vec[u8] ct = move ct_in
+            match(aead_decrypt(key.as_slice(), nonce.as_slice(), aad.as_slice(), ct.as_slice())):
+                case Result.Err(e):
+                    output("FAIL aead_decrypt", crypto_error_message(e))
+                    return false
+                case Result.Ok(dec):
+                    if(not eq_bytes(dec.as_slice(), pt.as_slice())):
+                        output("FAIL aead plaintext mismatch")
+                        return false
+            // Flip 1 byte -> auth tag MUST fail
+            unsafe:
+                *ct.ptr = (*ct.ptr) ^ 1u8
+            match(aead_decrypt(key.as_slice(), nonce.as_slice(), aad.as_slice(), ct.as_slice())):
+                case Result.Ok(_):
+                    output("FAIL aead tamper accepted")
+                    return false
+                case Result.Err(e):
+                    match(e):
+                        case CryptoError.AuthenticationFailed:
+                            i32 _ok = 0
+                        case _:
+                            output("FAIL aead wrong err", crypto_error_message(e))
+                            return false
+
+    // PBKDF2-HMAC-SHA256
+    str salt = "artha-salt-01"
+    match(pbkdf2_sha256(pt.as_slice(), salt.as_slice(), 1000u32, 32usize)):
+        case Result.Err(_):
+            output("FAIL pbkdf2")
+            return false
+        case Result.Ok(dk):
+            if(dk.as_slice().length != 32usize):
+                return false
+
+    // Ed25519 keygen / sign / verify / tamper rejection
+    match(Ed25519Keypair.generate()):
+        case Result.Err(e):
+            output("FAIL ed25519 keygen", crypto_error_message(e))
+            return false
+        case Result.Ok(kp):
+            match(kp.sign(pt.as_slice())):
+                case Result.Err(e):
+                    output("FAIL ed25519 sign", crypto_error_message(e))
+                    return false
+                case Result.Ok(sig):
+                    u8[32] pk = kp.public
+                    if(not ed25519_verify(pk.as_slice(), pt.as_slice(), sig.as_slice())):
+                        output("FAIL ed25519 verify valid sig")
+                        return false
+                    str tampered = "secret-artha-aead-payloae"
+                    if(ed25519_verify(pk.as_slice(), tampered.as_slice(), sig.as_slice())):
+                        output("FAIL ed25519 accepted tampered message")
+                        return false
+
+    MutSlice[u8] km = key.as_mut_slice()
+    zeroize(km)
+    Slice[u8] ks = key.as_slice()
+    usize zi = 0usize
+    while(zi < 32usize):
+        if(ks[zi] != 0u8):
+            output("FAIL zeroize")
+            return false
+        zi += 1usize
+    return true
+
+fn int main():
+    if(not test_compress()):
+        return 1
+    if(not test_crypto()):
+        return 2
+    output("win_compress_crypto_acceptance PASSED")
+    return 0

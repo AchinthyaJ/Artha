@@ -1,14 +1,17 @@
 // Secure TLS 1.2/1.3 client connections backed by OpenSSL libssl.
-// Defaults enforce TLS >= 1.2, system CA trust store, SNI, and hostname verification.
+// Defaults enforce TLS >= 1.2, system CA trust store (Windows ROOT store on Win32),
+// SNI, and hostname verification. Uses full 64-bit ArthaResource socket handles.
 
 import artha.core.option
+import artha.sys.types
 import artha.net
 
 #[link(native = "artha_tls")]
 #[link(name = "ssl")]
 #[link(name = "crypto")]
 extern "C":
-    fn *mut u8 artha_tls_connect_fd(i32 fd, *const u8 hostname, usize host_len, i32 verify_peer, *mut i32 out_err)
+    fn *mut u8 artha_tls_connect_res(*const Resource sock, *const u8 hostname, usize host_len, i32 verify_peer, *mut i32 out_err)
+    fn *mut u8 artha_tls_connect_res_with_ca(*const Resource sock, *const u8 hostname, usize host_len, *const u8 ca_pem, usize ca_len, *mut i32 out_err)
     fn i64 artha_tls_write(*mut u8 handle, *const u8 buf, usize len, *mut i32 out_err)
     fn i64 artha_tls_read(*mut u8 handle, *mut u8 buf, usize len, *mut i32 out_err)
     fn artha_tls_free(*mut u8 handle)
@@ -37,13 +40,31 @@ pub struct TlsStream:
             case Result.Err(_):
                 return Result::[Self, TlsError].Err(TlsError.HandshakeFailed)
             case Result.Ok(tcp):
+                Resource h = tcp.handle
                 Slice[u8] hs = host.as_slice()
                 i32 err = 0
                 unsafe:
-                    *mut u8 h = artha_tls_connect_fd(tcp.fd, hs.as_ptr(), hs.length, 1, addr_of_mut(err))
-                    if(h.is_null()):
+                    *mut u8 tls_h = artha_tls_connect_res(addr_of(h), hs.as_ptr(), hs.length, 1, addr_of_mut(err))
+                    if(tls_h.is_null()):
                         return Result::[Self, TlsError].Err(TlsError.HandshakeFailed)
-                    return Result::[Self, TlsError].Ok(TlsStream(handle: h, tcp: move tcp))
+                    return Result::[Self, TlsError].Ok(TlsStream(handle: tls_h, tcp: move tcp))
+
+    // Connect verifying against an explicit PEM CA bundle (e.g. pinned internal CA).
+    pub fn Result[Self, TlsError] connect_with_ca(str addr, u16 port, str sni_host, i32 timeout_ms, Slice[u8] ca_pem):
+        if(ca_pem.length == 0usize):
+            return Result::[Self, TlsError].Err(TlsError.InvalidArgument)
+        match(TcpStream.connect_timeout(addr, port, timeout_ms)):
+            case Result.Err(_):
+                return Result::[Self, TlsError].Err(TlsError.HandshakeFailed)
+            case Result.Ok(tcp):
+                Resource h = tcp.handle
+                Slice[u8] hs = sni_host.as_slice()
+                i32 err = 0
+                unsafe:
+                    *mut u8 tls_h = artha_tls_connect_res_with_ca(addr_of(h), hs.as_ptr(), hs.length, ca_pem.as_ptr(), ca_pem.length, addr_of_mut(err))
+                    if(tls_h.is_null()):
+                        return Result::[Self, TlsError].Err(TlsError.HandshakeFailed)
+                    return Result::[Self, TlsError].Ok(TlsStream(handle: tls_h, tcp: move tcp))
 
     pub fn Result[usize, TlsError] write_all(self, Slice[u8] data):
         usize sent = 0usize

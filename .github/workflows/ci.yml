@@ -80,7 +80,7 @@ jobs:
           done
 
   windows-x86_64:
-    name: "Windows x86-64 (Step 4D: Win32 Threads)"
+    name: "Windows x86-64 (Step 4E: Compress/Crypto/TLS + ASan Probe)"
     runs-on: windows-latest
     defaults:
       run:
@@ -234,21 +234,23 @@ jobs:
             Write-Host "NOTE: vswhere.exe not found; MSVC cl.exe check skipped."
           }
 
-          # Probe actual Windows AddressSanitizer compile/link/detect capability (do not claim coverage unless proven).
+          # Probe actual Windows AddressSanitizer compile/link/detect capability WITH runtime DLL colocated.
           Write-Host "=== Windows ASan runtime & capability probe ==="
-          $asanLibs = Get-ChildItem "$env:ARTHA_LLVM_PREFIX\lib\clang" -Recurse -Include "*asan*x86_64*.lib","*asan*.dll" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
-          Write-Host ("ASan runtime files: " + ($(if ($asanLibs) { $asanLibs -join ", " } else { "none" })))
+          $asanDll = Get-ChildItem "$env:ARTHA_LLVM_PREFIX\lib\clang" -Recurse -Filter "clang_rt.asan_dynamic-x86_64.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+          Write-Host ("ASan DLL: " + ($(if ($asanDll) { $asanDll.FullName } else { "none" })))
           $asanSrc = Join-Path $outDir "asan_probe.c"
           $asanExe = Join-Path $outDir "asan_probe.exe"
           $asanCode = "#include <stdlib.h>`r`nint main(void) { char *p = (char *)malloc(8); p[16] = 'X'; free(p); return 0; }`r`n"
           Set-Content -Path $asanSrc -Value $asanCode -Encoding Ascii
           $asanBuild = (& "$env:ARTHA_LLVM_PREFIX\bin\clang.exe" --target=x86_64-pc-windows-msvc -O1 -g -fsanitize=address $asanSrc -o $asanExe 2>&1 | Out-String)
           if ($LASTEXITCODE -eq 0 -and (Test-Path $asanExe)) {
+            if ($asanDll) { Copy-Item $asanDll.FullName (Join-Path $outDir $asanDll.Name) -Force }
             $asanRun = (& $asanExe 2>&1 | Out-String)
             $asanRc = $LASTEXITCODE
             Write-Host ("ASan probe exe exit=$asanRc")
             if ($asanRun -match "AddressSanitizer") {
-              Write-Host "ASan probe RESULT: C heap-buffer-overflow DETECTED (Artha --sanitize remains disabled pending compiler/driver integration)"
+              Write-Host "ASan probe RESULT: C heap-buffer-overflow DETECTED WITH DLL"
+              Write-Host ($asanRun.Substring(0, [Math]::Min(600, $asanRun.Length)))
             } else {
               Write-Host "ASan probe RESULT: linked/ran but no AddressSanitizer report observed: $asanRun"
             }
@@ -362,14 +364,100 @@ jobs:
           }
           $global:LASTEXITCODE = 0
 
+      - name: "Windows Step 4E: Discover/install zlib & OpenSSL and test compress, crypto, TLS, diag_reporter & zip_util"
+        run: |
+          $outDir = "win out dir"
+          $vcpkg = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } elseif (Test-Path "C:\vcpkg") { "C:\vcpkg" } else { "" }
+          Write-Host "vcpkg root: $vcpkg"
+
+          # 1. Discover preinstalled MSVC-ABI OpenSSL (avoid MinGW/Strawberry Perl)
+          $sslPrefix = ""
+          foreach ($cand in @("$env:ProgramFiles\OpenSSL", "$env:ProgramFiles\OpenSSL-Win64", "C:\OpenSSL-Win64")) {
+            if ((Test-Path "$cand\include\openssl\ssl.h") -and ((Test-Path "$cand\lib\libssl.lib") -or (Test-Path "$cand\lib\VC\x64\MD\libssl.lib"))) {
+              $sslPrefix = $cand
+              break
+            }
+          }
+          if (-not $sslPrefix) {
+            if (-not $vcpkg) { throw "No MSVC OpenSSL or vcpkg found" }
+            & "$vcpkg\vcpkg.exe" install openssl:x64-windows
+            if ($LASTEXITCODE -ne 0) { throw "vcpkg openssl install failed" }
+            $sslPrefix = "$vcpkg\installed\x64-windows"
+          }
+          Write-Host "Using OpenSSL prefix: $sslPrefix"
+          $env:ARTHA_OPENSSL_PREFIX = $sslPrefix
+          Add-Content -Path $env:GITHUB_ENV -Value "ARTHA_OPENSSL_PREFIX=$sslPrefix"
+          if (Test-Path "$sslPrefix\bin") {
+            Add-Content -Path $env:GITHUB_PATH -Value "$sslPrefix\bin"
+            $env:PATH = "$sslPrefix\bin;$env:PATH"
+            if (Test-Path "$sslPrefix\bin\openssl.exe") { & "$sslPrefix\bin\openssl.exe" version }
+          }
+
+          # 2. Install zlib via vcpkg (fast ~15s) if not already present
+          $zlibPrefix = ""
+          if ($vcpkg -and (Test-Path "$vcpkg\installed\x64-windows\include\zlib.h")) {
+            $zlibPrefix = "$vcpkg\installed\x64-windows"
+          } else {
+            if (-not $vcpkg) { throw "vcpkg not found for zlib installation" }
+            & "$vcpkg\vcpkg.exe" install zlib:x64-windows
+            if ($LASTEXITCODE -ne 0) { throw "vcpkg zlib install failed" }
+            $zlibPrefix = "$vcpkg\installed\x64-windows"
+          }
+          Write-Host "Using zlib prefix: $zlibPrefix"
+          Select-String -Path "$zlibPrefix\include\zlib.h" -Pattern '#define ZLIB_VERSION' | Select-Object -First 1 | ForEach-Object { Write-Host $_.Line }
+          $env:ARTHA_ZLIB_PREFIX = $zlibPrefix
+          Add-Content -Path $env:GITHUB_ENV -Value "ARTHA_ZLIB_PREFIX=$zlibPrefix"
+          if (Test-Path "$zlibPrefix\bin") {
+            Add-Content -Path $env:GITHUB_PATH -Value "$zlibPrefix\bin"
+            $env:PATH = "$zlibPrefix\bin;$env:PATH"
+          }
+
+          foreach ($opt in @("dev", "o3")) {
+            .\target\release\arthac.exe tests\windows\win_compress_crypto_acceptance.artha --opt=$opt --verify-ir -o "$outDir\win_cc_$opt.exe"
+            if ($LASTEXITCODE -ne 0) { throw "win_compress_crypto_acceptance ($opt) failed to compile" }
+            $ccOut = (& "$outDir\win_cc_$opt.exe" 2>&1 | Out-String).Trim()
+            Write-Host "win_compress_crypto_acceptance ($opt): $ccOut"
+            if ($LASTEXITCODE -ne 0 -or $ccOut -notmatch "win_compress_crypto_acceptance PASSED") {
+              throw "win_compress_crypto_acceptance ($opt) failed: exit=$LASTEXITCODE out='$ccOut'"
+            }
+
+            .\target\release\arthac.exe examples\zip_util.artha --opt=$opt --verify-ir -o "$outDir\zip_util_$opt.exe"
+            if ($LASTEXITCODE -ne 0) { throw "examples/zip_util.artha ($opt) failed to compile" }
+            $zuOut = (& "$outDir\zip_util_$opt.exe" 2>&1 | Out-String).Trim()
+            Write-Host "examples/zip_util.artha ($opt): $zuOut"
+            if ($LASTEXITCODE -ne 0 -or $zuOut -notmatch "extracted=1 traversal_blocked=true exists=true") {
+              throw "examples/zip_util.artha ($opt) failed: exit=$LASTEXITCODE out='$zuOut'"
+            }
+
+            .\target\release\arthac.exe examples\diag_reporter.artha --opt=$opt --verify-ir -o "$outDir\diag_reporter_$opt.exe"
+            if ($LASTEXITCODE -ne 0) { throw "examples/diag_reporter.artha ($opt) failed to compile" }
+            $drOut = (& "$outDir\diag_reporter_$opt.exe" 2>&1 | Out-String).Trim()
+            Write-Host "examples/diag_reporter.artha ($opt): $drOut"
+            if ($LASTEXITCODE -ne 0 -or $drOut -notmatch "hash_len=64") {
+              throw "examples/diag_reporter.artha ($opt) failed: exit=$LASTEXITCODE out='$drOut'"
+            }
+          }
+
+          # Deterministic loopback TLS 1.2/1.3 test (Windows ROOT trust store rejects self-signed,
+          # wrong hostname rejected, pinned CA echoes encrypted payload over 64-bit SOCKET BIO).
+          $sslLibDir = if (Test-Path "$sslPrefix\lib\libssl.lib") { "$sslPrefix\lib" } else { "$sslPrefix\lib\VC\x64\MD" }
+          & "$env:ARTHA_LLVM_PREFIX\bin\clang.exe" --target=x86_64-pc-windows-msvc -O2 -Wall -Wextra -Istdlib\native "-I$sslPrefix\include" tests\windows\tls_loopback_test.c stdlib\native\artha_tls.c stdlib\native\artha_net_windows.c "-L$sslLibDir" -llibssl -llibcrypto -lcrypt32 -lws2_32 -ladvapi32 -luser32 -o "$outDir\tls_loopback.exe"
+          if ($LASTEXITCODE -ne 0) { throw "tls_loopback_test compile failed" }
+          $tlOut = (& "$outDir\tls_loopback.exe" 2>&1 | Out-String).Trim()
+          Write-Host "tls_loopback_test: $tlOut"
+          if ($LASTEXITCODE -ne 0 -or $tlOut -notmatch "tls_loopback_test PASSED") {
+            throw "tls_loopback_test failed: exit=$LASTEXITCODE out='$tlOut'"
+          }
+
+          # Verify Artha `artha.tls` compiles and links cleanly on Windows (`reject_sys.artha` imports artha.tls)
+          .\target\release\arthac.exe tests\windows\reject_sys.artha --opt=o3 --verify-ir -o "$outDir\artha_tls_link.exe"
+          if ($LASTEXITCODE -ne 0) { throw "artha.tls compile/link failed on Windows" }
+          Write-Host "artha.tls compile/link: OK"
+          $global:LASTEXITCODE = 0
+
       - name: Verify explicit rejection of unsupported Windows features
         run: |
           $outDir = "win out dir"
-          $out1a = (& .\target\release\arthac.exe tests\windows\reject_sys.artha -o "$outDir\reject_tls.exe" 2>&1 | Out-String)
-          Write-Host $out1a
-          if ($LASTEXITCODE -eq 0) { throw "reject_sys.artha (artha.tls) unexpectedly succeeded on Windows" }
-          if ($out1a -notmatch "artha_tls_windows\.c|ssl|crypto") { throw "reject_sys.artha failed for the wrong reason: $out1a" }
-
           $out2 = (& .\target\release\arthac.exe tests\windows\reject_c_aggregate.artha --emit-obj -o "$outDir\reject_agg.obj" 2>&1 | Out-String)
           Write-Host $out2
           if ($LASTEXITCODE -eq 0) { throw "reject_c_aggregate.artha unexpectedly succeeded on Windows" }

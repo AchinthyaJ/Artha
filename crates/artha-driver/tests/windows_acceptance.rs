@@ -120,19 +120,7 @@ fn windows_core_acceptance_programs_match_expected_in_dev_and_o3() {
 
 #[test]
 #[cfg(windows)]
-fn windows_rejects_unimplemented_stdlib_and_c_aggregates() {
-    let sys_out = temp_out("reject_sys", "exe");
-    let mut t = Timings::start();
-    let err = compile_file_with_target(
-        &opts(fixture("reject_sys.artha"), sys_out.clone(), OptLevel::Dev, false),
-        None,
-        SanitizeFlags::default(),
-        &mut t,
-    )
-    .unwrap_err();
-    let _ = std::fs::remove_dir_all(sys_out.parent().unwrap());
-    assert!(err.contains("artha_tls_windows.c") || err.contains("ssl") || err.contains("crypto"), "{err}");
-
+fn windows_rejects_unimplemented_c_aggregates() {
     let agg_out = temp_out("reject_agg", "obj");
     let mut t2 = Timings::start();
     let err2 = compile_file_with_target(

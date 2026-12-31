@@ -8,7 +8,14 @@ import artha.fs
 import artha.path
 
 fn int main():
-    match(create_temp_dir("/tmp", "artha_ziputil_")):
+    str base_tmp = ""
+    match(temp_dir()):
+        case Result.Err(e):
+            output("tmpdir err:", io_error_message(e))
+            return 1
+        case Result.Ok(t):
+            base_tmp = move t
+    match(create_temp_dir(base_tmp, "artha_ziputil_")):
         case Result.Err(e):
             output("tmpdir err:", io_error_message(e))
             return 1
