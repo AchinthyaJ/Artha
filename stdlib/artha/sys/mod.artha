@@ -1,33 +1,18 @@
 // Audited platform-independent native boundary for hosted Artha stdlib modules.
 // Filesystem/resource APIs live in `artha.sys.fs` (`artha_fs`).
 // Time/env/process APIs live in `artha.sys.proc` (`artha_proc`).
-// Networking and threading remain in `artha_sys` (+ `pthread`).
+// Networking APIs live in `artha.sys.net` (`artha_net`).
+// Threading, sync, and atomics remain in `artha_sys` (+ `pthread`).
 
 import artha.core.option
 import artha.sys.types
 import artha.sys.fs
 import artha.sys.proc
+import artha.sys.net
 
 #[link(native = "artha_sys")]
 #[link(name = "pthread")]
 extern "C":
-    // Networking
-    pub fn i32 artha_net_tcp_listen(*const u8 host, usize h_len, u16 port, i32 backlog, *mut i32 out_fd)
-    pub fn i32 artha_net_tcp_accept(i32 listen_fd, *mut u8 peer_buf, usize peer_cap, *mut usize out_peer_len, *mut u16 out_port, *mut i32 out_fd)
-    pub fn i32 artha_net_tcp_connect(*const u8 host, usize h_len, u16 port, i32 timeout_ms, *mut i32 out_fd)
-    pub fn i32 artha_net_udp_bind(*const u8 host, usize h_len, u16 port, *mut i32 out_fd)
-    pub fn i64 artha_net_udp_sendto(i32 fd, *const u8 buf, usize len, *const u8 host, usize h_len, u16 port, *mut i32 out_err)
-    pub fn i64 artha_net_udp_recvfrom(i32 fd, *mut u8 buf, usize len, *mut u8 peer_buf, usize peer_cap, *mut usize out_peer_len, *mut u16 out_port, *mut i32 out_err)
-    pub fn i64 artha_net_send(i32 fd, *const u8 buf, usize len, *mut i32 out_err)
-    pub fn i64 artha_net_recv(i32 fd, *mut u8 buf, usize len, *mut i32 out_err)
-    pub fn i32 artha_net_shutdown(i32 fd, i32 how)
-    pub fn i32 artha_net_set_nonblocking(i32 fd, i32 nonblock)
-    pub fn i32 artha_net_set_nodelay(i32 fd, i32 nodelay)
-    pub fn i32 artha_net_set_timeout_ms(i32 fd, i32 is_recv, i32 timeout_ms)
-    pub fn i32 artha_net_local_port(i32 fd, *mut u16 out_port)
-    pub fn i32 artha_net_resolve(*const u8 host, usize h_len, i32 prefer_v6, *mut u8 out_buf, usize cap, *mut usize out_len)
-    pub fn i32 artha_net_poll(*mut i32 fds, *mut i32 events, *mut i32 revents, i32 count, i32 timeout_ms)
-
     // Threading, sync & atomics
     pub fn *mut u8 artha_thread_spawn(*const u8 fn_ptr, *mut u8 arg, *mut i32 out_err)
     pub fn i32 artha_thread_join(*mut u8 handle)

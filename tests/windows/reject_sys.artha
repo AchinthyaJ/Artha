@@ -1,9 +1,9 @@
-// Must fail explicitly on Windows in Step 4A (networking deferred to Step 4B).
+// Must fail explicitly on Windows in Step 4C (TLS deferred past Step 4C).
 import artha.core.option
-import artha.net
+import artha.tls
 
 fn int main():
-    match(TcpListener.bind("127.0.0.1", 0u16, 4)):
+    match(TlsStream.connect("127.0.0.1", 443u16, 1000)):
         case Result.Ok(_):
             return 0
         case Result.Err(_):

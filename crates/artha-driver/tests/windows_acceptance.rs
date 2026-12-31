@@ -131,7 +131,7 @@ fn windows_rejects_unimplemented_stdlib_and_c_aggregates() {
     )
     .unwrap_err();
     let _ = std::fs::remove_dir_all(sys_out.parent().unwrap());
-    assert!(err.contains("artha_sys_windows.c") || err.contains("pthread"), "{err}");
+    assert!(err.contains("artha_tls_windows.c") || err.contains("ssl") || err.contains("crypto"), "{err}");
 
     let tout = temp_out("reject_thread.artha", "exe");
     let mut tp = Timings::start();

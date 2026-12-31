@@ -80,7 +80,7 @@ jobs:
           done
 
   windows-x86_64:
-    name: "Windows x86-64 (Step 4B.1: Proc Hardening)"
+    name: "Windows x86-64 (Step 4C: Winsock2 Net)"
     runs-on: windows-latest
     defaults:
       run:
@@ -301,15 +301,41 @@ jobs:
           }
           $global:LASTEXITCODE = 0
 
+      - name: "Windows Step 4C: Native Winsock2 TCP/UDP, IPv4/IPv6, Poll & Concurrent Net (dev & o3)"
+        run: |
+          $outDir = "win out dir"
+          foreach ($opt in @("dev", "o3")) {
+            .\target\release\arthac.exe tests\windows\win_net_acceptance.artha --opt=$opt --verify-ir -o "$outDir\win_net_$opt.exe"
+            if ($LASTEXITCODE -ne 0) { throw "win_net_acceptance ($opt) failed to compile" }
+            $netOut = (& "$outDir\win_net_$opt.exe" 2>&1 | Out-String).Trim()
+            Write-Host "win_net_acceptance ($opt): $netOut"
+            if ($LASTEXITCODE -ne 0 -or $netOut -notmatch "win_net_acceptance PASSED") {
+              throw "win_net_acceptance ($opt) failed: exit=$LASTEXITCODE out='$netOut'"
+            }
+          }
+
+          # Concurrent TCP echo & Winsock refcount/non-inheritance test (8 threads x 10 = 80 conns)
+          & "$env:ARTHA_LLVM_PREFIX\bin\clang.exe" --target=x86_64-pc-windows-msvc -O2 -Wall -Wextra -Istdlib\native tests\windows\net_concurrent_test.c stdlib\native\artha_net_windows.c -lws2_32 -o "$outDir\net_concurrent.exe"
+          if ($LASTEXITCODE -ne 0) { throw "net_concurrent_test compile failed" }
+          $ncOut = (& "$outDir\net_concurrent.exe" 2>&1 | Out-String).Trim()
+          Write-Host "net_concurrent_test: $ncOut"
+          if ($LASTEXITCODE -ne 0 -or $ncOut -notmatch "net_concurrent_test PASSED") {
+            throw "net_concurrent_test failed: exit=$LASTEXITCODE out='$ncOut'"
+          }
+          $global:LASTEXITCODE = 0
+
       - name: Verify explicit rejection of unsupported Windows features
         run: |
           $outDir = "win out dir"
-          foreach ($fx in @("reject_sys.artha", "reject_thread.artha")) {
-            $out1 = (& .\target\release\arthac.exe "tests\windows\$fx" -o "$outDir\$fx.exe" 2>&1 | Out-String)
-            Write-Host $out1
-            if ($LASTEXITCODE -eq 0) { throw "$fx unexpectedly succeeded on Windows" }
-            if ($out1 -notmatch "artha_sys_windows\.c|pthread") { throw "$fx failed for the wrong reason: $out1" }
-          }
+          $out1a = (& .\target\release\arthac.exe tests\windows\reject_sys.artha -o "$outDir\reject_tls.exe" 2>&1 | Out-String)
+          Write-Host $out1a
+          if ($LASTEXITCODE -eq 0) { throw "reject_sys.artha (artha.tls) unexpectedly succeeded on Windows" }
+          if ($out1a -notmatch "artha_tls_windows\.c|ssl|crypto") { throw "reject_sys.artha failed for the wrong reason: $out1a" }
+
+          $out1b = (& .\target\release\arthac.exe tests\windows\reject_thread.artha -o "$outDir\reject_thread.exe" 2>&1 | Out-String)
+          Write-Host $out1b
+          if ($LASTEXITCODE -eq 0) { throw "reject_thread.artha unexpectedly succeeded on Windows" }
+          if ($out1b -notmatch "artha_sys_windows\.c|pthread") { throw "reject_thread.artha failed for the wrong reason: $out1b" }
 
           $out2 = (& .\target\release\arthac.exe tests\windows\reject_c_aggregate.artha --emit-obj -o "$outDir\reject_agg.obj" 2>&1 | Out-String)
           Write-Host $out2

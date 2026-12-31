@@ -300,27 +300,39 @@ fn compile_native_shims(
 }
 
 fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
-    // Allow `artha_fs` (Step 4A) and `artha_proc` (Step 4B: time/env/process).
-    // Continue rejecting networking and threading (`artha_sys` / `pthread`) loudly.
+    // Allow `artha_fs` (Step 4A), `artha_proc` (Step 4B/4B.1), and `artha_net` (Step 4C: Winsock2).
+    // Link `ws2_32` ONLY when `artha_net` is actually used; `shell32` ONLY for `artha_proc`.
+    // Continue rejecting TLS (`artha_tls`/`ssl`/`crypto`) and threading (`artha_sys`/`pthread`) loudly.
     let mut need_shell32 = false;
+    let mut need_ws2_32 = false;
     for lib in req.link_libs {
         match lib {
             LinkLib::Native(name) => {
                 if name == "artha_sys" {
                     return Err(format!(
                         "error: Windows native OS shim 'artha_sys_windows.c' is not yet implemented \
-                         (target '{}'); networking and threading remain deferred past Step 4B\n",
+                         (target '{}'); threading remains deferred past Step 4C\n",
                         req.target.triple
                     ));
                 }
-                if name != "artha_fs" && name != "artha_proc" {
+                if name == "artha_tls" {
                     return Err(format!(
-                        "error: native shim '{name}' is not supported on target '{}' in Step 4B\n",
+                        "error: Windows TLS shim 'artha_tls_windows.c' is not yet implemented \
+                         (target '{}'); TLS portability remains deferred past Step 4C\n",
+                        req.target.triple
+                    ));
+                }
+                if name != "artha_fs" && name != "artha_proc" && name != "artha_net" {
+                    return Err(format!(
+                        "error: native shim '{name}' is not supported on target '{}' in Step 4C\n",
                         req.target.triple
                     ));
                 }
                 if name == "artha_proc" {
                     need_shell32 = true;
+                }
+                if name == "artha_net" {
+                    need_ws2_32 = true;
                 }
                 if resolve_native_shim(req.stdlib_roots, req.target, name).is_none() {
                     return Err(format!(
@@ -333,14 +345,21 @@ fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
                 if name == "pthread" {
                     return Err(format!(
                         "error: POSIX library 'pthread' is not supported on target '{}' \
-                         (Windows threading/networking support is deferred past Step 4B)\n",
+                         (Windows threading support is deferred past Step 4C)\n",
+                        req.target.triple
+                    ));
+                }
+                if name == "ssl" || name == "crypto" {
+                    return Err(format!(
+                        "error: TLS library '{name}' is not supported on target '{}' \
+                         (Windows TLS support is deferred past Step 4C)\n",
                         req.target.triple
                     ));
                 }
                 if name != "m" {
                     return Err(format!(
                         "error: system library linking ('{name}') is not yet supported on target '{}' \
-                         (deferred past Step 4B)\n",
+                         (deferred past Step 4C)\n",
                         req.target.triple
                     ));
                 }
@@ -371,6 +390,9 @@ fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
         }
         if need_shell32 {
             cmd.arg("-lshell32");
+        }
+        if need_ws2_32 {
+            cmd.arg("-lws2_32");
         }
         // Ensure UCRT `printf` resolves cleanly across MSVC toolset versions.
         cmd.arg("-llegacy_stdio_definitions");

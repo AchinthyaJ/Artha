@@ -1,0 +1,598 @@
+// Native Windows & Linux networking acceptance suite (Step 4C).
+// Exercises ONLY `artha.net` / `artha.sys.net` / `artha.sys.fs` / `artha.sys.types`
+// — does NOT import `artha.thread` or `artha.tls`.
+
+import artha.core.option
+import artha.string
+import artha.sys.types
+import artha.sys.fs
+import artha.sys.net
+import artha.net
+
+fn Slice[u8] srange(Slice[u8] s, usize start, usize len):
+    unsafe:
+        return slice_from_raw_parts::[u8](s.as_ptr().add(start), len)
+
+fn MutSlice[u8] msrange(MutSlice[u8] s, usize start, usize len):
+    unsafe:
+        return mut_slice_from_raw_parts::[u8](s.as_mut_ptr().add(start), len)
+
+fn bool bytes_eq(Slice[u8] a, Slice[u8] b):
+    if(a.length != b.length):
+        return false
+    usize i = 0usize
+    while(i < a.length):
+        if(a[i] != b[i]):
+            return false
+        i += 1usize
+    return true
+
+fn bool test_tcp_loopback(str bind_host, str label):
+    match(TcpListener.bind(bind_host, 0u16, 16)):
+        case Result.Err(e):
+            output("FAIL listen", label, net_error_message(e))
+            return false
+        case Result.Ok(listener_ro):
+            TcpListener listener = move listener_ro
+            u16 port = 0u16
+            match(listener.local_port()):
+                case Result.Ok(p):
+                    port = p
+                case Result.Err(e):
+                    output("FAIL local_port", label, net_error_message(e))
+                    return false
+            if(port == 0u16):
+                output("FAIL port==0", label)
+                return false
+
+            // Non-blocking accept on empty queue must yield WouldBlock
+            match(listener.set_nonblocking(true)):
+                case Result.Err(e):
+                    output("FAIL listener set_nonblocking", label, net_error_message(e))
+                    return false
+                case Result.Ok(_):
+                    i32 _ok = 0
+            match(listener.accept()):
+                case Result.Ok(_):
+                    output("FAIL expected WouldBlock on empty accept", label)
+                    return false
+                case Result.Err(e):
+                    match(e):
+                        case NetError.WouldBlock:
+                            i32 _ok = 0
+                        case _:
+                            output("FAIL unexpected accept err", label, net_error_message(e))
+                            return false
+            match(listener.set_nonblocking(false)):
+                case Result.Err(_):
+                    return false
+                case Result.Ok(_):
+                    i32 _ok = 0
+
+            match(listener.local_addr()):
+                case Result.Err(e):
+                    output("FAIL listener local_addr", label, net_error_message(e))
+                    return false
+                case Result.Ok(la):
+                    if(la.port != port):
+                        output("FAIL listener local_addr port mismatch", label)
+                        return false
+
+            match(TcpStream.connect_timeout(bind_host, port, 2000)):
+                case Result.Err(e):
+                    output("FAIL connect_timeout", label, net_error_message(e))
+                    return false
+                case Result.Ok(cli_ro):
+                    TcpStream cli = move cli_ro
+                    match(listener.accept()):
+                        case Result.Err(e):
+                            output("FAIL accept", label, net_error_message(e))
+                            return false
+                        case Result.Ok(srv_ro):
+                            TcpStream srv = move srv_ro
+                            match(cli.set_nodelay(true)):
+                                case Result.Err(e):
+                                    output("FAIL set_nodelay", label, net_error_message(e))
+                                    return false
+                                case Result.Ok(_):
+                                    i32 _ok = 0
+                            match(cli.peer_addr()):
+                                case Result.Err(e):
+                                    output("FAIL peer_addr", label, net_error_message(e))
+                                    return false
+                                case Result.Ok(pa):
+                                    if(pa.port != port):
+                                        output("FAIL peer_addr port mismatch", label)
+                                        return false
+
+                            // Echo round trip + half-close EOF
+                            str msg = "artha-step4c-echo-payload"
+                            Slice[u8] msg_b = msg.as_slice()
+                            match(cli.write_str(msg)):
+                                case Result.Err(e):
+                                    output("FAIL write_str", label, net_error_message(e))
+                                    return false
+                                case Result.Ok(wn):
+                                    if(wn != msg_b.length):
+                                        output("FAIL short write", label)
+                                        return false
+                            match(cli.shutdown_write()):
+                                case Result.Err(e):
+                                    output("FAIL shutdown_write", label, net_error_message(e))
+                                    return false
+                                case Result.Ok(_):
+                                    i32 _ok = 0
+
+                            u8[128] rbuf = [0u8; 128]
+                            usize got = 0usize
+                            while(true):
+                                MutSlice[u8] rwin = msrange(rbuf.as_mut_slice(), got, 128usize - got)
+                                match(srv.read_some(rwin)):
+                                    case Result.Err(e):
+                                        output("FAIL srv read", label, net_error_message(e))
+                                        return false
+                                    case Result.Ok(n):
+                                        if(n == 0usize):
+                                            break
+                                        got += n
+                            if(not bytes_eq(srange(rbuf.as_slice(), 0usize, got), msg_b)):
+                                output("FAIL echo mismatch", label)
+                                return false
+
+                            // Echo back and close server to test peer EOF on client
+                            match(srv.write_all(srange(rbuf.as_slice(), 0usize, got))):
+                                case Result.Err(e):
+                                    output("FAIL srv write_all", label, net_error_message(e))
+                                    return false
+                                case Result.Ok(_):
+                                    i32 _ok = 0
+                            srv.close_now()
+                            // Double close must be a safe no-op
+                            srv.close_now()
+
+                            u8[128] cbuf = [0u8; 128]
+                            usize cgot = 0usize
+                            while(true):
+                                MutSlice[u8] cwin = msrange(cbuf.as_mut_slice(), cgot, 128usize - cgot)
+                                match(cli.read_some(cwin)):
+                                    case Result.Err(e):
+                                        output("FAIL cli read", label, net_error_message(e))
+                                        return false
+                                    case Result.Ok(n):
+                                        if(n == 0usize):
+                                            break
+                                        cgot += n
+                            if(not bytes_eq(srange(cbuf.as_slice(), 0usize, cgot), msg_b)):
+                                output("FAIL cli echo mismatch", label)
+                                return false
+
+                            // Close cli twice cleanly
+                            cli.close_now()
+                            cli.close_now()
+
+            // Verify read timeout returns TimedOut (Windows) or WouldBlock (Linux SO_RCVTIMEO)
+            match(TcpStream.connect_timeout(bind_host, port, 2000)):
+                case Result.Err(e):
+                    output("FAIL timeout connect", label, net_error_message(e))
+                    return false
+                case Result.Ok(tcli_ro):
+                    TcpStream tcli = move tcli_ro
+                    match(listener.accept()):
+                        case Result.Err(e):
+                            output("FAIL timeout accept", label, net_error_message(e))
+                            return false
+                        case Result.Ok(tsrv_ro):
+                            TcpStream tsrv = move tsrv_ro
+                            match(tsrv.set_read_timeout_ms(80)):
+                                case Result.Err(e):
+                                    output("FAIL set_read_timeout_ms", label, net_error_message(e))
+                                    return false
+                                case Result.Ok(_):
+                                    i32 _ok = 0
+                            u8[16] tb = [0u8; 16]
+                            match(tsrv.read_some(tb.as_mut_slice())):
+                                case Result.Ok(n):
+                                    output("FAIL expected read timeout, got bytes:", n)
+                                    return false
+                                case Result.Err(e):
+                                    match(e):
+                                        case NetError.TimedOut:
+                                            i32 _ok = 0
+                                        case NetError.WouldBlock:
+                                            i32 _ok = 0
+                                        case _:
+                                            output("FAIL unexpected timeout err:", net_error_message(e))
+                                            return false
+                            tsrv.close_now()
+                    tcli.close_now()
+
+            listener.close_now()
+            // Connect to closed port must yield ConnectFailed
+            match(TcpStream.connect_timeout(bind_host, port, 1000)):
+                case Result.Ok(_):
+                    output("FAIL expected ConnectFailed on closed port", label)
+                    return false
+                case Result.Err(e):
+                    match(e):
+                        case NetError.ConnectFailed:
+                            i32 _ok = 0
+                        case NetError.TimedOut:
+                            i32 _ok = 0
+                        case _:
+                            output("FAIL unexpected closed-port err", label, net_error_message(e))
+                            return false
+    return true
+
+fn bool test_large_poll_transfer():
+    // 256 KiB non-blocking transfer driven by poll_resources (single-threaded, deadlock-free)
+    match(TcpListener.bind("127.0.0.1", 0u16, 4)):
+        case Result.Err(e):
+            output("FAIL large listen", net_error_message(e))
+            return false
+        case Result.Ok(listener_ro):
+            TcpListener listener = move listener_ro
+            u16 port = 0u16
+            match(listener.local_port()):
+                case Result.Ok(p):
+                    port = p
+                case Result.Err(_):
+                    return false
+            match(TcpStream.connect_timeout("127.0.0.1", port, 2000)):
+                case Result.Err(e):
+                    output("FAIL large connect", net_error_message(e))
+                    return false
+                case Result.Ok(cli_ro):
+                    TcpStream cli = move cli_ro
+                    match(listener.accept()):
+                        case Result.Err(e):
+                            output("FAIL large accept", net_error_message(e))
+                            return false
+                        case Result.Ok(srv_ro):
+                            TcpStream srv = move srv_ro
+                            match(cli.set_nonblocking(true)):
+                                case Result.Err(_):
+                                    return false
+                                case Result.Ok(_):
+                                    i32 _ok = 0
+                            match(srv.set_nonblocking(true)):
+                                case Result.Err(_):
+                                    return false
+                                case Result.Ok(_):
+                                    i32 _ok = 0
+
+                            usize total = 262144usize
+                            u8[4096] chunk = [0u8; 4096]
+                            usize k = 0usize
+                            while(k < 4096usize):
+                                chunk[k] = ((k * 37usize + 13usize) % 251usize) as u8
+                                k += 1usize
+                            u8[4096] rchunk = [0u8; 4096]
+
+                            usize sent = 0usize
+                            usize recvd = 0usize
+                            i32 iters = 0
+                            while(recvd < total and iters < 20000):
+                                iters += 1
+                                Resource[2] socks = [srv.handle.borrowed_copy(), cli.handle.borrowed_copy()]
+                                i32[2] evs = [1, 0]
+                                if(sent < total):
+                                    evs[1] = 2
+                                i32[2] revs = [0, 0]
+                                match(poll_resources(socks.as_slice(), evs.as_slice(), revs.as_mut_slice(), 2000)):
+                                    case Result.Err(e):
+                                        output("FAIL large poll_resources", net_error_message(e))
+                                        return false
+                                    case Result.Ok(_):
+                                        i32 _ok = 0
+                                if((revs[1] & 2) != 0 and sent < total):
+                                    usize off = sent % 4096usize
+                                    usize want = 4096usize - off
+                                    if(total - sent < want):
+                                        want = total - sent
+                                    Slice[u8] swin = srange(chunk.as_slice(), off, want)
+                                    match(cli.write_some(swin)):
+                                        case Result.Ok(n):
+                                            sent += n
+                                        case Result.Err(e):
+                                            match(e):
+                                                case NetError.WouldBlock:
+                                                    i32 _ok = 0
+                                                case _:
+                                                    output("FAIL large write", net_error_message(e))
+                                                    return false
+                                if((revs[0] & 1) != 0 and recvd < total):
+                                    match(srv.read_some(rchunk.as_mut_slice())):
+                                        case Result.Ok(n):
+                                            usize j = 0usize
+                                            while(j < n):
+                                                usize pos = (recvd + j) % 4096usize
+                                                u8 expected = ((pos * 37usize + 13usize) % 251usize) as u8
+                                                if(rchunk[j] != expected):
+                                                    output("FAIL large byte mismatch at", recvd + j)
+                                                    return false
+                                                j += 1usize
+                                            recvd += n
+                                        case Result.Err(e):
+                                            match(e):
+                                                case NetError.WouldBlock:
+                                                    i32 _ok = 0
+                                                case _:
+                                                    output("FAIL large read", net_error_message(e))
+                                                    return false
+                            if(recvd != total):
+                                output("FAIL large incomplete recvd=", recvd)
+                                return false
+                            // Timeout 0 poll on idle listener must return 0
+                            Resource[1] lsocks = [listener.handle.borrowed_copy()]
+                            i32[1] levs = [1]
+                            i32[1] lrevs = [0]
+                            match(poll_resources(lsocks.as_slice(), levs.as_slice(), lrevs.as_mut_slice(), 0)):
+                                case Result.Err(e):
+                                    output("FAIL idle poll", net_error_message(e))
+                                    return false
+                                case Result.Ok(ready):
+                                    if(ready != 0):
+                                        output("FAIL idle poll returned", ready)
+                                        return false
+                            srv.close_now()
+                    cli.close_now()
+            listener.close_now()
+    return true
+
+fn bool test_udp_loopback(str bind_host, str label):
+    match(UdpSocket.bind(bind_host, 0u16)):
+        case Result.Err(e):
+            output("FAIL udp bind a", label, net_error_message(e))
+            return false
+        case Result.Ok(a_ro):
+            UdpSocket a = move a_ro
+            match(UdpSocket.bind(bind_host, 0u16)):
+                case Result.Err(e):
+                    output("FAIL udp bind b", label, net_error_message(e))
+                    return false
+                case Result.Ok(b_ro):
+                    UdpSocket b = move b_ro
+                    u16 ap = 0u16
+                    u16 bp = 0u16
+                    match(a.local_port()):
+                        case Result.Ok(p):
+                            ap = p
+                        case Result.Err(_):
+                            return false
+                    match(b.local_port()):
+                        case Result.Ok(p):
+                            bp = p
+                        case Result.Err(_):
+                            return false
+                    match(b.set_read_timeout_ms(1000)):
+                        case Result.Err(_):
+                            return false
+                        case Result.Ok(_):
+                            i32 _ok = 0
+
+                    str dgram = "artha-udp-roundtrip"
+                    Slice[u8] dgram_b = dgram.as_slice()
+                    match(a.send_to(dgram_b, bind_host, bp)):
+                        case Result.Err(e):
+                            output("FAIL udp send_to", label, net_error_message(e))
+                            return false
+                        case Result.Ok(sn):
+                            if(sn != dgram_b.length):
+                                output("FAIL udp short send", label)
+                                return false
+                    u8[128] rbuf = [0u8; 128]
+                    match(b.recv_from_peer(rbuf.as_mut_slice())):
+                        case Result.Err(e):
+                            output("FAIL udp recv_from_peer", label, net_error_message(e))
+                            return false
+                        case Result.Ok(info):
+                            if(info.port != ap):
+                                output("FAIL udp peer port mismatch", label)
+                                return false
+                            if(not bytes_eq(srange(rbuf.as_slice(), 0usize, info.len), dgram_b)):
+                                output("FAIL udp payload mismatch", label)
+                                return false
+
+                    // Truncation check: send 256 bytes, recv into 32-byte buffer -> MUST return NetError.Truncated
+                    u8[256] big = [42u8; 256]
+                    match(a.send_to(big.as_slice(), bind_host, bp)):
+                        case Result.Err(e):
+                            output("FAIL udp big send", label, net_error_message(e))
+                            return false
+                        case Result.Ok(_):
+                            i32 _ok = 0
+                    u8[32] small = [0u8; 32]
+                    match(b.recv_from_peer(small.as_mut_slice())):
+                        case Result.Ok(info):
+                            output("FAIL udp truncation silently succeeded len=", info.len)
+                            return false
+                        case Result.Err(e):
+                            match(e):
+                                case NetError.Truncated:
+                                    i32 _ok = 0
+                                case _:
+                                    output("FAIL udp truncation wrong err", label, net_error_message(e))
+                                    return false
+
+                    // Connected UDP check
+                    match(a.connect(bind_host, bp)):
+                        case Result.Err(e):
+                            output("FAIL udp connect", label, net_error_message(e))
+                            return false
+                        case Result.Ok(_):
+                            i32 _ok = 0
+                    str cmsg = "connected-udp"
+                    Slice[u8] cmsg_b = cmsg.as_slice()
+                    match(a.send(cmsg_b)):
+                        case Result.Err(e):
+                            output("FAIL udp send", label, net_error_message(e))
+                            return false
+                        case Result.Ok(_):
+                            i32 _ok = 0
+                    match(b.connect(bind_host, ap)):
+                        case Result.Err(e):
+                            output("FAIL udp b connect", label, net_error_message(e))
+                            return false
+                        case Result.Ok(_):
+                            i32 _ok = 0
+                    u8[64] cbuf = [0u8; 64]
+                    match(b.recv(cbuf.as_mut_slice())):
+                        case Result.Err(e):
+                            output("FAIL udp recv", label, net_error_message(e))
+                            return false
+                        case Result.Ok(n):
+                            if(not bytes_eq(srange(cbuf.as_slice(), 0usize, n), cmsg_b)):
+                                output("FAIL connected udp mismatch", label)
+                                return false
+                    b.close_now()
+            a.close_now()
+    return true
+
+fn bool test_ip_dns_and_resource_safety():
+    // parse_ip IPv4
+    match(parse_ip("127.0.0.1")):
+        case Result.Err(e):
+            output("FAIL parse_ip v4", net_error_message(e))
+            return false
+        case Result.Ok(ip):
+            if(ip.is_v6 or ip.len != 4usize or ip.bytes[0] != 127u8 or ip.bytes[3] != 1u8):
+                output("FAIL parse_ip v4 bytes")
+                return false
+    // parse_ip IPv6
+    match(parse_ip("::1")):
+        case Result.Err(e):
+            output("FAIL parse_ip v6", net_error_message(e))
+            return false
+        case Result.Ok(ip):
+            if(not ip.is_v6 or ip.len != 16usize or ip.bytes[15] != 1u8):
+                output("FAIL parse_ip v6 bytes")
+                return false
+    // parse_ip rejects invalid addresses
+    match(parse_ip("999.0.0.1")):
+        case Result.Ok(_):
+            output("FAIL parse_ip accepted 999.0.0.1")
+            return false
+        case Result.Err(_):
+            i32 _ok = 0
+    match(parse_ip("")):
+        case Result.Ok(_):
+            output("FAIL parse_ip accepted empty")
+            return false
+        case Result.Err(_):
+            i32 _ok = 0
+
+    // resolve_host local fixtures (no external internet!)
+    str exp_v4 = "127.0.0.1"
+    match(resolve_host("127.0.0.1", false)):
+        case Result.Err(e):
+            output("FAIL resolve 127.0.0.1", net_error_message(e))
+            return false
+        case Result.Ok(ip):
+            if(not (ip == exp_v4)):
+                output("FAIL resolve 127.0.0.1 got", ip)
+                return false
+    match(resolve_host("localhost", false)):
+        case Result.Err(e):
+            output("FAIL resolve localhost v4", net_error_message(e))
+            return false
+        case Result.Ok(ip):
+            if(ip.as_slice().length == 0usize):
+                output("FAIL resolve localhost empty")
+                return false
+    str exp_v6 = "::1"
+    match(resolve_host("::1", true)):
+        case Result.Err(e):
+            output("FAIL resolve ::1", net_error_message(e))
+            return false
+        case Result.Ok(ip):
+            if(not (ip == exp_v6)):
+                output("FAIL resolve ::1 got", ip)
+                return false
+    match(resolve_host("invalid.artha.test.nonexistent.localdomain", false)):
+        case Result.Ok(ip):
+            output("FAIL resolve invalid succeeded:", ip)
+            return false
+        case Result.Err(e):
+            match(e):
+                case NetError.DnsFailed:
+                    i32 _ok = 0
+                case _:
+                    output("FAIL resolve invalid wrong err", net_error_message(e))
+                    return false
+
+    // Resource kind separation: artha_res_close MUST reject ARTHA_RES_SOCKET,
+    // and artha_net_res_poll MUST reject non-RES_SOCKET (e.g. RES_FILE / invalid).
+    match(TcpListener.bind("127.0.0.1", 0u16, 4)):
+        case Result.Err(e):
+            output("FAIL safety listen", net_error_message(e))
+            return false
+        case Result.Ok(l_ro):
+            TcpListener l = move l_ro
+            Resource sock_copy = l.handle.borrowed_copy()
+            unsafe:
+                i32 bad_close = artha_res_close(addr_of_mut(sock_copy))
+                if(bad_close != SYS_ERR_INVALID):
+                    output("FAIL artha_res_close did not reject socket rc=", bad_close)
+                    return false
+            // Listener must still be usable after rejected artha_res_close
+            match(l.local_port()):
+                case Result.Err(_):
+                    output("FAIL listener corrupted after rejected artha_res_close")
+                    return false
+                case Result.Ok(_):
+                    i32 _ok = 0
+            l.close_now()
+
+    Resource fake_file = Resource(raw: 0u64, kind: RES_FILE, flags: RES_BORROWED)
+    Resource[1] bad_socks = [fake_file]
+    i32[1] bad_ev = [1]
+    i32[1] bad_rev = [0]
+    match(poll_resources(bad_socks.as_slice(), bad_ev.as_slice(), bad_rev.as_mut_slice(), 0)):
+        case Result.Ok(_):
+            output("FAIL poll_resources accepted RES_FILE")
+            return false
+        case Result.Err(e):
+            match(e):
+                case NetError.InvalidAddress:
+                    i32 _ok = 0
+                case _:
+                    output("FAIL poll_resources wrong err", net_error_message(e))
+                    return false
+
+    Resource[1] inv_socks = [Resource.invalid()]
+    match(poll_resources(inv_socks.as_slice(), bad_ev.as_slice(), bad_rev.as_mut_slice(), 0)):
+        case Result.Ok(_):
+            output("FAIL poll_resources accepted invalid handle")
+            return false
+        case Result.Err(_):
+            i32 _ok = 0
+
+    // 64x repeated socket create/bind/close (verifies handle cleanup & balanced WSA refcount)
+    i32 iter = 0
+    while(iter < 64):
+        match(TcpListener.bind("127.0.0.1", 0u16, 4)):
+            case Result.Err(e):
+                output("FAIL loop bind", iter, net_error_message(e))
+                return false
+            case Result.Ok(ll_ro):
+                TcpListener ll = move ll_ro
+                ll.close_now()
+        iter += 1
+
+    return true
+
+fn int main():
+    if(not test_tcp_loopback("127.0.0.1", "ipv4")):
+        return 1
+    if(not test_tcp_loopback("::1", "ipv6")):
+        return 2
+    if(not test_large_poll_transfer()):
+        return 3
+    if(not test_udp_loopback("127.0.0.1", "ipv4")):
+        return 4
+    if(not test_udp_loopback("::1", "ipv6")):
+        return 5
+    if(not test_ip_dns_and_resource_safety()):
+        return 6
+    output("win_net_acceptance PASSED")
+    return 0

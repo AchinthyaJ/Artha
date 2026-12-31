@@ -255,7 +255,35 @@ int32_t artha_proc_wait(int32_t pid, int32_t timeout_ms, ArthaProcResult *out);
 int32_t artha_proc_kill(int32_t pid, int32_t sig, int32_t process_group);
 void    artha_proc_exit(int32_t code);
 
-/* Networking (IPv4 & IPv6, TCP & UDP, poll, timeouts, non-blocking) */
+/* Portable native socket resource API (Step 4C — preserves full 64-bit Win32 SOCKET) */
+int32_t artha_net_init(void);
+void    artha_net_cleanup(void);
+int32_t artha_net_res_close(ArthaResource *sock);
+int32_t artha_net_res_tcp_listen(const uint8_t *host, size_t h_len, uint16_t port, int32_t backlog, ArthaResource *out_sock);
+int32_t artha_net_res_tcp_accept(const ArthaResource *listen_sock, uint8_t *peer_buf, size_t peer_cap,
+                                 size_t *out_peer_len, uint16_t *out_port, ArthaResource *out_sock);
+int32_t artha_net_res_tcp_connect(const uint8_t *host, size_t h_len, uint16_t port, int32_t timeout_ms, ArthaResource *out_sock);
+int32_t artha_net_res_udp_bind(const uint8_t *host, size_t h_len, uint16_t port, ArthaResource *out_sock);
+int32_t artha_net_res_udp_connect(const ArthaResource *sock, const uint8_t *host, size_t h_len, uint16_t port);
+int64_t artha_net_res_udp_send(const ArthaResource *sock, const uint8_t *buf, size_t len, int32_t *out_err);
+int64_t artha_net_res_udp_recv(const ArthaResource *sock, uint8_t *buf, size_t len, int32_t *out_err);
+int64_t artha_net_res_udp_sendto(const ArthaResource *sock, const uint8_t *buf, size_t len,
+                                 const uint8_t *host, size_t h_len, uint16_t port, int32_t *out_err);
+int64_t artha_net_res_udp_recvfrom(const ArthaResource *sock, uint8_t *buf, size_t len,
+                                   uint8_t *peer_buf, size_t peer_cap, size_t *out_peer_len, uint16_t *out_port, int32_t *out_err);
+int64_t artha_net_res_send(const ArthaResource *sock, const uint8_t *buf, size_t len, int32_t *out_err);
+int64_t artha_net_res_recv(const ArthaResource *sock, uint8_t *buf, size_t len, int32_t *out_err);
+int32_t artha_net_res_shutdown(const ArthaResource *sock, int32_t how);
+int32_t artha_net_res_set_nonblocking(const ArthaResource *sock, int32_t nonblock);
+int32_t artha_net_res_set_nodelay(const ArthaResource *sock, int32_t nodelay);
+int32_t artha_net_res_set_timeout_ms(const ArthaResource *sock, int32_t is_recv, int32_t timeout_ms);
+int32_t artha_net_res_local_addr(const ArthaResource *sock, uint8_t *buf, size_t cap, size_t *out_len, uint16_t *out_port);
+int32_t artha_net_res_peer_addr(const ArthaResource *sock, uint8_t *buf, size_t cap, size_t *out_len, uint16_t *out_port);
+int32_t artha_net_res_local_port(const ArthaResource *sock, uint16_t *out_port);
+int32_t artha_net_res_poll(const ArthaResource *socks, const int32_t *events, int32_t *revents, int32_t count, int32_t timeout_ms);
+int32_t artha_net_parse_ip(const uint8_t *text, size_t len, int32_t *out_is_v6, uint8_t *out_bytes, size_t cap, size_t *out_len);
+
+/* Legacy POSIX int-fd networking (Linux compat; returns ARTHA_ERR_UNSUPPORTED on Windows) */
 int32_t artha_net_tcp_listen(const uint8_t *host, size_t h_len, uint16_t port, int32_t backlog, int32_t *out_fd);
 int32_t artha_net_tcp_accept(int32_t listen_fd, uint8_t *peer_buf, size_t peer_cap, size_t *out_peer_len, uint16_t *out_port, int32_t *out_fd);
 int32_t artha_net_tcp_connect(const uint8_t *host, size_t h_len, uint16_t port, int32_t timeout_ms, int32_t *out_fd);

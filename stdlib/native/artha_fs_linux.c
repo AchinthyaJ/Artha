@@ -342,6 +342,9 @@ int32_t artha_res_close(ArthaResource *res) {
     if (res->kind == ARTHA_RES_PROCESS) {
         return ARTHA_ERR_INVALID; /* Process resources must be closed via artha_proc_close_res. */
     }
+    if (res->kind == ARTHA_RES_SOCKET) {
+        return ARTHA_ERR_INVALID; /* Socket resources must be closed via artha_net_res_close. */
+    }
     if (res->kind == ARTHA_RES_STD_STREAM || (res->flags & ARTHA_RES_OWNED) == 0u) {
         reset_resource(res);
         return ARTHA_OK;

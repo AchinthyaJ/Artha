@@ -487,6 +487,9 @@ int32_t artha_res_close(ArthaResource *res) {
     if (res->kind == ARTHA_RES_PROCESS) {
         return ARTHA_ERR_INVALID; /* Process resources hold ArthaWinProc*; close via artha_proc_close_res. */
     }
+    if (res->kind == ARTHA_RES_SOCKET) {
+        return ARTHA_ERR_INVALID; /* Socket resources hold Win32 SOCKET; close via artha_net_res_close. */
+    }
     HANDLE h = INVALID_HANDLE_VALUE;
     if (!res_to_handle(res, 0, &h)) {
         reset_resource(res);
