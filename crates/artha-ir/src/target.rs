@@ -105,9 +105,9 @@ impl CallingConv {
         }
     }
 
-    /// True only for calling conventions with an implemented lowering.
+    /// True for calling conventions with an implemented (full or minimal) lowering.
     pub const fn is_implemented(self) -> bool {
-        matches!(self, CallingConv::SysVAmd64)
+        matches!(self, CallingConv::SysVAmd64 | CallingConv::Win64)
     }
 }
 
@@ -141,6 +141,39 @@ impl ObjectFormat {
             }
             ObjectFormat::MachO => {
                 bytes.len() >= 32 && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == 0xfeed_facf
+            }
+        }
+    }
+
+    /// Validates both container format and CPU architecture machine field so an
+    /// object compiled for a different architecture cannot pass cache validation.
+    pub fn validate_for_arch(self, bytes: &[u8], arch: TargetArch) -> bool {
+        if !self.validate_object_header(bytes) {
+            return false;
+        }
+        match self {
+            ObjectFormat::Elf => {
+                // ELF64 little-endian e_machine at offset 18..20.
+                let machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+                match arch {
+                    TargetArch::X86_64 => machine == 0x003e,
+                    TargetArch::AArch64 => machine == 0x00b7,
+                }
+            }
+            ObjectFormat::Coff => {
+                let machine = u16::from_le_bytes([bytes[0], bytes[1]]);
+                match arch {
+                    TargetArch::X86_64 => machine == 0x8664,
+                    TargetArch::AArch64 => machine == 0xaa64,
+                }
+            }
+            ObjectFormat::MachO => {
+                // Mach-O 64-bit cputype at offset 4..8.
+                let cputype = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                match arch {
+                    TargetArch::X86_64 => cputype == 0x0100_0007,
+                    TargetArch::AArch64 => cputype == 0x0100_000c,
+                }
             }
         }
     }
@@ -271,6 +304,8 @@ pub struct TargetCapabilities {
     pub supports_codegen: bool,
     pub supports_linking: bool,
     pub supports_c_abi: bool,
+    /// True only when full `extern "C"` aggregate-by-value ABI lowering is implemented.
+    pub supports_c_aggregate_abi: bool,
     pub supports_sanitizers: bool,
 }
 
@@ -279,6 +314,7 @@ impl TargetCapabilities {
         supports_codegen: false,
         supports_linking: false,
         supports_c_abi: false,
+        supports_c_aggregate_abi: false,
         supports_sanitizers: false,
     };
 
@@ -286,7 +322,21 @@ impl TargetCapabilities {
         supports_codegen: true,
         supports_linking: true,
         supports_c_abi: true,
+        supports_c_aggregate_abi: true,
         supports_sanitizers: true,
+    };
+
+    /// Step 2 minimal native Windows x86-64 capability profile.
+    ///
+    /// Codegen, scalar C ABI, and native PE/COFF linking are implemented for
+    /// native Windows hosts (pending CI verification on `windows-latest`).
+    /// Full `extern "C"` aggregate ABI (Step 3) and sanitizers remain disabled.
+    pub const WINDOWS_X86_64_MINIMAL: Self = TargetCapabilities {
+        supports_codegen: true,
+        supports_linking: true,
+        supports_c_abi: true,
+        supports_c_aggregate_abi: false,
+        supports_sanitizers: false,
     };
 }
 
@@ -521,6 +571,9 @@ impl TargetSpec {
             (TargetArch::X86_64, TargetOs::Linux, TargetAbi::Gnu) => {
                 TargetCapabilities::LINUX_X86_64
             }
+            (TargetArch::X86_64, TargetOs::Windows, TargetAbi::Msvc) => {
+                TargetCapabilities::WINDOWS_X86_64_MINIMAL
+            }
             _ => TargetCapabilities::NONE,
         }
     }
@@ -573,7 +626,30 @@ impl TargetSpec {
         Err(TargetError::UnsupportedOperation {
             target: self.triple.clone(),
             operation: "C ABI lowering",
-            reason: "only System V AMD64 on x86_64-unknown-linux-gnu is currently implemented; refusing to fall back to System V ABI",
+            reason: "C ABI lowering is not yet implemented for this target; refusing to fall back to System V ABI",
+        })
+    }
+
+    pub fn ensure_c_aggregate_abi_supported(&self) -> Result<(), TargetError> {
+        if self.capabilities().supports_c_aggregate_abi {
+            return Ok(());
+        }
+        Err(TargetError::UnsupportedOperation {
+            target: self.triple.clone(),
+            operation: "extern \"C\" aggregate ABI",
+            reason: "comprehensive aggregate-by-value C ABI lowering is not yet implemented for this target (deferred to Step 3)",
+        })
+    }
+
+    /// Rejects cross-compilation when `target` does not match `host`.
+    pub fn ensure_native_host(&self, host: &HostSpec) -> Result<(), TargetError> {
+        if host.is_same_platform(self) {
+            return Ok(());
+        }
+        Err(TargetError::UnsupportedOperation {
+            target: self.triple.clone(),
+            operation: "cross-compilation",
+            reason: "compiling for a target that differs from the compiler host is not yet supported in this step",
         })
     }
 
@@ -641,29 +717,37 @@ mod tests {
     }
 
     #[test]
-    fn recognized_future_targets_are_explicitly_unsupported() {
-        for triple in [
-            "x86_64-pc-windows-msvc",
-            "x86_64-apple-darwin",
-            "aarch64-apple-darwin",
-        ] {
-            let t = TargetSpec::from_triple(triple).expect("should recognize triple");
-            assert!(!t.is_supported(), "{triple} must not claim codegen support");
-            assert!(!t.capabilities().supports_codegen);
-            assert!(!t.capabilities().supports_linking);
-            assert!(!t.capabilities().supports_c_abi);
-            assert!(!t.capabilities().supports_sanitizers);
-            assert!(t.ensure_codegen_supported().is_err());
-            assert!(t.ensure_c_abi_supported().is_err());
-            assert!(t.ensure_sanitizers_supported().is_err());
-        }
-        let win = TargetSpec::from_triple("x86_64-pc-windows-msvc").unwrap();
+    fn windows_has_minimal_capabilities_and_macos_stays_unsupported() {
+        let win = TargetSpec::from_triple("x86_64-pc-windows-msvc").expect("should recognize win64");
+        assert!(win.is_supported());
+        assert!(win.capabilities().supports_codegen);
+        assert!(win.capabilities().supports_linking);
+        assert!(win.capabilities().supports_c_abi);
+        assert!(!win.capabilities().supports_c_aggregate_abi);
+        assert!(!win.capabilities().supports_sanitizers);
+        assert!(win.ensure_codegen_supported().is_ok());
+        assert!(win.ensure_c_abi_supported().is_ok());
+        assert!(win.ensure_c_aggregate_abi_supported().is_err());
+        assert!(win.ensure_sanitizers_supported().is_err());
         assert_eq!(win.object_format, ObjectFormat::Coff);
         assert_eq!(win.calling_conv, CallingConv::Win64);
         assert_eq!(win.artifacts().exe_ext, "exe");
         assert_eq!(win.artifacts().obj_ext, "obj");
         assert_eq!(win.artifacts().shared_lib_ext, "dll");
         assert_eq!(win.artifacts().executable_filename("app"), "app.exe");
+
+        for triple in ["x86_64-apple-darwin", "aarch64-apple-darwin"] {
+            let t = TargetSpec::from_triple(triple).expect("should recognize triple");
+            assert!(!t.is_supported(), "{triple} must not claim codegen support");
+            assert!(!t.capabilities().supports_codegen);
+            assert!(!t.capabilities().supports_linking);
+            assert!(!t.capabilities().supports_c_abi);
+            assert!(!t.capabilities().supports_c_aggregate_abi);
+            assert!(!t.capabilities().supports_sanitizers);
+            assert!(t.ensure_codegen_supported().is_err());
+            assert!(t.ensure_c_abi_supported().is_err());
+            assert!(t.ensure_sanitizers_supported().is_err());
+        }
 
         let mac_arm = TargetSpec::from_triple("aarch64-apple-darwin").unwrap();
         assert_eq!(mac_arm.object_format, ObjectFormat::MachO);
@@ -691,18 +775,26 @@ mod tests {
         let mut elf = vec![0u8; 64];
         elf[0..4].copy_from_slice(b"\x7fELF");
         elf[4] = 2;
+        elf[18..20].copy_from_slice(&0x003eu16.to_le_bytes());
         assert!(ObjectFormat::Elf.validate_object_header(&elf));
+        assert!(ObjectFormat::Elf.validate_for_arch(&elf, TargetArch::X86_64));
+        assert!(!ObjectFormat::Elf.validate_for_arch(&elf, TargetArch::AArch64));
         assert!(!ObjectFormat::Coff.validate_object_header(&elf));
         assert!(!ObjectFormat::MachO.validate_object_header(&elf));
 
         let mut coff = vec![0u8; 20];
         coff[0..2].copy_from_slice(&0x8664u16.to_le_bytes());
         assert!(ObjectFormat::Coff.validate_object_header(&coff));
+        assert!(ObjectFormat::Coff.validate_for_arch(&coff, TargetArch::X86_64));
+        assert!(!ObjectFormat::Coff.validate_for_arch(&coff, TargetArch::AArch64));
         assert!(!ObjectFormat::Elf.validate_object_header(&coff));
 
         let mut macho = vec![0u8; 32];
         macho[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        macho[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
         assert!(ObjectFormat::MachO.validate_object_header(&macho));
+        assert!(ObjectFormat::MachO.validate_for_arch(&macho, TargetArch::AArch64));
+        assert!(!ObjectFormat::MachO.validate_for_arch(&macho, TargetArch::X86_64));
         assert!(!ObjectFormat::Elf.validate_object_header(&macho));
 
         assert!(!ObjectFormat::Elf.validate_object_header(b"CORRUPT!"));

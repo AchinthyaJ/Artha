@@ -7,6 +7,7 @@
 pub mod abi;
 pub mod sys;
 pub mod sysv;
+pub mod win64;
 
 use abi::{DirectKind, Eightbyte, FnAbi, PassAbi, RegClass};
 use artha_ir::{
@@ -302,6 +303,7 @@ fn lower_module(
         let readonly_kind = sys::LLVMGetEnumAttributeKindForName(b"readonly".as_ptr() as *const _, 8);
         let sret_kind = sys::LLVMGetEnumAttributeKindForName(b"sret".as_ptr() as *const _, 4);
         let byval_kind = sys::LLVMGetEnumAttributeKindForName(b"byval".as_ptr() as *const _, 5);
+        let align_kind = sys::LLVMGetEnumAttributeKindForName(b"align".as_ptr() as *const _, 5);
         let sanitize_address_kind =
             sys::LLVMGetEnumAttributeKindForName(b"sanitize_address".as_ptr() as *const _, 16);
         let sanitize_thread_kind =
@@ -346,7 +348,17 @@ fn lower_module(
                 .iter()
                 .map(|p| (p.ty, p.mode == ParamMode::Inout))
                 .collect();
-            let abi = abi::classify_fn_for_target(target, &p_pairs, f.ret, types, structs, enums, layouts)?;
+            let abi = abi::classify_fn_for_target(
+                target,
+                &f.name,
+                f.is_extern_c,
+                &p_pairs,
+                f.ret,
+                types,
+                structs,
+                enums,
+                layouts,
+            )?;
 
             let mut llvm_params: Vec<sys::LLVMTypeRef> = Vec::new();
             let mut attr_queue: Vec<(u32, sys::LLVMAttributeRef)> = Vec::new();
@@ -387,9 +399,13 @@ fn lower_module(
                     PassAbi::Ignore => {}
                     PassAbi::IndirectByVal => {
                         let agg_ty = llvm_type(ctx.raw, types, &struct_tys, &enum_tys, ptr_width, p.ty);
+                        let lay = layouts.layout_of_all(p.ty, types, structs, enums);
                         llvm_params.push(ptr_ty);
                         if byval_kind != 0 {
                             attr_queue.push((param_start_idx, sys::LLVMCreateTypeAttribute(ctx.raw, byval_kind, agg_ty)));
+                        }
+                        if align_kind != 0 {
+                            attr_queue.push((param_start_idx, sys::LLVMCreateEnumAttribute(ctx.raw, align_kind, lay.align.max(1))));
                         }
                     }
                     PassAbi::Direct(DirectKind::Scalar) => {
@@ -1247,6 +1263,12 @@ fn lower_module(
                                                 sys::LLVMCreateTypeAttribute(ctx.raw, byval_kind, st_ty),
                                             ));
                                         }
+                                        if align_kind != 0 {
+                                            call_attrs.push((
+                                                llvm_args.len() as u32,
+                                                sys::LLVMCreateEnumAttribute(ctx.raw, align_kind, lay.align.max(1)),
+                                            ));
+                                        }
                                     }
                                     PassAbi::Direct(DirectKind::One(eb)) => {
                                         let eb_ty = llvm_eightbyte_ty(ctx.raw, *eb);
@@ -1764,5 +1786,18 @@ mod tests {
         assert!(obj.len() > 64);
         assert_eq!(&obj[0..4], b"\x7fELF");
         assert_eq!(obj[4], 2);
+    }
+
+    #[test]
+    fn llvm23_smoke_emits_valid_win64_coff_object_format_only() {
+        // NOTE: Verifies COFF container emission and machine field (0x8664) ONLY.
+        // Does NOT constitute native Windows execution verification (requires windows-latest CI).
+        let win = TargetSpec::from_triple("x86_64-pc-windows-msvc").unwrap();
+        let obj = LlvmBackend::smoke_test_object(&win).expect("Win64 COFF smoke emit failed");
+        assert!(
+            win.object_format.validate_for_arch(&obj, win.arch),
+            "emitted object failed COFF x86_64 header check (len={})",
+            obj.len()
+        );
     }
 }

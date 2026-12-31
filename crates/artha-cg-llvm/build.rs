@@ -175,6 +175,169 @@ fn configure_linux(llvm_config: &str, want_static: bool, static_sys_libs: bool) 
     println!("cargo:rustc-link-lib={lib_name}");
 }
 
+fn parse_llvm_config_header(header: &std::path::Path) -> Option<(u32, u32, u32)> {
+    let text = std::fs::read_to_string(header).ok()?;
+    let find_num = |macro_name: &str| -> Option<u32> {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("#define") {
+                let mut parts = rest.split_whitespace();
+                if parts.next() == Some(macro_name) {
+                    return parts.next()?.parse().ok();
+                }
+            }
+        }
+        None
+    };
+    Some((
+        find_num("LLVM_VERSION_MAJOR")?,
+        find_num("LLVM_VERSION_MINOR")?,
+        find_num("LLVM_VERSION_PATCH")?,
+    ))
+}
+
+fn find_windows_llvm_prefix(llvm_config: &str) -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(p) = env::var_os("ARTHA_LLVM_PREFIX") {
+        if !p.is_empty() {
+            candidates.push(std::path::PathBuf::from(p));
+        }
+    }
+    if llvm_config != "llvm-config" {
+        if let Some(bin_dir) = std::path::Path::new(llvm_config).parent() {
+            if let Some(prefix) = bin_dir.parent() {
+                candidates.push(prefix.to_path_buf());
+            }
+        }
+    }
+    // Probe llvm-config.exe if available on PATH (e.g. community/source builds).
+    if let Ok(out) = Command::new(llvm_config).args(["--prefix"]).output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !s.is_empty() {
+                candidates.push(std::path::PathBuf::from(s));
+            }
+        }
+    }
+    if let Some(pf) = env::var_os("ProgramFiles") {
+        candidates.push(std::path::PathBuf::from(pf).join("LLVM"));
+    }
+    if let Some(sd) = env::var_os("SystemDrive") {
+        candidates.push(std::path::PathBuf::from(sd).join("LLVM"));
+    }
+    candidates.into_iter().find(|p| p.join("include").join("llvm-c").join("Core.h").is_file())
+}
+
+fn configure_windows(llvm_config: &str, want_static: bool, _static_sys_libs: bool) {
+    println!("cargo:rerun-if-env-changed=ARTHA_LLVM_PREFIX");
+    let Some(prefix) = find_windows_llvm_prefix(llvm_config) else {
+        panic!(
+            "artha-cg-llvm: could not locate a Windows LLVM installation containing \
+             include/llvm-c/Core.h.\n\
+             Install the official LLVM 23 Windows x64 toolchain (or build from source) \
+             and set ARTHA_LLVM_PREFIX to its root directory (e.g. C:\\Program Files\\LLVM)."
+        );
+    };
+
+    // Verify LLVM version via header (official Windows installers omit llvm-config.exe).
+    let cfg_header = prefix.join("include").join("llvm").join("Config").join("llvm-config.h");
+    if let Some((major, minor, patch)) = parse_llvm_config_header(&cfg_header) {
+        if major < 22 {
+            panic!(
+                "artha-cg-llvm: found LLVM {major}.{minor}.{patch} at '{}', \
+                 but Artha requires LLVM 23.x (minimum 22.x for opaque-pointer C API compatibility).",
+                prefix.display()
+            );
+        }
+        if major != 23 {
+            println!(
+                "cargo:warning=artha-cg-llvm: building against LLVM {major}.{minor}.{patch} at '{}' \
+                 (Linux baseline uses LLVM 23.1.5; disclose version delta in reports).",
+                prefix.display()
+            );
+        }
+    } else if let Ok(out) = Command::new(llvm_config).args(["--version"]).output() {
+        if out.status.success() {
+            let ver = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !ver.starts_with("23.") && !ver.starts_with("22.") {
+                println!(
+                    "cargo:warning=artha-cg-llvm: detected LLVM version '{ver}' (Linux baseline uses LLVM 23.1.5)."
+                );
+            }
+        }
+    }
+
+    let lib_dir = prefix.join("lib");
+    let bin_dir = prefix.join("bin");
+    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+
+    if want_static {
+        // Static linking on Windows requires llvm-config.exe (not bundled in official .exe/.msi).
+        let exe = if prefix.join("bin").join("llvm-config.exe").is_file() {
+            prefix.join("bin").join("llvm-config.exe").to_string_lossy().into_owned()
+        } else {
+            llvm_config.to_owned()
+        };
+        let libs = run_llvm_config(
+            &exe,
+            &[
+                "--link-static",
+                "--libs",
+                "core",
+                "analysis",
+                "passes",
+                "target",
+                "x86codegen",
+                "x86desc",
+                "x86info",
+            ],
+        );
+        for tok in libs.split_whitespace() {
+            if let Some(name) = tok.strip_prefix("-l") {
+                println!("cargo:rustc-link-lib=static={name}");
+            } else if tok.ends_with(".lib") {
+                let p = std::path::Path::new(tok);
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    println!("cargo:rustc-link-lib=static={stem}");
+                }
+            }
+        }
+        let sys_libs = run_llvm_config(&exe, &["--link-static", "--system-libs"]);
+        for tok in sys_libs.split_whitespace() {
+            if let Some(name) = tok.strip_prefix("-l") {
+                println!("cargo:rustc-link-lib={name}");
+            } else if tok.ends_with(".lib") {
+                let p = std::path::Path::new(tok);
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    println!("cargo:rustc-link-lib={stem}");
+                }
+            }
+        }
+        return;
+    }
+
+    // Default dynamic C API link: matches official LLVM Windows installer (`lib/LLVM-C.lib` + `bin/LLVM-C.dll`).
+    let import_lib = lib_dir.join("LLVM-C.lib");
+    if !import_lib.is_file() {
+        panic!(
+            "artha-cg-llvm: found LLVM headers at '{}' but missing '{}'.\n\
+             Verify that the LLVM installation includes the C API import library LLVM-C.lib \
+             (or set ARTHA_LLVM_STATIC=1 with a build providing llvm-config.exe).",
+            prefix.display(),
+            import_lib.display()
+        );
+    }
+    println!("cargo:rustc-link-lib=dylib=LLVM-C");
+    let dll = bin_dir.join("LLVM-C.dll");
+    if !dll.is_file() {
+        println!(
+            "cargo:warning=artha-cg-llvm: expected runtime DLL '{}' was not found; \
+             ensure LLVM-C.dll is available on PATH or beside arthac.exe.",
+            dll.display()
+        );
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=ARTHA_LLVM_STATIC");
@@ -197,10 +360,12 @@ fn main() {
 
     if target_os == "linux" && target_arch == "x86_64" {
         configure_linux(&llvm_config, want_static, static_sys_libs);
+    } else if target_os == "windows" && target_arch == "x86_64" {
+        configure_windows(&llvm_config, want_static, static_sys_libs);
     } else {
         panic!(
             "artha-cg-llvm: host LLVM discovery is not yet implemented for {target_arch}-{target_os} \
-             (currently supported host: x86_64-linux)"
+             (currently supported hosts: x86_64-linux, x86_64-windows)"
         );
     }
 }

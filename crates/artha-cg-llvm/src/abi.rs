@@ -1,10 +1,12 @@
 //! Platform C ABI boundary isolating calling-convention-specific lowering.
 //!
-//! Currently only System V AMD64 (`x86_64-unknown-linux-gnu`) is implemented in
-//! [`crate::sysv`]. Any attempt to classify signatures or emit code for a target
-//! using another calling convention (such as Microsoft x64 or Apple AAPCS64)
-//! returns an explicit [`CodegenError`] — it **never** silently falls back to
-//! System V AMD64.
+//! - `x86_64-unknown-linux-gnu` (`CallingConv::SysVAmd64`): full System V AMD64
+//!   aggregate classification in [`crate::sysv`].
+//! - `x86_64-pc-windows-msvc` (`CallingConv::Win64`): minimal Step 2 scalar C ABI
+//!   + internal indirect aggregates in [`crate::win64`]. Comprehensive C aggregate
+//!   ABI is deferred to Step 3 and fails explicitly.
+//! - macOS targets (`x86_64-apple-darwin`, `aarch64-apple-darwin`): unimplemented;
+//!   refuse to fall back to System V AMD64.
 
 pub use crate::sysv::{DirectKind, Eightbyte, FnAbi, PassAbi, RegClass};
 
@@ -38,6 +40,8 @@ pub fn validate_target_for_codegen(
 /// Refuses to fall back to System V AMD64 for unimplemented calling conventions.
 pub fn classify_fn_for_target(
     target: &TargetSpec,
+    fn_name: &str,
+    is_extern_c: bool,
     param_tys: &[(TypeId, bool /* is_inout */)],
     ret_ty: TypeId,
     types: &TypeInterner,
@@ -54,11 +58,21 @@ pub fn classify_fn_for_target(
                 param_tys, ret_ty, types, structs, enums, layouts,
             ))
         }
-        CallingConv::Win64 => Err(CodegenError::new(format!(
-            "Microsoft x64 calling convention is not yet implemented for target '{}'; \
-             refusing to fall back to System V AMD64 ABI",
-            target.triple
-        ))),
+        CallingConv::Win64 => {
+            target
+                .ensure_c_abi_supported()
+                .map_err(|e| CodegenError::new(e.to_string()))?;
+            crate::win64::classify_fn(
+                fn_name,
+                is_extern_c,
+                param_tys,
+                ret_ty,
+                types,
+                structs,
+                enums,
+                layouts,
+            )
+        }
         CallingConv::Aapcs64Darwin => Err(CodegenError::new(format!(
             "Apple ARM64 (AAPCS64) calling convention is not yet implemented for target '{}'; \
              refusing to fall back to System V AMD64 ABI",
@@ -72,19 +86,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn non_sysv_targets_never_fall_back_to_sysv() {
+    fn unimplemented_targets_never_fall_back_to_sysv() {
         let mut types = TypeInterner::new();
         let mut layouts = LayoutCache::new();
         let params = [(TypeInterner::I32, false)];
 
-        for triple in [
-            "x86_64-pc-windows-msvc",
-            "x86_64-apple-darwin",
-            "aarch64-apple-darwin",
-        ] {
+        for triple in ["x86_64-apple-darwin", "aarch64-apple-darwin"] {
             let target = TargetSpec::from_triple(triple).unwrap();
             let err = classify_fn_for_target(
                 &target,
+                "f",
+                true,
                 &params,
                 TypeInterner::I32,
                 &types,
@@ -105,6 +117,32 @@ mod tests {
         assert!(validate_target_for_codegen(&linux, SanitizeFlags::default()).is_ok());
         assert!(classify_fn_for_target(
             &linux,
+            "f",
+            true,
+            &params,
+            TypeInterner::I32,
+            &types,
+            &[],
+            &[],
+            &mut layouts,
+        )
+        .is_ok());
+
+        let win = TargetSpec::from_triple("x86_64-pc-windows-msvc").unwrap();
+        assert!(validate_target_for_codegen(&win, SanitizeFlags::default()).is_ok());
+        assert!(validate_target_for_codegen(
+            &win,
+            SanitizeFlags {
+                address: true,
+                undefined: false,
+                thread: false
+            }
+        )
+        .is_err());
+        assert!(classify_fn_for_target(
+            &win,
+            "f",
+            true,
             &params,
             TypeInterner::I32,
             &types,
