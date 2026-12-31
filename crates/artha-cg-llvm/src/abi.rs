@@ -2,9 +2,11 @@
 //!
 //! - `x86_64-unknown-linux-gnu` (`CallingConv::SysVAmd64`): full System V AMD64
 //!   aggregate classification in [`crate::sysv`].
-//! - `x86_64-pc-windows-msvc` (`CallingConv::Win64`): minimal Step 2 scalar C ABI
-//!   + internal indirect aggregates in [`crate::win64`]. Comprehensive C aggregate
-//!   ABI is deferred to Step 3 and fails explicitly.
+//! - `x86_64-pc-windows-msvc` (`CallingConv::Win64`): Microsoft x64 scalar and
+//!   `#[repr(C)]` aggregate C ABI classification in [`crate::win64`] (verified
+//!   bidirectionally against `clang-cl` and MSVC `cl.exe` on `windows-latest` CI).
+//!   Non-`#[repr(C)]`, zero-sized, payload-enum, and Artha view types are
+//!   explicitly rejected on `extern "C"` boundaries.
 //! - macOS targets (`x86_64-apple-darwin`, `aarch64-apple-darwin`): unimplemented;
 //!   refuse to fall back to System V AMD64.
 

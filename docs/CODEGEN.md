@@ -77,9 +77,13 @@ Both **dev** and **release** builds initially go through `artha-cg-llvm` via `LL
 
 - **Target support status:**
   - `x86_64-unknown-linux-gnu`: **verified** (ELF64, full System V AMD64 aggregate C ABI in `sysv.rs`, sanitizers).
-  - `x86_64-pc-windows-msvc`: **Step 2 minimal pipeline implemented (unverified pending `windows-latest` CI)** — COFF (`0x8664`), minimal Win64 scalar C ABI + internal `byval`/`sret` aggregates in `win64.rs` (explicitly rejecting `extern "C"` aggregate-by-value until Step 3 and rejecting sanitizers).
+  - `x86_64-pc-windows-msvc`: **Step 3 verified on `windows-latest` CI ([run 52933560536](https://github.com/AchinthyaJ/Artha/actions/runs/52933560536))** — COFF (`0x8664`), isolated Microsoft x64 classifier in `crates/artha-cg-llvm/src/win64.rs` (completely separate from `sysv.rs`):
+    - Sizes `{1, 2, 4, 8}` pass and return as integer registers (`i8`/`i16`/`i32`/`i64` in GPR/`rax`), even for all-float structs (`F4`, `F8`, `Vec2f`).
+    - All other non-zero sizes pass via `PassAbi::IndirectPtr` (plain `ptr align A` pointing to a fresh caller-owned aligned copy, **no** `byval` attribute — preserving MVS mutation isolation) and return via `PassAbi::IndirectSret` (`ptr sret(%T) align A` in `rcx`).
+    - Identical Win64 rules apply to `extern "C"`, `#[no_mangle]`, and internal functions so Artha→C, C→Artha, and callbacks (`fn_addr`) match.
+    - Non-`#[repr(C)]` structs, zero-sized types, tagged payload enums, `Slice`, and `GrowArray` are explicitly rejected on `extern "C"` boundaries; sanitizers remain disabled (`supports_sanitizers = false`).
   - `x86_64-apple-darwin`, `aarch64-apple-darwin`: **unsupported**; fail deterministically via `artha-cg-llvm/src/abi.rs` — never silently falling back to System V AMD64.
-  - Cross-compilation from Linux is rejected in Step 2 (`ensure_native_host`). Target initialization is isolated per `TargetArch` (`sys::init_target`), LLVM version is queried via `LLVMGetVersion`, and LLVM's authoritative `DataLayout` is applied directly from `LLVMTargetMachine`. See [PORTABILITY.md](PORTABILITY.md).
+  - Cross-compilation from Linux is rejected (`ensure_native_host`). Target initialization is isolated per `TargetArch` (`sys::init_target`), LLVM version is queried via `LLVMGetVersion`, and LLVM's authoritative `DataLayout` is applied directly from `LLVMTargetMachine`. See [PORTABILITY.md](PORTABILITY.md).
 - **CPU features:** Match `rustc` flags per Track A/B (`x86-64` baseline vs `x86-64-v3`/`native`, reported separately in [BENCHMARKS.md](BENCHMARKS.md)).
 - **SIMD:** Post-prototype `simd[T; N]` lowers directly to LLVM `<N x T>` vectors.
 - **LTO / PGO:** `DEFERRED` for Dec 29; opt-in `--lto=thin` via `lto.h` for Jan 20 comparison against `rustc -C lto=thin`.

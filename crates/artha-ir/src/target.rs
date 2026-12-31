@@ -326,16 +326,16 @@ impl TargetCapabilities {
         supports_sanitizers: true,
     };
 
-    /// Step 2 minimal native Windows x86-64 capability profile.
+    /// Native Windows x86-64 capability profile (Steps 2 & 3).
     ///
-    /// Codegen, scalar C ABI, and native PE/COFF linking are implemented for
-    /// native Windows hosts (pending CI verification on `windows-latest`).
-    /// Full `extern "C"` aggregate ABI (Step 3) and sanitizers remain disabled.
+    /// Codegen, scalar and `#[repr(C)]` aggregate Microsoft x64 C ABI, and
+    /// native PE/COFF linking are verified on `windows-latest` CI. Sanitizers
+    /// remain disabled on Windows pending runtime toolchain integration.
     pub const WINDOWS_X86_64_MINIMAL: Self = TargetCapabilities {
         supports_codegen: true,
         supports_linking: true,
         supports_c_abi: true,
-        supports_c_aggregate_abi: false,
+        supports_c_aggregate_abi: true,
         supports_sanitizers: false,
     };
 }
@@ -637,7 +637,7 @@ impl TargetSpec {
         Err(TargetError::UnsupportedOperation {
             target: self.triple.clone(),
             operation: "extern \"C\" aggregate ABI",
-            reason: "comprehensive aggregate-by-value C ABI lowering is not yet implemented for this target (deferred to Step 3)",
+            reason: "comprehensive aggregate-by-value C ABI lowering is not yet implemented for this target",
         })
     }
 
@@ -723,11 +723,11 @@ mod tests {
         assert!(win.capabilities().supports_codegen);
         assert!(win.capabilities().supports_linking);
         assert!(win.capabilities().supports_c_abi);
-        assert!(!win.capabilities().supports_c_aggregate_abi);
+        assert!(win.capabilities().supports_c_aggregate_abi);
         assert!(!win.capabilities().supports_sanitizers);
         assert!(win.ensure_codegen_supported().is_ok());
         assert!(win.ensure_c_abi_supported().is_ok());
-        assert!(win.ensure_c_aggregate_abi_supported().is_err());
+        assert!(win.ensure_c_aggregate_abi_supported().is_ok());
         assert!(win.ensure_sanitizers_supported().is_err());
         assert_eq!(win.object_format, ObjectFormat::Coff);
         assert_eq!(win.calling_conv, CallingConv::Win64);
