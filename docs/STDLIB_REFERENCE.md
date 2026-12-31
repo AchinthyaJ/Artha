@@ -1,8 +1,8 @@
 # Artha Standard Library Reference (`STDLIB_REFERENCE.md`)
 
-> **Status:** `IMPLEMENTED` on Linux `x86_64` (`x86_64-unknown-linux-gnu`); **Steps 4A, 4B, 4B.1 & 4C** (`artha.sys.{types,fs,proc,net}`, `artha.path`, `artha.fs`, `artha.io`, `artha.time`, `artha.std.time`, `artha.collections`, `artha.process`, `artha.net`) **`IMPLEMENTED & VERIFIED`** on native Windows `x86_64` (`x86_64-pc-windows-msvc`, CI [run 52959391633](https://github.com/AchinthyaJ/Artha/actions/runs/52959391633)).
-> Platform-dependent OS contracts are isolated behind `stdlib/native/artha_sys.h` with split shims: `artha_fs_{linux,windows}.c` (resources/fs/dir/io), `artha_proc_{linux,windows}.c` (time/env/process), `artha_net_{linux,windows}.c` (TCP/UDP/DNS/poll, `-lws2_32` on Windows only when imported), and `artha_sys_linux.c` (threading/sync/atomics).
-> **Zero mandatory runtime:** binaries only link native C shims and system libraries (`-lm`, `-lpthread`, `-lws2_32`, `-lshell32`, `-lz`, `-lcrypto`, `-lssl`) when the corresponding module is imported.
+> **Status:** `IMPLEMENTED` on Linux `x86_64` (`x86_64-unknown-linux-gnu`) **and** native Windows `x86_64` (`x86_64-pc-windows-msvc`, CI [run 52969558023](https://github.com/AchinthyaJ/Artha/actions/runs/52969558023)) across all stdlib modules (`artha.core`, `artha.alloc`, `artha.bytes`, `artha.parse`, `artha.math`, `artha.time`, `artha.std.time`, `artha.string`, `artha.path`, `artha.collections`, `artha.io`, `artha.fs`, `artha.sys.{types,fs,proc,net}`, `artha.process`, `artha.net`, `artha.thread`, `artha.json`, `artha.toml`, `artha.regex`, `artha.compress`, `artha.crypto`, `artha.tls`).
+> Platform-dependent OS contracts are isolated behind `stdlib/native/artha_sys.h` with split shims: `artha_fs_{linux,windows}.c` (resources/fs/dir/io), `artha_proc_{linux,windows}.c` (time/env/process), `artha_net_{linux,windows}.c` (TCP/UDP/DNS/poll, `-lws2_32` on Windows only when imported), `artha_sys_{linux,windows}.c` (threading/sync/atomics), plus portable `artha_compress.c`, `artha_crypto.c`, and `artha_tls.c` (64-bit `SOCKET`-safe OpenSSL BIO + Windows `ROOT` store).
+> **Zero mandatory runtime:** binaries only link native C shims and system libraries (`-lm`, `-lpthread`, `-lws2_32`, `-lshell32`, `-lz`/`zlib`, `-lcrypto`/`libcrypto`, `-lssl`/`libssl`, `-lcrypt32`) when the corresponding module is imported.
 
 ## Module Index
 
@@ -27,14 +27,14 @@
 | `artha.process` | `stdlib/artha/process.artha` | `artha_proc` + `artha_fs` | `IMPLEMENTED` (Linux + Windows) |
 | `artha.sys.net` | `stdlib/artha/sys/net.artha` | `artha_net` (no `pthread`, `-lws2_32` on Win) | `IMPLEMENTED` (Linux + Windows) |
 | `artha.net` | `stdlib/artha/net.artha` | `artha_net` + `artha_fs` (no `pthread`) | `IMPLEMENTED` (Linux + Windows) |
-| `artha.tls` | `stdlib/artha/tls.artha` | `artha_tls`, `-lssl -lcrypto` | `IMPLEMENTED` (Linux only) |
-| `artha.thread` | `stdlib/artha/thread.artha` | `artha_sys`, `-lpthread` | `IMPLEMENTED` (Linux only) |
+| `artha.tls` | `stdlib/artha/tls.artha` | `artha_tls`, OpenSSL `ssl`/`crypto` (+ Win32 `crypt32`) | `IMPLEMENTED` (Linux + Windows) |
+| `artha.thread` | `stdlib/artha/thread.artha` | `artha_sys` (`-lpthread` Linux / Win32 `SRWLOCK`) | `IMPLEMENTED` (Linux + Windows) |
 | `artha.json` | `stdlib/artha/json.artha` | None | `IMPLEMENTED` |
 | `artha.toml` | `stdlib/artha/toml.artha` | None | `IMPLEMENTED` |
 | `artha.regex` | `stdlib/artha/regex.artha` | None | `IMPLEMENTED` |
-| `artha.compress` | `stdlib/artha/compress.artha` | `artha_compress`, `-lz` | `IMPLEMENTED` |
-| `artha.crypto` | `stdlib/artha/crypto.artha` | `artha_crypto`, `-lcrypto` | `IMPLEMENTED` |
-| `artha.sys` | `stdlib/artha/sys/mod.artha` | `artha_sys`, `-lpthread` | `IMPLEMENTED` |
+| `artha.compress` | `stdlib/artha/compress.artha` | `artha_compress`, `zlib` | `IMPLEMENTED` (Linux + Windows) |
+| `artha.crypto` | `stdlib/artha/crypto.artha` | `artha_crypto`, OpenSSL `crypto` | `IMPLEMENTED` (Linux + Windows) |
+| `artha.sys` | `stdlib/artha/sys/mod.artha` | `artha_sys` (`-lpthread` Linux / Win32) | `IMPLEMENTED` (Linux + Windows) |
 
 ## Safety & Security Contracts
 
