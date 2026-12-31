@@ -1,0 +1,11 @@
+// Must fail explicitly on Windows in Step 2 (artha_sys_windows.c not yet implemented).
+import artha.core.option
+import artha.fs
+
+fn int main():
+    match(read_to_string("nonexistent.txt")):
+        case Result.Ok(_):
+            return 0
+        case Result.Err(_):
+            return 1
+    return 0

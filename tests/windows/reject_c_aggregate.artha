@@ -1,0 +1,11 @@
+// Must fail explicitly on Windows in Step 2 (comprehensive Win64 C aggregate ABI deferred to Step 3).
+#[repr(C)]
+struct Pair:
+    i64 a
+    i64 b
+
+extern "C":
+    fn i64 consume_pair(Pair p)
+
+fn int main():
+    return 0

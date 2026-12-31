@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - "portability/**"
   pull_request:
 
 permissions:
@@ -15,7 +16,7 @@ env:
 
 jobs:
   linux-x86_64:
-    name: Linux x86-64 (supported)
+    name: Linux x86-64 (supported, verified)
     runs-on: ubuntu-24.04
     steps:
       - name: Install build dependencies and LLVM ${{ env.LLVM_MAJOR }}
@@ -51,13 +52,13 @@ jobs:
           ARTHA_LLVM_CONFIG: /usr/lib/llvm-23/bin/llvm-config
         run: cargo build --release --offline -p artha-cli
 
-      - name: Verify host/target rejection for unimplemented targets
+      - name: Verify host/target rejection for cross-compile and unimplemented targets
         run: |
           ./target/release/arthac --version
           ./target/release/arthac --smoke-llvm
           for triple in x86_64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin bogus-target; do
             if ./target/release/arthac tests/run/vertical_slice.artha --target="$triple" --emit-obj -o /tmp/should_fail.o; then
-              echo "ERROR: unsupported target '$triple' unexpectedly succeeded" >&2
+              echo "ERROR: target '$triple' unexpectedly succeeded on Linux host" >&2
               exit 1
             fi
           done
@@ -76,20 +77,126 @@ jobs:
             ./target/release/arthac "$f" -o "/tmp/artha-examples/$base" --opt=o3 --verify-ir --run
           done
 
+  windows-x86_64:
+    name: Windows x86-64 minimal pipeline (Step 2)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      ARTHA_LLVM_PREFIX: C:\Program Files\LLVM
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        run: |
+          rustup toolchain install ${{ env.RUST_VERSION }} --profile minimal
+          rustup default ${{ env.RUST_VERSION }}
+          rustc --version --verbose
+
+      - name: Install LLVM (official Windows x64 installer with LLVM-C.lib / LLVM-C.dll)
+        run: |
+          choco install llvm -y --no-progress
+          $prefix = "C:\Program Files\LLVM"
+          if (-not (Test-Path "$prefix\include\llvm-c\Core.h")) {
+            throw "Missing LLVM C API header at $prefix\include\llvm-c\Core.h"
+          }
+          if (-not (Test-Path "$prefix\lib\LLVM-C.lib")) {
+            throw "Missing LLVM C API import library at $prefix\lib\LLVM-C.lib"
+          }
+          if (-not (Test-Path "$prefix\bin\LLVM-C.dll")) {
+            throw "Missing LLVM C API runtime DLL at $prefix\bin\LLVM-C.dll"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value "$prefix\bin"
+          & "$prefix\bin\clang.exe" --version
+
+      - name: Build release arthac.exe
+        run: |
+          cargo build --release --locked -p artha-cli
+          Copy-Item "$env:ARTHA_LLVM_PREFIX\bin\LLVM-C.dll" "target\release\LLVM-C.dll" -Force
+
+      - name: Verify arthac.exe version and COFF smoke emit
+        run: |
+          .\target\release\arthac.exe --version
+          .\target\release\arthac.exe --smoke-llvm
+
+      - name: Emit and validate COFF x86-64 object header
+        run: |
+          New-Item -ItemType Directory -Force -Path "win out dir" | Out-Null
+          .\target\release\arthac.exe tests\windows\hello_win.artha --opt=o3 --verify-ir --emit-obj -o "win out dir\hello.obj"
+          $bytes = [System.IO.File]::ReadAllBytes("win out dir\hello.obj")
+          $machine = [System.BitConverter]::ToUInt16($bytes, 0)
+          if ($machine -ne 0x8664) {
+            throw ("Unexpected COFF machine type: 0x{0:X4} (expected 0x8664)" -f $machine)
+          }
+          Write-Host ("COFF x86-64 object ok ({0} bytes)" -f $bytes.Length)
+
+      - name: Compile, link, execute acceptance programs (dev & o3) and compare vs C
+        run: |
+          $outDir = "win out dir"
+          foreach ($opt in @("dev", "o3")) {
+            .\target\release\arthac.exe tests\windows\hello_win.artha --opt=$opt --verify-ir -o "$outDir\hello_$opt.exe"
+            $hello = (& "$outDir\hello_$opt.exe").Trim()
+            if ($LASTEXITCODE -ne 0 -or $hello -ne "Hello, Windows!") {
+              throw "hello_win ($opt) failed: exit=$LASTEXITCODE out='$hello'"
+            }
+
+            .\target\release\arthac.exe tests\windows\win_core_acceptance.artha --opt=$opt --verify-ir -o "$outDir\core_$opt.exe"
+            $core = (& "$outDir\core_$opt.exe").Trim()
+            if ($LASTEXITCODE -ne 0) {
+              throw "win_core_acceptance ($opt) exited with $LASTEXITCODE"
+            }
+
+            & "$env:ARTHA_LLVM_PREFIX\bin\clang.exe" -O2 tests\windows\win_core_ref.c -o "$outDir\core_ref.exe"
+            $ref = (& "$outDir\core_ref.exe").Trim()
+            if ($core -ne $ref) {
+              throw "win_core_acceptance ($opt) mismatch: artha='$core' vs c='$ref'"
+            }
+
+            .\target\release\arthac.exe tests\windows\win_exit_ok.artha --opt=$opt --verify-ir -o "$outDir\ok_$opt.exe"
+            & "$outDir\ok_$opt.exe"
+            if ($LASTEXITCODE -ne 0) { throw "win_exit_ok ($opt) returned $LASTEXITCODE" }
+
+            .\target\release\arthac.exe tests\windows\win_exit_nonzero.artha --opt=$opt --verify-ir -o "$outDir\nz_$opt.exe"
+            & "$outDir\nz_$opt.exe"
+            if ($LASTEXITCODE -ne 42) { throw "win_exit_nonzero ($opt) returned $LASTEXITCODE (expected 42)" }
+            Write-Host "Acceptance ($opt) PASSED: $core"
+          }
+
+      - name: Verify explicit rejection of unsupported Windows features
+        run: |
+          $outDir = "win out dir"
+          .\target\release\arthac.exe tests\windows\reject_sys.artha -o "$outDir\reject_sys.exe" 2>&1 | Tee-Object -Variable out1
+          if ($LASTEXITCODE -eq 0) { throw "reject_sys.artha unexpectedly succeeded on Windows" }
+
+          .\target\release\arthac.exe tests\windows\reject_c_aggregate.artha --emit-obj -o "$outDir\reject_agg.obj" 2>&1 | Tee-Object -Variable out2
+          if ($LASTEXITCODE -eq 0) { throw "reject_c_aggregate.artha unexpectedly succeeded on Windows" }
+
+          .\target\release\arthac.exe tests\windows\hello_win.artha --sanitize=address -o "$outDir\san.exe" 2>&1 | Tee-Object -Variable out3
+          if ($LASTEXITCODE -eq 0) { throw "--sanitize=address unexpectedly succeeded on Windows" }
+
+          .\target\release\arthac.exe tests\windows\hello_win.artha --target=aarch64-apple-darwin --emit-obj -o "$outDir\mac.o" 2>&1 | Tee-Object -Variable out4
+          if ($LASTEXITCODE -eq 0) { throw "aarch64-apple-darwin unexpectedly succeeded on Windows" }
+
+      - name: Run Windows-applicable Rust tests
+        run: |
+          cargo test --locked -p artha-syntax -p artha-sema -p artha-ir -p artha-cg-llvm
+          cargo test --locked -p artha-driver --lib
+          cargo test --locked -p artha-driver --test windows_acceptance
+
+      - name: Upload Windows build artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arthac-windows-x86_64
+          path: |
+            target/release/arthac.exe
+            target/release/LLVM-C.dll
+          if-no-files-found: warn
+
 # ---------------------------------------------------------------------------
-# Future cross-platform CI runners (NOT enabled until backends & shims land):
-#
-# Do NOT add placeholder jobs that report green without actually building and
-# executing Artha binaries on the target OS.
-#
-# Planned runners (documented in docs/PORTABILITY.md):
-#   - windows-x86_64 (runs-on: windows-latest):
-#       x86_64-pc-windows-msvc, LLVM C API discovery, MSVC/lld-link,
-#       Microsoft x64 C ABI suite, artha_sys_windows.c
-#   - macos-x86_64 (runs-on: macos-15-intel):
-#       x86_64-apple-darwin, Homebrew LLVM, Mach-O ld64/lld,
-#       Darwin SysV x86-64 ABI suite, artha_sys_macos.c
-#   - macos-aarch64 (runs-on: macos-15):
-#       aarch64-apple-darwin, Homebrew LLVM, AArch64 LLVM backend,
-#       Apple AAPCS64 ABI suite, artha_sys_macos.c
+# Future macOS CI runners (NOT enabled until macOS backends & shims land):
+#   - macos-x86_64 (runs-on: macos-15-intel)
+#   - macos-aarch64 (runs-on: macos-15)
 # ---------------------------------------------------------------------------

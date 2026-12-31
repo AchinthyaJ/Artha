@@ -1,0 +1,3 @@
+fn int main():
+    output("Hello, Windows!")
+    return 0
