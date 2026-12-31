@@ -8,9 +8,11 @@
 
 #include "artha_sys.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -508,11 +510,112 @@ int32_t artha_proc_wait_res(const ArthaResource *proc, int32_t timeout_ms, Artha
     return artha_proc_wait((int32_t)(int64_t)proc->raw, timeout_ms, out);
 }
 
+typedef struct PidList {
+    pid_t *items;
+    size_t len;
+    size_t cap;
+} PidList;
+
+static void pidlist_push(PidList *pl, pid_t p) {
+    if (pl->len == pl->cap) {
+        size_t ncap = pl->cap ? pl->cap * 2 : 16;
+        pid_t *ni = (pid_t *)realloc(pl->items, ncap * sizeof(pid_t));
+        if (!ni) return;
+        pl->items = ni;
+        pl->cap = ncap;
+    }
+    pl->items[pl->len++] = p;
+}
+
+static pid_t read_ppid_proc(pid_t pid) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    char buf[512];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (n == 0) return -1;
+    buf[n] = '\0';
+    char *rp = strrchr(buf, ')');
+    if (!rp) return -1;
+    char state = 0;
+    int ppid = -1;
+    if (sscanf(rp + 2, "%c %d", &state, &ppid) != 2) return -1;
+    return (pid_t)ppid;
+}
+
+static void collect_descendants_linux(pid_t root, PidList *out) {
+    DIR *d = opendir("/proc");
+    if (!d) return;
+    /* BFS queue starting at root */
+    PidList queue = {0};
+    pidlist_push(&queue, root);
+    typedef struct Edge { pid_t pid; pid_t ppid; } Edge;
+    Edge *edges = NULL;
+    size_t elen = 0, ecap = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        char *endp = NULL;
+        long v = strtol(ent->d_name, &endp, 10);
+        if (!endp || *endp != '\0' || v <= 0) continue;
+        pid_t pp = read_ppid_proc((pid_t)v);
+        if (pp <= 0) continue;
+        if (elen == ecap) {
+            size_t nc = ecap ? ecap * 2 : 128;
+            Edge *ne = (Edge *)realloc(edges, nc * sizeof(Edge));
+            if (!ne) break;
+            edges = ne;
+            ecap = nc;
+        }
+        edges[elen].pid = (pid_t)v;
+        edges[elen].ppid = pp;
+        elen++;
+    }
+    closedir(d);
+
+    for (size_t qi = 0; qi < queue.len; qi++) {
+        pid_t cur = queue.items[qi];
+        for (size_t ei = 0; ei < elen; ei++) {
+            if (edges[ei].ppid == cur && edges[ei].pid != root) {
+                pid_t ch = edges[ei].pid;
+                int seen = 0;
+                for (size_t s = 0; s < queue.len; s++) {
+                    if (queue.items[s] == ch) { seen = 1; break; }
+                }
+                if (!seen) {
+                    pidlist_push(&queue, ch);
+                    pidlist_push(out, ch);
+                }
+            }
+        }
+    }
+    free(edges);
+    free(queue.items);
+}
+
 int32_t artha_proc_kill(int32_t pid, int32_t sig, int32_t process_group) {
     if (pid <= 0) return ARTHA_ERR_INVALID;
     if (sig <= 0) sig = SIGTERM;
-    pid_t target = process_group ? -(pid_t)pid : (pid_t)pid;
-    if (kill(target, sig) != 0) return proc_errno_to_code(errno);
+    if (!process_group) {
+        if (kill((pid_t)pid, sig) != 0) return proc_errno_to_code(errno);
+        return ARTHA_OK;
+    }
+    /* Freeze root while collecting descendants (each child runs in its own pgid). */
+    kill((pid_t)pid, SIGSTOP);
+    PidList desc = {0};
+    collect_descendants_linux((pid_t)pid, &desc);
+    int rc = kill(-(pid_t)pid, sig);
+    int saved = errno;
+    for (size_t i = desc.len; i > 0; i--) {
+        kill(-desc.items[i - 1], sig);
+        kill(desc.items[i - 1], sig);
+    }
+    free(desc.items);
+    if (sig != SIGKILL && sig != SIGSTOP) {
+        kill((pid_t)pid, SIGCONT);
+    }
+    if (rc != 0 && desc.len == 0) return proc_errno_to_code(saved);
     return ARTHA_OK;
 }
 
@@ -521,6 +624,130 @@ int32_t artha_proc_kill_res(const ArthaResource *proc, int32_t sig, int32_t proc
         return ARTHA_ERR_INVALID;
     }
     return artha_proc_kill((int32_t)(int64_t)proc->raw, sig, process_group);
+}
+
+int32_t artha_proc_close_res(ArthaResource *proc) {
+    if (!proc) return ARTHA_ERR_INVALID;
+    if (proc->kind == ARTHA_RES_NONE || proc->raw == ARTHA_INVALID_HANDLE_VALUE) {
+        reset_res(proc);
+        return ARTHA_OK;
+    }
+    if (proc->kind != ARTHA_RES_PROCESS) return ARTHA_ERR_INVALID;
+    reset_res(proc);
+    return ARTHA_OK;
+}
+
+typedef struct ByteVec {
+    uint8_t *ptr;
+    size_t len;
+    size_t cap;
+} ByteVec;
+
+static int bv_append(ByteVec *v, const uint8_t *src, size_t n) {
+    if (n == 0) return 1;
+    if (n > SIZE_MAX - v->len) return 0;
+    size_t need = v->len + n;
+    if (need > v->cap) {
+        size_t ncap = v->cap ? v->cap * 2 : 4096;
+        while (ncap < need) {
+            if (ncap > SIZE_MAX / 2) { ncap = need; break; }
+            ncap *= 2;
+        }
+        uint8_t *np = (uint8_t *)realloc(v->ptr, ncap);
+        if (!np) return 0;
+        v->ptr = np;
+        v->cap = ncap;
+    }
+    memcpy(v->ptr + v->len, src, n);
+    v->len += n;
+    return 1;
+}
+
+void artha_proc_free_buf(uint8_t *buf) {
+    free(buf);
+}
+
+int32_t artha_proc_drain_pipes(
+    ArthaResource *out_res, ArthaResource *err_res,
+    uint8_t **out_buf, size_t *out_len,
+    uint8_t **err_buf, size_t *err_len)
+{
+    if (!out_buf || !out_len || !err_buf || !err_len) return ARTHA_ERR_INVALID;
+    *out_buf = NULL; *out_len = 0;
+    *err_buf = NULL; *err_len = 0;
+
+    int out_fd = -1, err_fd = -1;
+    if (out_res && out_res->kind == ARTHA_RES_FILE && out_res->raw != ARTHA_INVALID_HANDLE_VALUE) {
+        out_fd = (int)(int64_t)out_res->raw;
+    }
+    if (err_res && err_res->kind == ARTHA_RES_FILE && err_res->raw != ARTHA_INVALID_HANDLE_VALUE) {
+        err_fd = (int)(int64_t)err_res->raw;
+    }
+
+    ByteVec ov = {0}, ev = {0};
+    uint8_t chunk[16384];
+    int32_t rc = ARTHA_OK;
+
+    while (out_fd >= 0 || err_fd >= 0) {
+        struct pollfd pfds[2];
+        int pmap[2];
+        nfds_t nfds = 0;
+        if (out_fd >= 0) {
+            pfds[nfds].fd = out_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            pmap[nfds] = 0;
+            nfds++;
+        }
+        if (err_fd >= 0) {
+            pfds[nfds].fd = err_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            pmap[nfds] = 1;
+            nfds++;
+        }
+        int pr = poll(pfds, nfds, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            rc = proc_errno_to_code(errno);
+            break;
+        }
+        for (nfds_t i = 0; i < nfds; i++) {
+            if (pfds[i].revents == 0) continue;
+            int is_err = pmap[i];
+            int fd = pfds[i].fd;
+            ssize_t n;
+            do {
+                n = read(fd, chunk, sizeof(chunk));
+            } while (n < 0 && errno == EINTR);
+            if (n > 0) {
+                if (!bv_append(is_err ? &ev : &ov, chunk, (size_t)n)) {
+                    rc = ARTHA_ERR_OOM;
+                    goto done;
+                }
+            } else if (n == 0) {
+                if (is_err) { close(err_fd); err_fd = -1; }
+                else { close(out_fd); out_fd = -1; }
+            } else {
+                rc = proc_errno_to_code(errno);
+                goto done;
+            }
+        }
+    }
+
+done:
+    if (out_fd >= 0) close(out_fd);
+    if (err_fd >= 0) close(err_fd);
+    if (out_res) reset_res(out_res);
+    if (err_res) reset_res(err_res);
+    if (rc != ARTHA_OK) {
+        free(ov.ptr);
+        free(ev.ptr);
+        return rc;
+    }
+    *out_buf = ov.ptr; *out_len = ov.len;
+    *err_buf = ev.ptr; *err_len = ev.len;
+    return ARTHA_OK;
 }
 
 void artha_proc_exit(int32_t code) {

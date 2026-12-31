@@ -1,23 +1,27 @@
 /*
  * Artha Standard Library — Windows Native Time, Env & Process Shim (artha_proc_windows.c)
  *
- * Implements time, command-line args, environment variables, and child-process
- * APIs declared in artha_sys.h using pure Win32 Unicode (*W) APIs.
- *
- * Security & correctness invariants:
- *   - Arguments are quoted with Microsoft's exact CommandLineToArgvW inverse
- *     rules and passed directly to CreateProcessW — NEVER through cmd.exe.
- *   - Child process HANDLEs are stored verbatim in ArthaResource.raw (uint64_t)
- *     with kind = ARTHA_RES_PROCESS; captured pipes use kind = ARTHA_RES_FILE.
- *   - Parent pipe read ends are marked non-inheritable; child write ends are
- *     closed in the parent immediately after CreateProcessW so EOF works cleanly.
- *   - UTC calendar math uses exact Gregorian integer arithmetic (no CRT range/TZ quirks).
- *   - Note: kill_group on Windows terminates the child process handle via
- *     TerminateProcess (Job-Object tree killing is deferred).
+ * Hardened Step 4B.1 implementation using pure Win32 Unicode (*W) APIs:
+ *   - Process-tree containment via Job Objects (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).
+ *     Children are created CREATE_SUSPENDED, assigned to their Job Object before
+ *     resuming, so no grandchild can escape. kill_group calls TerminateJobObject
+ *     and NEVER silently falls back to TerminateProcess on only the immediate child.
+ *     If Job Object creation/assignment fails, spawn fails explicitly and cleans up.
+ *   - Restricted handle inheritance via PROC_THREAD_ATTRIBUTE_HANDLE_LIST +
+ *     EXTENDED_STARTUPINFO_PRESENT (safe under concurrent multi-threaded spawns).
+ *   - Exact Microsoft CommandLineToArgvW inverse quoting (never cmd.exe); rejects
+ *     quotes in executable path and sorts custom Unicode environment blocks
+ *     case-insensitively with CompareStringOrdinal as required by CreateProcessW.
+ *   - Deadlock-free simultaneous stdout/stderr draining via PeekNamedPipe.
+ *   - ArthaResource(ARTHA_RES_PROCESS) holds an owned ArthaWinProc* containing
+ *     both hProcess and hJob; must be closed via artha_proc_close_res.
  */
 
 #ifdef _WIN32
 
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -35,6 +39,12 @@
 #include <string.h>
 #include <wchar.h>
 
+typedef struct ArthaWinProc {
+    HANDLE process;
+    HANDLE job;
+    DWORD pid;
+} ArthaWinProc;
+
 static int32_t winerr_to_proc_code(DWORD err) {
     switch (err) {
         case ERROR_SUCCESS: return ARTHA_OK;
@@ -45,9 +55,13 @@ static int32_t winerr_to_proc_code(DWORD err) {
         case ERROR_ACCESS_DENIED:
         case ERROR_PRIVILEGE_NOT_HELD:
             return ARTHA_ERR_PERM;
+        case ERROR_DIRECTORY:
+            return ARTHA_ERR_NOT_DIR;
         case ERROR_INVALID_PARAMETER:
         case ERROR_INVALID_NAME:
         case ERROR_INVALID_HANDLE:
+        case ERROR_BAD_PATHNAME:
+        case ERROR_FILENAME_EXCED_RANGE:
             return ARTHA_ERR_INVALID;
         case ERROR_NOT_ENOUGH_MEMORY:
         case ERROR_OUTOFMEMORY:
@@ -55,6 +69,8 @@ static int32_t winerr_to_proc_code(DWORD err) {
         case ERROR_INSUFFICIENT_BUFFER:
         case ERROR_MORE_DATA:
             return ARTHA_ERR_TOO_LARGE;
+        case ERROR_NOT_SUPPORTED:
+            return ARTHA_ERR_UNSUPPORTED;
         case WAIT_TIMEOUT:
             return ARTHA_ERR_TIMEOUT;
         default:
@@ -70,7 +86,7 @@ static void reset_res(ArthaResource *r) {
     }
 }
 
-static WCHAR *utf8_to_wide_proc(const uint8_t *src, size_t len, int32_t *out_err) {
+static WCHAR *utf8_to_wide_proc(const uint8_t *src, size_t len, int normalize_path, int32_t *out_err) {
     if ((!src && len > 0) || len >= (size_t)INT_MAX / 2) {
         if (out_err) *out_err = ARTHA_ERR_INVALID;
         return NULL;
@@ -97,6 +113,22 @@ static WCHAR *utf8_to_wide_proc(const uint8_t *src, size_t len, int32_t *out_err
         return NULL;
     }
     w[wlen] = L'\0';
+
+    if (normalize_path && !(wlen >= 4 && w[0] == L'\\' && w[1] == L'\\' && w[2] == L'?' && w[3] == L'\\')) {
+        for (int i = 0; i < wlen; i++) {
+            if (w[i] == L'/') w[i] = L'\\';
+        }
+        if (wlen >= 240 && wlen >= 3 && w[1] == L':' && w[2] == L'\\') {
+            WCHAR *ext = (WCHAR *)malloc(((size_t)wlen + 5) * sizeof(WCHAR));
+            if (ext) {
+                memcpy(ext, L"\\\\?\\", 4 * sizeof(WCHAR));
+                memcpy(ext + 4, w, (size_t)wlen * sizeof(WCHAR));
+                ext[4 + wlen] = L'\0';
+                free(w);
+                return ext;
+            }
+        }
+    }
     return w;
 }
 
@@ -168,7 +200,6 @@ int32_t artha_time_realtime_ns(int64_t *out_sec, int64_t *out_nsec) {
 
 int32_t artha_time_sleep_ns(uint64_t ns) {
     if (ns == 0) return ARTHA_OK;
-    /* Round nonzero sub-millisecond waits up to 1 ms so callers never busy-spin. */
     uint64_t ms = (ns + 999999ULL) / 1000000ULL;
     while (ms > 0) {
         DWORD chunk = (ms > 0xFFFFFFF0ULL) ? 0xFFFFFFF0u : (DWORD)ms;
@@ -261,14 +292,13 @@ int32_t artha_proc_arg_at(int32_t index, uint8_t *buf, size_t cap, size_t *out_l
 int32_t artha_proc_getenv(const uint8_t *name, size_t n_len, uint8_t *buf, size_t cap, size_t *out_len) {
     if (n_len == 0 || !out_len) return ARTHA_ERR_INVALID;
     int32_t err = ARTHA_OK;
-    WCHAR *wname = utf8_to_wide_proc(name, n_len, &err);
+    WCHAR *wname = utf8_to_wide_proc(name, n_len, 0, &err);
     if (!wname) return err;
     DWORD need = GetEnvironmentVariableW(wname, NULL, 0);
     if (need == 0) {
         DWORD werr = GetLastError();
         free(wname);
         if (werr == ERROR_ENVVAR_NOT_FOUND) return ARTHA_ERR_NOT_FOUND;
-        /* Empty environment variable value exists with length 0 */
         if (werr == ERROR_SUCCESS) { *out_len = 0; return ARTHA_OK; }
         return winerr_to_proc_code(werr);
     }
@@ -292,9 +322,9 @@ int32_t artha_proc_setenv(const uint8_t *name, size_t n_len, const uint8_t *val,
         if (name[i] == '=') return ARTHA_ERR_INVALID;
     }
     int32_t err = ARTHA_OK;
-    WCHAR *wname = utf8_to_wide_proc(name, n_len, &err);
+    WCHAR *wname = utf8_to_wide_proc(name, n_len, 0, &err);
     if (!wname) return err;
-    WCHAR *wval = utf8_to_wide_proc(val, v_len, &err);
+    WCHAR *wval = utf8_to_wide_proc(val, v_len, 0, &err);
     if (!wval) { free(wname); return err; }
     BOOL ok = SetEnvironmentVariableW(wname, wval);
     DWORD werr = GetLastError();
@@ -309,7 +339,7 @@ int32_t artha_proc_unsetenv(const uint8_t *name, size_t n_len) {
         if (name[i] == '=') return ARTHA_ERR_INVALID;
     }
     int32_t err = ARTHA_OK;
-    WCHAR *wname = utf8_to_wide_proc(name, n_len, &err);
+    WCHAR *wname = utf8_to_wide_proc(name, n_len, 0, &err);
     if (!wname) return err;
     BOOL ok = SetEnvironmentVariableW(wname, NULL);
     DWORD werr = GetLastError();
@@ -322,7 +352,7 @@ int32_t artha_proc_pid(void) {
     return (int32_t)GetCurrentProcessId();
 }
 
-/* ---- Dynamic wide string builder for CreateProcessW command line & env ---- */
+/* ---- Dynamic buffers, CommandLineToArgvW quoting & sorted env block ---- */
 
 typedef struct WBuf {
     WCHAR *ptr;
@@ -335,7 +365,10 @@ static int wbuf_reserve(WBuf *b, size_t extra) {
     size_t need = b->len + extra + 1;
     if (need <= b->cap) return 1;
     size_t ncap = b->cap ? b->cap * 2 : 128;
-    while (ncap < need) ncap *= 2;
+    while (ncap < need) {
+        if (ncap > SIZE_MAX / 2) { ncap = need; break; }
+        ncap *= 2;
+    }
     WCHAR *np = (WCHAR *)realloc(b->ptr, ncap * sizeof(WCHAR));
     if (!np) return 0;
     b->ptr = np;
@@ -356,6 +389,32 @@ static int wbuf_append(WBuf *b, const WCHAR *s, size_t n) {
     memcpy(b->ptr + b->len, s, n * sizeof(WCHAR));
     b->len += n;
     b->ptr[b->len] = L'\0';
+    return 1;
+}
+
+typedef struct ByteVec {
+    uint8_t *ptr;
+    size_t len;
+    size_t cap;
+} ByteVec;
+
+static int bv_append(ByteVec *v, const uint8_t *src, size_t n) {
+    if (n == 0) return 1;
+    if (n > SIZE_MAX - v->len) return 0;
+    size_t need = v->len + n;
+    if (need > v->cap) {
+        size_t ncap = v->cap ? v->cap * 2 : 4096;
+        while (ncap < need) {
+            if (ncap > SIZE_MAX / 2) { ncap = need; break; }
+            ncap *= 2;
+        }
+        uint8_t *np = (uint8_t *)realloc(v->ptr, ncap);
+        if (!np) return 0;
+        v->ptr = np;
+        v->cap = ncap;
+    }
+    memcpy(v->ptr + v->len, src, n);
+    v->len += n;
     return 1;
 }
 
@@ -403,7 +462,14 @@ static WCHAR *build_win_cmdline(
     const uint8_t *args_packed, size_t args_packed_len, int32_t argc,
     int32_t *out_err)
 {
-    WCHAR *wprog = utf8_to_wide_proc(prog, prog_len, out_err);
+    /* Reject quotes in executable path so argv[0] cannot be ambiguous. */
+    for (size_t i = 0; i < prog_len; i++) {
+        if (prog[i] == '"') {
+            if (out_err) *out_err = ARTHA_ERR_INVALID;
+            return NULL;
+        }
+    }
+    WCHAR *wprog = utf8_to_wide_proc(prog, prog_len, 0, out_err);
     if (!wprog) return NULL;
     WBuf cmd = {0};
     if (!append_win32_arg_quoted(&cmd, wprog)) {
@@ -428,7 +494,7 @@ static WCHAR *build_win_cmdline(
             if (out_err) *out_err = ARTHA_ERR_INVALID;
             return NULL;
         }
-        WCHAR *wa = utf8_to_wide_proc(args_packed + off, (size_t)slen, out_err);
+        WCHAR *wa = utf8_to_wide_proc(args_packed + off, (size_t)slen, 0, out_err);
         off += (size_t)slen;
         if (!wa) { free(cmd.ptr); return NULL; }
         if (!wbuf_push(&cmd, L' ') || !append_win32_arg_quoted(&cmd, wa)) {
@@ -441,6 +507,19 @@ static WCHAR *build_win_cmdline(
     return cmd.ptr;
 }
 
+static int cmp_env_entry_ci(const void *a, const void *b) {
+    const WCHAR *sa = *(const WCHAR *const *)a;
+    const WCHAR *sb = *(const WCHAR *const *)b;
+    const WCHAR *ea = wcschr(sa, L'=');
+    const WCHAR *eb = wcschr(sb, L'=');
+    int la = ea ? (int)(ea - sa) : (int)wcslen(sa);
+    int lb = eb ? (int)(eb - sb) : (int)wcslen(sb);
+    int r = CompareStringOrdinal(sa, la, sb, lb, TRUE);
+    if (r == CSTR_LESS_THAN) return -1;
+    if (r == CSTR_GREATER_THAN) return 1;
+    return 0;
+}
+
 static WCHAR *build_win_env_block(const uint8_t *env_packed, size_t env_packed_len, int32_t envc, int32_t *out_err) {
     WBuf block = {0};
     if (envc == 0) {
@@ -451,37 +530,99 @@ static WCHAR *build_win_env_block(const uint8_t *env_packed, size_t env_packed_l
         }
         return block.ptr;
     }
+    WCHAR **entries = (WCHAR **)calloc((size_t)envc, sizeof(WCHAR *));
+    if (!entries) {
+        if (out_err) *out_err = ARTHA_ERR_OOM;
+        return NULL;
+    }
     size_t off = 0;
     for (int32_t i = 0; i < envc; i++) {
         if (off + 4 > env_packed_len) {
-            free(block.ptr);
             if (out_err) *out_err = ARTHA_ERR_INVALID;
-            return NULL;
+            goto fail;
         }
         uint32_t slen = 0;
         memcpy(&slen, env_packed + off, 4);
         off += 4;
         if (off + (size_t)slen > env_packed_len) {
-            free(block.ptr);
             if (out_err) *out_err = ARTHA_ERR_INVALID;
-            return NULL;
+            goto fail;
         }
-        WCHAR *we = utf8_to_wide_proc(env_packed + off, (size_t)slen, out_err);
+        WCHAR *we = utf8_to_wide_proc(env_packed + off, (size_t)slen, 0, out_err);
         off += (size_t)slen;
-        if (!we) { free(block.ptr); return NULL; }
-        if (!wbuf_append(&block, we, wcslen(we)) || !wbuf_push(&block, L'\0')) {
-            free(we); free(block.ptr);
-            if (out_err) *out_err = ARTHA_ERR_OOM;
-            return NULL;
+        if (!we) goto fail;
+        /* Require non-empty key followed by '=' */
+        const WCHAR *eq = wcschr(we, L'=');
+        if (!eq || eq == we) {
+            free(we);
+            if (out_err) *out_err = ARTHA_ERR_INVALID;
+            goto fail;
         }
-        free(we);
+        entries[i] = we;
+    }
+    /* CreateProcessW requires custom Unicode env blocks sorted case-insensitively. */
+    qsort(entries, (size_t)envc, sizeof(WCHAR *), cmp_env_entry_ci);
+    for (int32_t i = 0; i < envc; i++) {
+        if (!wbuf_append(&block, entries[i], wcslen(entries[i])) || !wbuf_push(&block, L'\0')) {
+            if (out_err) *out_err = ARTHA_ERR_OOM;
+            goto fail;
+        }
     }
     if (!wbuf_push(&block, L'\0')) {
-        free(block.ptr);
         if (out_err) *out_err = ARTHA_ERR_OOM;
-        return NULL;
+        goto fail;
     }
+    for (int32_t i = 0; i < envc; i++) free(entries[i]);
+    free(entries);
     return block.ptr;
+
+fail:
+    for (int32_t i = 0; i < envc; i++) free(entries[i]);
+    free(entries);
+    free(block.ptr);
+    return NULL;
+}
+
+static void add_unique_handle(HANDLE *list, DWORD *count, HANDLE h) {
+    if (!h || h == INVALID_HANDLE_VALUE) return;
+    for (DWORD i = 0; i < *count; i++) {
+        if (list[i] == h) return;
+    }
+    list[*count] = h;
+    (*count)++;
+}
+
+static HANDLE open_inheritable_nul(DWORD access) {
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+    return CreateFileW(
+        L"NUL",
+        access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &sa,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+}
+
+static HANDLE pick_std_handle_for_inherit(DWORD std_id, DWORD nul_access, HANDLE *tmp_close_out) {
+    *tmp_close_out = INVALID_HANDLE_VALUE;
+    HANDLE h = GetStdHandle(std_id);
+    if (h && h != INVALID_HANDLE_VALUE) {
+        DWORD flags = 0;
+        if (GetHandleInformation(h, &flags) && (flags & HANDLE_FLAG_INHERIT) != 0) {
+            return h;
+        }
+    }
+    HANDLE nul = open_inheritable_nul(nul_access);
+    if (nul != INVALID_HANDLE_VALUE) {
+        *tmp_close_out = nul;
+        return nul;
+    }
+    return INVALID_HANDLE_VALUE;
 }
 
 int32_t artha_proc_spawn_res(
@@ -501,117 +642,226 @@ int32_t artha_proc_spawn_res(
     }
     *out_pid = -1;
 
-    int32_t err = ARTHA_OK;
-    WCHAR *cmdline = build_win_cmdline(prog, prog_len, args_packed, args_packed_len, argc, &err);
-    if (!cmdline) return err;
-
+    int32_t rc = ARTHA_OK;
+    WCHAR *cmdline = NULL;
     WCHAR *wcwd = NULL;
-    if (cwd_len > 0) {
-        wcwd = utf8_to_wide_proc(cwd, cwd_len, &err);
-        if (!wcwd) { free(cmdline); return err; }
-    }
-
     WCHAR *env_block = NULL;
+    HANDLE out_r = INVALID_HANDLE_VALUE, out_w = INVALID_HANDLE_VALUE;
+    HANDLE err_r = INVALID_HANDLE_VALUE, err_w = INVALID_HANDLE_VALUE;
+    HANDLE tmp_in = INVALID_HANDLE_VALUE, tmp_out = INVALID_HANDLE_VALUE, tmp_err = INVALID_HANDLE_VALUE;
+    HANDLE job = NULL;
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = NULL;
+    int attr_inited = 0;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    ArthaWinProc *wp = NULL;
+
+    cmdline = build_win_cmdline(prog, prog_len, args_packed, args_packed_len, argc, &rc);
+    if (!cmdline) goto cleanup;
+
+    if (cwd_len > 0) {
+        wcwd = utf8_to_wide_proc(cwd, cwd_len, 1, &rc);
+        if (!wcwd) goto cleanup;
+    }
     if (envc >= 0) {
-        env_block = build_win_env_block(env_packed, env_packed_len, envc, &err);
-        if (!env_block) { free(wcwd); free(cmdline); return err; }
+        env_block = build_win_env_block(env_packed, env_packed_len, envc, &rc);
+        if (!env_block) goto cleanup;
     }
 
+    /* 1. Create Job Object enforcing managed process-tree containment. */
+    job = CreateJobObjectW(NULL, NULL);
+    if (!job) {
+        rc = ARTHA_ERR_UNSUPPORTED;
+        goto cleanup;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+    memset(&jeli, 0, sizeof(jeli));
+    jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
+        rc = ARTHA_ERR_UNSUPPORTED;
+        goto cleanup;
+    }
+
+    /* 2. Create pipes with non-inheritable parent read ends. */
     SECURITY_ATTRIBUTES sa;
     sa.nLength = sizeof(sa);
     sa.lpSecurityDescriptor = NULL;
     sa.bInheritHandle = TRUE;
 
-    HANDLE out_r = INVALID_HANDLE_VALUE, out_w = INVALID_HANDLE_VALUE;
-    HANDLE err_r = INVALID_HANDLE_VALUE, err_w = INVALID_HANDLE_VALUE;
-
     if (capture_out) {
         if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
-            DWORD werr = GetLastError();
-            free(env_block); free(wcwd); free(cmdline);
-            return winerr_to_proc_code(werr);
+            rc = winerr_to_proc_code(GetLastError());
+            goto cleanup;
         }
-        SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+        if (!SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0)) {
+            rc = winerr_to_proc_code(GetLastError());
+            goto cleanup;
+        }
     }
     if (capture_err) {
         if (!CreatePipe(&err_r, &err_w, &sa, 0)) {
-            DWORD werr = GetLastError();
-            if (out_r != INVALID_HANDLE_VALUE) CloseHandle(out_r);
-            if (out_w != INVALID_HANDLE_VALUE) CloseHandle(out_w);
-            free(env_block); free(wcwd); free(cmdline);
-            return winerr_to_proc_code(werr);
+            rc = winerr_to_proc_code(GetLastError());
+            goto cleanup;
         }
-        SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+        if (!SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0)) {
+            rc = winerr_to_proc_code(GetLastError());
+            goto cleanup;
+        }
     }
 
-    STARTUPINFOW si;
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
+    /* 3. Build explicit, race-free handle allowlist (PROC_THREAD_ATTRIBUTE_HANDLE_LIST). */
+    STARTUPINFOEXW siex;
+    memset(&siex, 0, sizeof(siex));
+    siex.StartupInfo.cb = sizeof(siex);
+    HANDLE inherit_list[3];
+    DWORD inherit_count = 0;
     BOOL inherit = FALSE;
+
     if (capture_out || capture_err) {
-        si.dwFlags |= STARTF_USESTDHANDLES;
-        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-        si.hStdOutput = capture_out ? out_w : GetStdHandle(STD_OUTPUT_HANDLE);
-        si.hStdError = capture_err ? err_w : GetStdHandle(STD_ERROR_HANDLE);
-        inherit = TRUE;
+        HANDLE hin = pick_std_handle_for_inherit(STD_INPUT_HANDLE, GENERIC_READ, &tmp_in);
+        HANDLE hout = capture_out
+            ? out_w
+            : pick_std_handle_for_inherit(STD_OUTPUT_HANDLE, GENERIC_WRITE, &tmp_out);
+        HANDLE herr = capture_err
+            ? err_w
+            : pick_std_handle_for_inherit(STD_ERROR_HANDLE, GENERIC_WRITE, &tmp_err);
+
+        siex.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+        siex.StartupInfo.hStdInput = hin;
+        siex.StartupInfo.hStdOutput = hout;
+        siex.StartupInfo.hStdError = herr;
+
+        add_unique_handle(inherit_list, &inherit_count, hin);
+        add_unique_handle(inherit_list, &inherit_count, hout);
+        add_unique_handle(inherit_list, &inherit_count, herr);
+
+        if (inherit_count > 0) {
+            SIZE_T attr_size = 0;
+            InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+            attr_list = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size);
+            if (!attr_list) { rc = ARTHA_ERR_OOM; goto cleanup; }
+            if (!InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+                rc = winerr_to_proc_code(GetLastError());
+                goto cleanup;
+            }
+            attr_inited = 1;
+            if (!UpdateProcThreadAttribute(
+                    attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    inherit_list, (SIZE_T)inherit_count * sizeof(HANDLE),
+                    NULL, NULL)) {
+                rc = winerr_to_proc_code(GetLastError());
+                goto cleanup;
+            }
+            siex.lpAttributeList = attr_list;
+            inherit = TRUE;
+        }
     }
 
-    PROCESS_INFORMATION pi;
-    memset(&pi, 0, sizeof(pi));
-    DWORD flags = CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_PROCESS_GROUP;
-    BOOL ok = CreateProcessW(
-        NULL,
-        cmdline,
-        NULL,
-        NULL,
-        inherit,
-        flags,
-        env_block,
-        wcwd,
-        &si,
-        &pi
-    );
-    DWORD werr = GetLastError();
+    wp = (ArthaWinProc *)malloc(sizeof(ArthaWinProc));
+    if (!wp) { rc = ARTHA_ERR_OOM; goto cleanup; }
 
-    /* Parent MUST close write ends immediately so ReadFile observes EOF on child exit. */
-    if (out_w != INVALID_HANDLE_VALUE) CloseHandle(out_w);
-    if (err_w != INVALID_HANDLE_VALUE) CloseHandle(err_w);
-    free(env_block);
-    free(wcwd);
-    free(cmdline);
+    /* 4. Spawn SUSPENDED, assign to Job Object, then resume so zero grandchildren escape. */
+    DWORD flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_PROCESS_GROUP;
+    if (attr_inited) flags |= EXTENDED_STARTUPINFO_PRESENT;
 
-    if (!ok) {
-        if (out_r != INVALID_HANDLE_VALUE) CloseHandle(out_r);
-        if (err_r != INVALID_HANDLE_VALUE) CloseHandle(err_r);
-        return winerr_to_proc_code(werr);
+    if (!CreateProcessW(
+            NULL,
+            cmdline,
+            NULL,
+            NULL,
+            inherit,
+            flags,
+            env_block,
+            wcwd,
+            &siex.StartupInfo,
+            &pi)) {
+        rc = winerr_to_proc_code(GetLastError());
+        goto cleanup;
     }
 
+    if (!AssignProcessToJobObject(job, pi.hProcess)) {
+        DWORD werr = GetLastError();
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        pi.hThread = NULL;
+        pi.hProcess = NULL;
+        rc = (werr == ERROR_ACCESS_DENIED || werr == ERROR_NOT_SUPPORTED)
+            ? ARTHA_ERR_UNSUPPORTED
+            : winerr_to_proc_code(werr);
+        goto cleanup;
+    }
+
+    if (ResumeThread(pi.hThread) == (DWORD)-1) {
+        DWORD werr = GetLastError();
+        TerminateJobObject(job, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        pi.hThread = NULL;
+        pi.hProcess = NULL;
+        rc = winerr_to_proc_code(werr);
+        goto cleanup;
+    }
+
+    /* Success: transfer ownership to out_proc / out_stdout / out_stderr. */
     CloseHandle(pi.hThread);
-    *out_pid = (int32_t)pi.dwProcessId;
-    out_proc->raw = (uint64_t)(uintptr_t)pi.hProcess;
+    wp->process = pi.hProcess;
+    wp->job = job;
+    wp->pid = pi.dwProcessId;
+    job = NULL;
+    pi.hProcess = NULL;
+    pi.hThread = NULL;
+
+    *out_pid = (int32_t)wp->pid;
+    out_proc->raw = (uint64_t)(uintptr_t)wp;
     out_proc->kind = ARTHA_RES_PROCESS;
     out_proc->flags = ARTHA_RES_OWNED;
+    wp = NULL;
+
     if (out_r != INVALID_HANDLE_VALUE) {
         out_stdout->raw = (uint64_t)(uintptr_t)out_r;
         out_stdout->kind = ARTHA_RES_FILE;
         out_stdout->flags = ARTHA_RES_OWNED;
+        out_r = INVALID_HANDLE_VALUE;
     }
     if (err_r != INVALID_HANDLE_VALUE) {
         out_stderr->raw = (uint64_t)(uintptr_t)err_r;
         out_stderr->kind = ARTHA_RES_FILE;
         out_stderr->flags = ARTHA_RES_OWNED;
+        err_r = INVALID_HANDLE_VALUE;
     }
-    return ARTHA_OK;
+
+cleanup:
+    if (attr_inited) DeleteProcThreadAttributeList(attr_list);
+    free(attr_list);
+    if (out_w != INVALID_HANDLE_VALUE) CloseHandle(out_w);
+    if (err_w != INVALID_HANDLE_VALUE) CloseHandle(err_w);
+    if (tmp_in != INVALID_HANDLE_VALUE) CloseHandle(tmp_in);
+    if (tmp_out != INVALID_HANDLE_VALUE) CloseHandle(tmp_out);
+    if (tmp_err != INVALID_HANDLE_VALUE) CloseHandle(tmp_err);
+    if (out_r != INVALID_HANDLE_VALUE) CloseHandle(out_r);
+    if (err_r != INVALID_HANDLE_VALUE) CloseHandle(err_r);
+    if (pi.hThread) CloseHandle(pi.hThread);
+    if (pi.hProcess) CloseHandle(pi.hProcess);
+    if (job) CloseHandle(job);
+    free(wp);
+    free(env_block);
+    free(wcwd);
+    free(cmdline);
+    return rc;
 }
 
 int32_t artha_proc_wait_res(const ArthaResource *proc, int32_t timeout_ms, ArthaProcResult *out) {
     if (!out || !proc || proc->kind != ARTHA_RES_PROCESS || proc->raw == ARTHA_INVALID_HANDLE_VALUE) {
         return ARTHA_ERR_INVALID;
     }
+    ArthaWinProc *wp = (ArthaWinProc *)(uintptr_t)proc->raw;
+    if (!wp || !wp->process) return ARTHA_ERR_INVALID;
     memset(out, 0, sizeof(*out));
-    HANDLE h = (HANDLE)(uintptr_t)proc->raw;
     DWORD wait_ms = (timeout_ms < 0) ? INFINITE : (DWORD)timeout_ms;
-    DWORD wr = WaitForSingleObject(h, wait_ms);
+    DWORD wr = WaitForSingleObject(wp->process, wait_ms);
     if (wr == WAIT_TIMEOUT) {
         out->timed_out = 1;
         out->status = ARTHA_ERR_TIMEOUT;
@@ -622,7 +872,7 @@ int32_t artha_proc_wait_res(const ArthaResource *proc, int32_t timeout_ms, Artha
         return out->status;
     }
     DWORD code = 0;
-    if (!GetExitCodeProcess(h, &code)) {
+    if (!GetExitCodeProcess(wp->process, &code)) {
         out->status = winerr_to_proc_code(GetLastError());
         return out->status;
     }
@@ -632,13 +882,135 @@ int32_t artha_proc_wait_res(const ArthaResource *proc, int32_t timeout_ms, Artha
 }
 
 int32_t artha_proc_kill_res(const ArthaResource *proc, int32_t sig, int32_t process_group) {
-    (void)process_group; /* Single-process termination via TerminateProcess (Job Objects deferred). */
     if (!proc || proc->kind != ARTHA_RES_PROCESS || proc->raw == ARTHA_INVALID_HANDLE_VALUE) {
         return ARTHA_ERR_INVALID;
     }
-    HANDLE h = (HANDLE)(uintptr_t)proc->raw;
+    ArthaWinProc *wp = (ArthaWinProc *)(uintptr_t)proc->raw;
+    if (!wp || !wp->process) return ARTHA_ERR_INVALID;
     UINT exit_code = 128u + (UINT)(sig > 0 ? (sig & 0x7F) : 15);
-    return TerminateProcess(h, exit_code) ? ARTHA_OK : winerr_to_proc_code(GetLastError());
+    if (process_group) {
+        /* Strictly require a Job Object; never silently fall back to single-child kill. */
+        if (!wp->job || wp->job == INVALID_HANDLE_VALUE) {
+            return ARTHA_ERR_UNSUPPORTED;
+        }
+        return TerminateJobObject(wp->job, exit_code) ? ARTHA_OK : winerr_to_proc_code(GetLastError());
+    }
+    return TerminateProcess(wp->process, exit_code) ? ARTHA_OK : winerr_to_proc_code(GetLastError());
+}
+
+int32_t artha_proc_close_res(ArthaResource *proc) {
+    if (!proc) return ARTHA_ERR_INVALID;
+    if (proc->kind == ARTHA_RES_NONE || proc->raw == ARTHA_INVALID_HANDLE_VALUE) {
+        reset_res(proc);
+        return ARTHA_OK;
+    }
+    if (proc->kind != ARTHA_RES_PROCESS) return ARTHA_ERR_INVALID;
+    ArthaWinProc *wp = (ArthaWinProc *)(uintptr_t)proc->raw;
+    int32_t owned = (proc->flags & ARTHA_RES_OWNED) != 0u;
+    reset_res(proc);
+    if (!owned || !wp) return ARTHA_OK;
+    int32_t rc = ARTHA_OK;
+    /* Closing job with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE terminates any remaining grandchildren. */
+    if (wp->job && !CloseHandle(wp->job) && rc == ARTHA_OK) {
+        rc = winerr_to_proc_code(GetLastError());
+    }
+    if (wp->process && !CloseHandle(wp->process) && rc == ARTHA_OK) {
+        rc = winerr_to_proc_code(GetLastError());
+    }
+    free(wp);
+    return rc;
+}
+
+void artha_proc_free_buf(uint8_t *buf) {
+    free(buf);
+}
+
+int32_t artha_proc_drain_pipes(
+    ArthaResource *out_res, ArthaResource *err_res,
+    uint8_t **out_buf, size_t *out_len,
+    uint8_t **err_buf, size_t *err_len)
+{
+    if (!out_buf || !out_len || !err_buf || !err_len) return ARTHA_ERR_INVALID;
+    *out_buf = NULL; *out_len = 0;
+    *err_buf = NULL; *err_len = 0;
+
+    HANDLE out_h = INVALID_HANDLE_VALUE, err_h = INVALID_HANDLE_VALUE;
+    if (out_res && out_res->kind == ARTHA_RES_FILE && out_res->raw != ARTHA_INVALID_HANDLE_VALUE) {
+        out_h = (HANDLE)(uintptr_t)out_res->raw;
+    }
+    if (err_res && err_res->kind == ARTHA_RES_FILE && err_res->raw != ARTHA_INVALID_HANDLE_VALUE) {
+        err_h = (HANDLE)(uintptr_t)err_res->raw;
+    }
+
+    ByteVec ov = {0}, ev = {0};
+    uint8_t chunk[16384];
+    int32_t rc = ARTHA_OK;
+
+    while (out_h != INVALID_HANDLE_VALUE || err_h != INVALID_HANDLE_VALUE) {
+        int progressed = 0;
+        for (int which = 0; which < 2; which++) {
+            HANDLE h = (which == 0) ? out_h : err_h;
+            if (h == INVALID_HANDLE_VALUE) continue;
+            DWORD avail = 0;
+            if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
+                DWORD werr = GetLastError();
+                if (werr == ERROR_BROKEN_PIPE || werr == ERROR_HANDLE_EOF) {
+                    CloseHandle(h);
+                    if (which == 0) out_h = INVALID_HANDLE_VALUE;
+                    else err_h = INVALID_HANDLE_VALUE;
+                    progressed = 1;
+                    continue;
+                }
+                rc = winerr_to_proc_code(werr);
+                goto done;
+            }
+            if (avail > 0) {
+                DWORD want = (avail > sizeof(chunk)) ? (DWORD)sizeof(chunk) : avail;
+                DWORD got = 0;
+                if (!ReadFile(h, chunk, want, &got, NULL)) {
+                    DWORD werr = GetLastError();
+                    if (werr == ERROR_BROKEN_PIPE || werr == ERROR_HANDLE_EOF) {
+                        CloseHandle(h);
+                        if (which == 0) out_h = INVALID_HANDLE_VALUE;
+                        else err_h = INVALID_HANDLE_VALUE;
+                        progressed = 1;
+                        continue;
+                    }
+                    rc = winerr_to_proc_code(werr);
+                    goto done;
+                }
+                if (got == 0) {
+                    CloseHandle(h);
+                    if (which == 0) out_h = INVALID_HANDLE_VALUE;
+                    else err_h = INVALID_HANDLE_VALUE;
+                    progressed = 1;
+                    continue;
+                }
+                if (!bv_append(which == 0 ? &ov : &ev, chunk, (size_t)got)) {
+                    rc = ARTHA_ERR_OOM;
+                    goto done;
+                }
+                progressed = 1;
+            }
+        }
+        if (!progressed) {
+            Sleep(1);
+        }
+    }
+
+done:
+    if (out_h != INVALID_HANDLE_VALUE) CloseHandle(out_h);
+    if (err_h != INVALID_HANDLE_VALUE) CloseHandle(err_h);
+    if (out_res) reset_res(out_res);
+    if (err_res) reset_res(err_res);
+    if (rc != ARTHA_OK) {
+        free(ov.ptr);
+        free(ev.ptr);
+        return rc;
+    }
+    *out_buf = ov.ptr; *out_len = ov.len;
+    *err_buf = ev.ptr; *err_len = ev.len;
+    return ARTHA_OK;
 }
 
 /* Legacy POSIX int-fd process entry points explicitly unsupported on Windows. */

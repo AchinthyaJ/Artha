@@ -32,6 +32,13 @@ extern "C":
     )
     pub fn i32 artha_proc_wait_res(*const Resource proc, i32 timeout_ms, *mut RawProcResult out)
     pub fn i32 artha_proc_kill_res(*const Resource proc, i32 sig, i32 process_group)
+    pub fn i32 artha_proc_close_res(*mut Resource proc)
+    pub fn i32 artha_proc_drain_pipes(
+        *mut Resource out_res, *mut Resource err_res,
+        *mut *mut u8 out_buf, *mut usize out_len,
+        *mut *mut u8 err_buf, *mut usize err_len
+    )
+    pub fn artha_proc_free_buf(*mut u8 buf)
     pub fn i32 artha_proc_spawn_simple(
         *const u8 prog, usize prog_len,
         *const u8 args_packed, usize args_packed_len, i32 argc,

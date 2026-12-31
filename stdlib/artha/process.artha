@@ -110,6 +110,10 @@ pub struct ExitStatus:
     pub fn bool success(self):
         return (not self.timed_out) and self.signal == 0 and self.code == 0
 
+pub struct ChildOutput:
+    pub Vec[u8] stdout
+    pub Vec[u8] stderr
+
 pub struct Child:
     pub i32 pid
     Resource proc
@@ -134,7 +138,7 @@ pub struct Child:
         self.reaped = true
         self.proc = Resource.invalid()
         unsafe:
-            artha_res_close(addr_of_mut(p))
+            artha_proc_close_res(addr_of_mut(p))
         return Result::[ExitStatus, ProcessError].Ok(ExitStatus(code: res.exit_code, signal: res.term_signal, timed_out: false))
 
     pub fn Result[(), ProcessError] kill(self, i32 sig):
@@ -211,6 +215,39 @@ pub struct Child:
             artha_res_close(addr_of_mut(r))
         return Result::[Vec[u8], ProcessError].Ok(move out)
 
+    // Drains stdout and stderr simultaneously without pipe-buffer deadlock
+    // (poll() on POSIX, PeekNamedPipe() on Windows).
+    pub fn Result[ChildOutput, ProcessError] read_output(inout self):
+        Resource or_h = self.stdout_res
+        Resource er_h = self.stderr_res
+        self.stdout_res = Resource.invalid()
+        self.stderr_res = Resource.invalid()
+        *mut u8 op = 0 as *mut u8
+        usize ol = 0usize
+        *mut u8 ep = 0 as *mut u8
+        usize el = 0usize
+        unsafe:
+            i32 rc = artha_proc_drain_pipes(
+                addr_of_mut(or_h), addr_of_mut(er_h),
+                addr_of_mut(op), addr_of_mut(ol),
+                addr_of_mut(ep), addr_of_mut(el)
+            )
+            if(rc != SYS_OK):
+                return Result::[ChildOutput, ProcessError].Err(proc_err_from_sys(rc))
+            Vec[u8] out_v = Vec::[u8].with_capacity(ol)
+            usize i = 0usize
+            while(i < ol):
+                out_v.push(*(op.add(i)))
+                i += 1usize
+            Vec[u8] err_v = Vec::[u8].with_capacity(el)
+            usize j = 0usize
+            while(j < el):
+                err_v.push(*(ep.add(j)))
+                j += 1usize
+            artha_proc_free_buf(op)
+            artha_proc_free_buf(ep)
+            return Result::[ChildOutput, ProcessError].Ok(ChildOutput(stdout: move out_v, stderr: move err_v))
+
     fn drop(inout self):
         if(self.stdout_res.is_valid()):
             Resource r = self.stdout_res
@@ -226,7 +263,7 @@ pub struct Child:
             Resource p = self.proc
             self.proc = Resource.invalid()
             unsafe:
-                artha_res_close(addr_of_mut(p))
+                artha_proc_close_res(addr_of_mut(p))
 
 fn pack_str_item(inout Vec[u8] dst, str s):
     Slice[u8] bs = s.as_slice()

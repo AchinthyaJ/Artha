@@ -485,10 +485,7 @@ int32_t artha_res_close(ArthaResource *res) {
         return ARTHA_OK;
     }
     if (res->kind == ARTHA_RES_PROCESS) {
-        HANDLE hp = (HANDLE)(uintptr_t)res->raw;
-        reset_resource(res);
-        if (!hp || hp == INVALID_HANDLE_VALUE) return ARTHA_ERR_INVALID;
-        return CloseHandle(hp) ? ARTHA_OK : winerr_to_code(GetLastError());
+        return ARTHA_ERR_INVALID; /* Process resources hold ArthaWinProc*; close via artha_proc_close_res. */
     }
     HANDLE h = INVALID_HANDLE_VALUE;
     if (!res_to_handle(res, 0, &h)) {

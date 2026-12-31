@@ -236,6 +236,14 @@ int32_t artha_proc_spawn_res(
     ArthaResource *out_stdout, ArthaResource *out_stderr);
 int32_t artha_proc_wait_res(const ArthaResource *proc, int32_t timeout_ms, ArthaProcResult *out);
 int32_t artha_proc_kill_res(const ArthaResource *proc, int32_t sig, int32_t process_group);
+int32_t artha_proc_close_res(ArthaResource *proc);
+/* Reads stdout and stderr simultaneously without pipe-buffer deadlock.
+ * Allocates buffers with malloc(); caller frees via artha_proc_free_buf(). */
+int32_t artha_proc_drain_pipes(
+    ArthaResource *out_res, ArthaResource *err_res,
+    uint8_t **out_buf, size_t *out_len,
+    uint8_t **err_buf, size_t *err_len);
+void artha_proc_free_buf(uint8_t *buf);
 int32_t artha_proc_spawn_simple(
     const uint8_t *prog, size_t prog_len,
     const uint8_t *args_packed, size_t args_packed_len, int32_t argc,
