@@ -4,19 +4,13 @@
 
 import artha.core.option
 import artha.alloc.vec
-
-#[repr(C)]
-struct ColTimespec:
-    i64 sec
-    i64 nsec
+import artha.sys.proc
 
 extern "C":
     fn *mut u8 realloc(*mut u8 ptr, usize size)
     fn *mut u8 calloc(usize nmemb, usize size)
     fn free(*mut u8 ptr)
     fn abort()
-    fn i32 clock_gettime(i32 clk_id, *mut u8 tp)
-    fn i32 getpid()
 
 // ---- Randomized SipHash-2-4 (collision-flooding resistant) ----
 
@@ -35,12 +29,11 @@ pub struct SipKey:
     pub u64 k1
 
     pub fn Self seeded():
-        ColTimespec ts = ColTimespec(sec: 0i64, nsec: 0i64)
+        u64 ns = 0u64
         i32 pid = 0
         unsafe:
-            clock_gettime(1, addr_of_mut(ts) as *mut u8)
-            pid = getpid()
-        u64 ns = (ts.sec as u64) * 1000000000u64 + (ts.nsec as u64)
+            artha_time_monotonic_ns(addr_of_mut(ns))
+            pid = artha_proc_pid()
         u64 stack_addr = 0u64
         unsafe:
             stack_addr = addr_of(ns) as usize as u64

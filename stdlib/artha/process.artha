@@ -1,5 +1,6 @@
 // Process execution, lifecycle management, environment variables, and CLI args.
-// Arguments are passed directly as an explicit array to execvp/execvpe — NEVER
+// Arguments are passed directly as an explicit array to execvp/execvpe (POSIX) or
+// CreateProcessW with Microsoft CommandLineToArgvW quoting (Windows) — NEVER
 // interpreted through a shell (prevents command injection by construction).
 
 import artha.core.option
@@ -8,13 +9,14 @@ import artha.bytes
 import artha.string
 import artha.sys.types
 import artha.sys.fs
-import artha.sys
+import artha.sys.proc
 
 pub enum ProcessError:
     InvalidArgument
     NotFound
     PermissionDenied
     TimedOut
+    Unsupported
     IoFailed
 
 pub fn ProcessError proc_err_from_sys(i32 code):
@@ -26,6 +28,8 @@ pub fn ProcessError proc_err_from_sys(i32 code):
         return ProcessError.PermissionDenied
     if(code == SYS_ERR_TIMEOUT):
         return ProcessError.TimedOut
+    if(code == SYS_ERR_UNSUPPORTED):
+        return ProcessError.Unsupported
     return ProcessError.IoFailed
 
 pub fn str process_error_message(ProcessError e):
@@ -38,6 +42,8 @@ pub fn str process_error_message(ProcessError e):
             return "permission denied executing program"
         case ProcessError.TimedOut:
             return "process did not exit before timeout"
+        case ProcessError.Unsupported:
+            return "process operation is not supported on this platform"
         case ProcessError.IoFailed:
             return "process management error"
     return "process error"
@@ -106,51 +112,66 @@ pub struct ExitStatus:
 
 pub struct Child:
     pub i32 pid
-    pub i32 stdout_fd
-    pub i32 stderr_fd
+    Resource proc
+    Resource stdout_res
+    Resource stderr_res
     bool reaped
 
     pub fn Result[ExitStatus, ProcessError] wait(inout self):
         return self.wait_timeout(-1)
 
     pub fn Result[ExitStatus, ProcessError] wait_timeout(inout self, i32 timeout_ms):
-        if(self.reaped):
+        if(self.reaped or not self.proc.is_valid()):
             return Result::[ExitStatus, ProcessError].Err(ProcessError.InvalidArgument)
+        Resource p = self.proc
         RawProcResult res = RawProcResult(exit_code: 0, term_signal: 0, timed_out: 0, status: 0)
         unsafe:
-            i32 rc = artha_proc_wait(self.pid, timeout_ms, addr_of_mut(res))
+            i32 rc = artha_proc_wait_res(addr_of(p), timeout_ms, addr_of_mut(res))
             if(rc == SYS_ERR_TIMEOUT):
                 return Result::[ExitStatus, ProcessError].Ok(ExitStatus(code: -1, signal: 0, timed_out: true))
             if(rc != SYS_OK):
                 return Result::[ExitStatus, ProcessError].Err(proc_err_from_sys(rc))
         self.reaped = true
+        self.proc = Resource.invalid()
+        unsafe:
+            artha_res_close(addr_of_mut(p))
         return Result::[ExitStatus, ProcessError].Ok(ExitStatus(code: res.exit_code, signal: res.term_signal, timed_out: false))
 
     pub fn Result[(), ProcessError] kill(self, i32 sig):
+        if(not self.proc.is_valid()):
+            return Result::[(), ProcessError].Err(ProcessError.InvalidArgument)
+        Resource p = self.proc
         unsafe:
-            i32 rc = artha_proc_kill(self.pid, sig, 0)
+            i32 rc = artha_proc_kill_res(addr_of(p), sig, 0)
             if(rc != SYS_OK):
                 return Result::[(), ProcessError].Err(proc_err_from_sys(rc))
         return Result::[(), ProcessError].Ok(())
 
     pub fn Result[(), ProcessError] kill_group(self, i32 sig):
+        if(not self.proc.is_valid()):
+            return Result::[(), ProcessError].Err(ProcessError.InvalidArgument)
+        Resource p = self.proc
         unsafe:
-            i32 rc = artha_proc_kill(self.pid, sig, 1)
+            i32 rc = artha_proc_kill_res(addr_of(p), sig, 1)
             if(rc != SYS_OK):
                 return Result::[(), ProcessError].Err(proc_err_from_sys(rc))
         return Result::[(), ProcessError].Ok(())
 
     pub fn Result[Vec[u8], ProcessError] read_stdout(inout self):
-        if(self.stdout_fd < 0):
+        if(not self.stdout_res.is_valid()):
             return Result::[Vec[u8], ProcessError].Ok(Vec::[u8].new())
+        Resource r = self.stdout_res
         Vec[u8] out = Vec::[u8].new()
         u8[4096] chunk = [0u8; 4096]
         loop:
             i32 err = 0
             i64 n = 0i64
             unsafe:
-                n = artha_fd_read(self.stdout_fd, chunk.as_mut_ptr(), 4096usize, addr_of_mut(err))
+                n = artha_res_read(addr_of(r), chunk.as_mut_ptr(), 4096usize, addr_of_mut(err))
             if(n < 0i64):
+                self.stdout_res = Resource.invalid()
+                unsafe:
+                    artha_res_close(addr_of_mut(r))
                 return Result::[Vec[u8], ProcessError].Err(proc_err_from_sys(err))
             if(n == 0i64):
                 break
@@ -158,22 +179,26 @@ pub struct Child:
             while(i < (n as usize)):
                 out.push(chunk[i as int])
                 i += 1usize
+        self.stdout_res = Resource.invalid()
         unsafe:
-            artha_fd_close(self.stdout_fd)
-        self.stdout_fd = -1
+            artha_res_close(addr_of_mut(r))
         return Result::[Vec[u8], ProcessError].Ok(move out)
 
     pub fn Result[Vec[u8], ProcessError] read_stderr(inout self):
-        if(self.stderr_fd < 0):
+        if(not self.stderr_res.is_valid()):
             return Result::[Vec[u8], ProcessError].Ok(Vec::[u8].new())
+        Resource r = self.stderr_res
         Vec[u8] out = Vec::[u8].new()
         u8[4096] chunk = [0u8; 4096]
         loop:
             i32 err = 0
             i64 n = 0i64
             unsafe:
-                n = artha_fd_read(self.stderr_fd, chunk.as_mut_ptr(), 4096usize, addr_of_mut(err))
+                n = artha_res_read(addr_of(r), chunk.as_mut_ptr(), 4096usize, addr_of_mut(err))
             if(n < 0i64):
+                self.stderr_res = Resource.invalid()
+                unsafe:
+                    artha_res_close(addr_of_mut(r))
                 return Result::[Vec[u8], ProcessError].Err(proc_err_from_sys(err))
             if(n == 0i64):
                 break
@@ -181,20 +206,27 @@ pub struct Child:
             while(i < (n as usize)):
                 out.push(chunk[i as int])
                 i += 1usize
+        self.stderr_res = Resource.invalid()
         unsafe:
-            artha_fd_close(self.stderr_fd)
-        self.stderr_fd = -1
+            artha_res_close(addr_of_mut(r))
         return Result::[Vec[u8], ProcessError].Ok(move out)
 
     fn drop(inout self):
-        if(self.stdout_fd >= 0):
+        if(self.stdout_res.is_valid()):
+            Resource r = self.stdout_res
+            self.stdout_res = Resource.invalid()
             unsafe:
-                artha_fd_close(self.stdout_fd)
-            self.stdout_fd = -1
-        if(self.stderr_fd >= 0):
+                artha_res_close(addr_of_mut(r))
+        if(self.stderr_res.is_valid()):
+            Resource r = self.stderr_res
+            self.stderr_res = Resource.invalid()
             unsafe:
-                artha_fd_close(self.stderr_fd)
-            self.stderr_fd = -1
+                artha_res_close(addr_of_mut(r))
+        if(self.proc.is_valid()):
+            Resource p = self.proc
+            self.proc = Resource.invalid()
+            unsafe:
+                artha_res_close(addr_of_mut(p))
 
 fn pack_str_item(inout Vec[u8] dst, str s):
     Slice[u8] bs = s.as_slice()
@@ -268,17 +300,18 @@ pub struct Command:
         if(self.cap_err):
             ce = 1
         i32 pid = -1
-        i32 ofd = -1
-        i32 efd = -1
+        Resource proc = Resource.invalid()
+        Resource ores = Resource.invalid()
+        Resource eres = Resource.invalid()
         unsafe:
-            i32 rc = artha_proc_spawn_simple(
+            i32 rc = artha_proc_spawn_res(
                 ps.as_ptr(), ps.length,
                 self.packed_args.ptr as *const u8, self.packed_args.len, self.argc,
                 cs.as_ptr(), cs.length,
                 self.packed_env.ptr as *const u8, self.packed_env.len, ec,
                 co, ce,
-                addr_of_mut(pid), addr_of_mut(ofd), addr_of_mut(efd)
+                addr_of_mut(pid), addr_of_mut(proc), addr_of_mut(ores), addr_of_mut(eres)
             )
             if(rc != SYS_OK):
                 return Result::[Child, ProcessError].Err(proc_err_from_sys(rc))
-        return Result::[Child, ProcessError].Ok(Child(pid: pid, stdout_fd: ofd, stderr_fd: efd, reaped: false))
+        return Result::[Child, ProcessError].Ok(Child(pid: pid, proc: proc, stdout_res: ores, stderr_res: eres, reaped: false))

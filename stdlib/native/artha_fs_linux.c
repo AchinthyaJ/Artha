@@ -339,6 +339,10 @@ int32_t artha_res_close(ArthaResource *res) {
     if (res->kind == ARTHA_RES_DIR) {
         return artha_dir_res_close(res);
     }
+    if (res->kind == ARTHA_RES_PROCESS) {
+        reset_resource(res);
+        return ARTHA_OK;
+    }
     if (res->kind == ARTHA_RES_STD_STREAM || (res->flags & ARTHA_RES_OWNED) == 0u) {
         reset_resource(res);
         return ARTHA_OK;

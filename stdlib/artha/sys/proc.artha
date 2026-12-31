@@ -1,0 +1,45 @@
+// Native time, environment, argv, and child-process boundary.
+// Implemented in stdlib/native/artha_proc_linux.c (Linux) and
+// stdlib/native/artha_proc_windows.c (Windows). Does NOT link pthread,
+// networking, or threading shims.
+
+import artha.sys.types
+
+#[link(native = "artha_proc")]
+extern "C":
+    // Time
+    pub fn i32 artha_time_monotonic_ns(*mut u64 out_ns)
+    pub fn i32 artha_time_realtime_ns(*mut i64 out_sec, *mut i64 out_nsec)
+    pub fn i32 artha_time_sleep_ns(u64 ns)
+    pub fn i32 artha_time_epoch_to_utc(i64 epoch_sec, *mut RawDateTime out)
+    pub fn i32 artha_time_utc_to_epoch(*const RawDateTime dt, *mut i64 out_sec)
+
+    // Process & Environment
+    pub fn i32 artha_proc_args_count()
+    pub fn i32 artha_proc_arg_at(i32 index, *mut u8 buf, usize cap, *mut usize out_len)
+    pub fn i32 artha_proc_getenv(*const u8 name, usize n_len, *mut u8 buf, usize cap, *mut usize out_len)
+    pub fn i32 artha_proc_setenv(*const u8 name, usize n_len, *const u8 val, usize v_len)
+    pub fn i32 artha_proc_unsetenv(*const u8 name, usize n_len)
+    pub fn i32 artha_proc_pid()
+    pub fn i32 artha_proc_spawn_res(
+        *const u8 prog, usize prog_len,
+        *const u8 args_packed, usize args_packed_len, i32 argc,
+        *const u8 cwd, usize cwd_len,
+        *const u8 env_packed, usize env_packed_len, i32 envc,
+        i32 capture_out, i32 capture_err,
+        *mut i32 out_pid, *mut Resource out_proc,
+        *mut Resource out_stdout, *mut Resource out_stderr
+    )
+    pub fn i32 artha_proc_wait_res(*const Resource proc, i32 timeout_ms, *mut RawProcResult out)
+    pub fn i32 artha_proc_kill_res(*const Resource proc, i32 sig, i32 process_group)
+    pub fn i32 artha_proc_spawn_simple(
+        *const u8 prog, usize prog_len,
+        *const u8 args_packed, usize args_packed_len, i32 argc,
+        *const u8 cwd, usize cwd_len,
+        *const u8 env_packed, usize env_packed_len, i32 envc,
+        i32 capture_out, i32 capture_err,
+        *mut i32 out_pid, *mut i32 out_stdout_fd, *mut i32 out_stderr_fd
+    )
+    pub fn i32 artha_proc_wait(i32 pid, i32 timeout_ms, *mut RawProcResult out)
+    pub fn i32 artha_proc_kill(i32 pid, i32 sig, i32 process_group)
+    pub fn artha_proc_exit(i32 code)

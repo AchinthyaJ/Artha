@@ -1,15 +1,9 @@
-// Monotonic clock via POSIX clock_gettime (Linux x86_64 CLOCK_MONOTONIC = 1).
+// Portable monotonic clock backed by `artha.sys.proc` (`artha_proc`).
 
-#[repr(C)]
-struct Timespec:
-    i64 sec
-    i64 nsec
-
-extern "C":
-    fn i32 clock_gettime(i32 clk_id, *mut u8 tp)
+import artha.sys.proc
 
 pub fn u64 monotonic_ns():
-    ts = Timespec(sec: 0i64, nsec: 0i64)
+    u64 ns = 0u64
     unsafe:
-        clock_gettime(1, addr_of_mut(ts) as *mut u8)
-    return (ts.sec as u64) * 1000000000u64 + (ts.nsec as u64)
+        artha_time_monotonic_ns(addr_of_mut(ns))
+    return ns

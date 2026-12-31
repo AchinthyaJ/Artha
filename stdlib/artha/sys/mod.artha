@@ -1,40 +1,16 @@
 // Audited platform-independent native boundary for hosted Artha stdlib modules.
-// Filesystem/resource APIs live in `artha.sys.fs` (native shim `artha_fs`).
-// Time, process, networking, and threading remain in `artha_sys` (+ `pthread`).
+// Filesystem/resource APIs live in `artha.sys.fs` (`artha_fs`).
+// Time/env/process APIs live in `artha.sys.proc` (`artha_proc`).
+// Networking and threading remain in `artha_sys` (+ `pthread`).
 
 import artha.core.option
 import artha.sys.types
 import artha.sys.fs
+import artha.sys.proc
 
 #[link(native = "artha_sys")]
 #[link(name = "pthread")]
 extern "C":
-    // Time
-    pub fn i32 artha_time_monotonic_ns(*mut u64 out_ns)
-    pub fn i32 artha_time_realtime_ns(*mut i64 out_sec, *mut i64 out_nsec)
-    pub fn i32 artha_time_sleep_ns(u64 ns)
-    pub fn i32 artha_time_epoch_to_utc(i64 epoch_sec, *mut RawDateTime out)
-    pub fn i32 artha_time_utc_to_epoch(*const RawDateTime dt, *mut i64 out_sec)
-
-    // Process & Environment
-    pub fn i32 artha_proc_args_count()
-    pub fn i32 artha_proc_arg_at(i32 index, *mut u8 buf, usize cap, *mut usize out_len)
-    pub fn i32 artha_proc_getenv(*const u8 name, usize n_len, *mut u8 buf, usize cap, *mut usize out_len)
-    pub fn i32 artha_proc_setenv(*const u8 name, usize n_len, *const u8 val, usize v_len)
-    pub fn i32 artha_proc_unsetenv(*const u8 name, usize n_len)
-    pub fn i32 artha_proc_pid()
-    pub fn i32 artha_proc_spawn_simple(
-        *const u8 prog, usize prog_len,
-        *const u8 args_packed, usize args_packed_len, i32 argc,
-        *const u8 cwd, usize cwd_len,
-        *const u8 env_packed, usize env_packed_len, i32 envc,
-        i32 capture_out, i32 capture_err,
-        *mut i32 out_pid, *mut i32 out_stdout_fd, *mut i32 out_stderr_fd
-    )
-    pub fn i32 artha_proc_wait(i32 pid, i32 timeout_ms, *mut RawProcResult out)
-    pub fn i32 artha_proc_kill(i32 pid, i32 sig, i32 process_group)
-    pub fn artha_proc_exit(i32 code)
-
     // Networking
     pub fn i32 artha_net_tcp_listen(*const u8 host, usize h_len, u16 port, i32 backlog, *mut i32 out_fd)
     pub fn i32 artha_net_tcp_accept(i32 listen_fd, *mut u8 peer_buf, usize peer_cap, *mut usize out_peer_len, *mut u16 out_port, *mut i32 out_fd)

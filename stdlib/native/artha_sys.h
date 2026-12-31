@@ -226,6 +226,16 @@ int32_t artha_proc_getenv(const uint8_t *name, size_t n_len, uint8_t *buf, size_
 int32_t artha_proc_setenv(const uint8_t *name, size_t n_len, const uint8_t *val, size_t v_len);
 int32_t artha_proc_unsetenv(const uint8_t *name, size_t n_len);
 int32_t artha_proc_pid(void);
+int32_t artha_proc_spawn_res(
+    const uint8_t *prog, size_t prog_len,
+    const uint8_t *args_packed, size_t args_packed_len, int32_t argc,
+    const uint8_t *cwd, size_t cwd_len,
+    const uint8_t *env_packed, size_t env_packed_len, int32_t envc,
+    int32_t capture_out, int32_t capture_err,
+    int32_t *out_pid, ArthaResource *out_proc,
+    ArthaResource *out_stdout, ArthaResource *out_stderr);
+int32_t artha_proc_wait_res(const ArthaResource *proc, int32_t timeout_ms, ArthaProcResult *out);
+int32_t artha_proc_kill_res(const ArthaResource *proc, int32_t sig, int32_t process_group);
 int32_t artha_proc_spawn_simple(
     const uint8_t *prog, size_t prog_len,
     const uint8_t *args_packed, size_t args_packed_len, int32_t argc,

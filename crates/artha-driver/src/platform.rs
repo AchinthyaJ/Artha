@@ -300,24 +300,27 @@ fn compile_native_shims(
 }
 
 fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
-    // Allow `artha_fs` (Step 4A native resources/fs/dir/io). Continue rejecting
-    // unimplemented OS subsystems (networking, process, threading, time) loudly.
+    // Allow `artha_fs` (Step 4A) and `artha_proc` (Step 4B: time/env/process).
+    // Continue rejecting networking and threading (`artha_sys` / `pthread`) loudly.
+    let mut need_shell32 = false;
     for lib in req.link_libs {
         match lib {
             LinkLib::Native(name) => {
                 if name == "artha_sys" {
                     return Err(format!(
                         "error: Windows native OS shim 'artha_sys_windows.c' is not yet implemented \
-                         (target '{}'); networking, process management, threading, and OS time shims \
-                         remain deferred past Step 4A\n",
+                         (target '{}'); networking and threading remain deferred past Step 4B\n",
                         req.target.triple
                     ));
                 }
-                if name != "artha_fs" {
+                if name != "artha_fs" && name != "artha_proc" {
                     return Err(format!(
-                        "error: native shim '{name}' is not supported on target '{}' in Step 4A\n",
+                        "error: native shim '{name}' is not supported on target '{}' in Step 4B\n",
                         req.target.triple
                     ));
+                }
+                if name == "artha_proc" {
+                    need_shell32 = true;
                 }
                 if resolve_native_shim(req.stdlib_roots, req.target, name).is_none() {
                     return Err(format!(
@@ -330,14 +333,14 @@ fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
                 if name == "pthread" {
                     return Err(format!(
                         "error: POSIX library 'pthread' is not supported on target '{}' \
-                         (Windows threading/networking/process support is deferred past Step 4A)\n",
+                         (Windows threading/networking support is deferred past Step 4B)\n",
                         req.target.triple
                     ));
                 }
                 if name != "m" {
                     return Err(format!(
                         "error: system library linking ('{name}') is not yet supported on target '{}' \
-                         (deferred past Step 4A)\n",
+                         (deferred past Step 4B)\n",
                         req.target.triple
                     ));
                 }
@@ -365,6 +368,9 @@ fn link_windows_coff(req: &LinkRequest<'_>) -> Result<LinkStats, String> {
         }
         for obj in &native_objs {
             cmd.arg(obj);
+        }
+        if need_shell32 {
+            cmd.arg("-lshell32");
         }
         // Ensure UCRT `printf` resolves cleanly across MSVC toolset versions.
         cmd.arg("-llegacy_stdio_definitions");
