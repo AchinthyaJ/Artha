@@ -80,7 +80,7 @@ jobs:
           done
 
   windows-x86_64:
-    name: "Windows x86-64 (Step 4B: Time & Process)"
+    name: "Windows x86-64 (Step 4B.1: Proc Hardening)"
     runs-on: windows-latest
     defaults:
       run:
@@ -289,6 +289,15 @@ jobs:
           Write-Host "file_tool stat: $statOut"
           if ($LASTEXITCODE -ne 0 -or $statOut -notmatch "dir=false") {
             throw "file_tool stat failed: exit=$LASTEXITCODE out='$statOut'"
+          }
+
+          # Concurrent subprocess creation & handle-isolation test (8 threads x 5 children = 40)
+          & "$env:ARTHA_LLVM_PREFIX\bin\clang.exe" --target=x86_64-pc-windows-msvc -O2 -Istdlib\native tests\windows\proc_concurrent_test.c stdlib\native\artha_proc_windows.c -lshell32 -o "$outDir\proc_concurrent.exe"
+          if ($LASTEXITCODE -ne 0) { throw "proc_concurrent_test compile failed" }
+          $concOut = (& "$outDir\proc_concurrent.exe" 2>&1 | Out-String).Trim()
+          Write-Host "proc_concurrent_test: $concOut"
+          if ($LASTEXITCODE -ne 0 -or $concOut -notmatch "proc_concurrent_test PASSED") {
+            throw "proc_concurrent_test failed: exit=$LASTEXITCODE out='$concOut'"
           }
           $global:LASTEXITCODE = 0
 

@@ -11,6 +11,8 @@ import artha.fs
 import artha.io
 import artha.time
 import artha.process
+import artha.sys.types
+import artha.sys.fs
 
 fn int fail(str msg):
     output("FAIL:", msg)
@@ -50,6 +52,86 @@ fn int child_mode(str mode):
     if(mode == "--child-sleep"):
         sleep_ms(5000u64)
         return 0
+    if(mode == "--child-flood"):
+        // Interleave 192 KiB stdout + 192 KiB stderr (3x 64 KiB pipe buffer).
+        Vec[u8] bo = Vec::[u8].with_capacity(4096usize)
+        Vec[u8] be = Vec::[u8].with_capacity(4096usize)
+        usize k = 0usize
+        while(k < 4096usize):
+            bo.push(65u8) // 'A'
+            be.push(66u8) // 'B'
+            k += 1usize
+        BufWriter out = BufWriter.stdout()
+        BufWriter err = BufWriter.stderr()
+        int blk = 0
+        while(blk < 48):
+            out.write_bytes(bo.as_slice())
+            out.flush()
+            err.write_bytes(be.as_slice())
+            err.flush()
+            blk += 1
+        return 0
+    if(mode == "--child-env3"):
+        BufWriter out = BufWriter.stdout()
+        match(get_env("aaa_key")):
+            case Option.Some(v):
+                out.write_str(v)
+            case Option.None:
+                out.write_str("?")
+        out.write_str(",")
+        match(get_env("MMM_KEY")):
+            case Option.Some(v):
+                out.write_str(v)
+            case Option.None:
+                out.write_str("?")
+        out.write_str(",")
+        match(get_env("ZZZ_KEY")):
+            case Option.Some(v):
+                out.write_str(v)
+            case Option.None:
+                out.write_str("?")
+        out.flush()
+        return 0
+    if(mode == "--child-marker"):
+        sleep_ms(180u64)
+        match(arg_at(2)):
+            case Option.Some(mp):
+                write(mp, "SURVIVED")
+            case Option.None:
+                return 2
+        return 0
+    if(mode == "--child-tree"):
+        str self_p = ""
+        str ready_p = ""
+        str surv_p = ""
+        match(arg_at(0)):
+            case Option.Some(x):
+                self_p = move x
+            case Option.None:
+                return 2
+        match(arg_at(2)):
+            case Option.Some(x):
+                ready_p = move x
+            case Option.None:
+                return 3
+        match(arg_at(3)):
+            case Option.Some(x):
+                surv_p = move x
+            case Option.None:
+                return 4
+        Command leaf = Command.new(self_p)
+        leaf.arg("--child-marker")
+        leaf.arg(surv_p)
+        match(leaf.spawn()):
+            case Result.Err(_):
+                return 5
+            case Result.Ok(lc_in):
+                Child lc = move lc_in
+                write(ready_p, "READY")
+                // Hold leaf alive until parent terminates the entire group/job.
+                sleep_ms(5000u64)
+                lc.wait_timeout(5000)
+                return 0
     return 99
 
 fn int test_time():
@@ -276,13 +358,135 @@ fn int test_processes():
                     int _ok2 = 0
                 default:
                     return fail("expected NotFound for nonexistent exe")
+
+    // 6. Executable containing quote rejected cleanly
+    Command c6 = Command.new("bad\"exe")
+    match(c6.spawn()):
+        case Result.Ok(_):
+            return fail("quoted exe path unexpectedly spawned")
+        case Result.Err(_):
+            int _ok3 = 0
+
+    // 7. Invalid working directory fails cleanly (no leaked handles)
+    Command c7 = Command.new(self_exe)
+    c7.arg("--child-exit")
+    c7.cwd("artha_nonexistent_cwd_4b1")
+    match(c7.spawn()):
+        case Result.Ok(_):
+            return fail("spawn with nonexistent cwd succeeded")
+        case Result.Err(_):
+            int _ok4 = 0
+
+    // 8. Large simultaneous stdout + stderr (192 KiB each, 3x 64 KiB pipe buffer) via read_output()
+    Command c8 = Command.new(self_exe)
+    c8.arg("--child-flood")
+    c8.capture_stdout(true)
+    c8.capture_stderr(true)
+    match(c8.spawn()):
+        case Result.Err(e):
+            return fail("spawn flood failed: " + process_error_message(e))
+        case Result.Ok(ch8_in):
+            Child ch8 = move ch8_in
+            match(ch8.read_output()):
+                case Result.Err(e):
+                    return fail("read_output flood failed: " + process_error_message(e))
+                case Result.Ok(out8):
+                    if(out8.stdout.len != 196608usize or out8.stderr.len != 196608usize):
+                        return fail("flood byte count mismatch")
+                    Slice[u8] os = out8.stdout.as_slice()
+                    Slice[u8] es = out8.stderr.as_slice()
+                    if(os[0usize] != 65u8 or os[196607usize] != 65u8 or es[0usize] != 66u8 or es[196607usize] != 66u8):
+                        return fail("flood byte content mismatch")
+            match(ch8.wait_timeout(5000)):
+                case Result.Err(_):
+                    return fail("wait flood failed")
+                case Result.Ok(st):
+                    if(not st.success()):
+                        return fail("flood exit not success")
+
+    // 9. Unsorted custom env block (tests Windows case-insensitive env sorting)
+    Command c9 = Command.new(self_exe)
+    c9.arg("--child-env3")
+    c9.env("ZZZ_KEY", "3")
+    c9.env("aaa_key", "1")
+    c9.env("MMM_KEY", "2")
+    c9.capture_stdout(true)
+    match(c9.spawn()):
+        case Result.Err(_):
+            return fail("spawn env3 failed")
+        case Result.Ok(ch9_in):
+            Child ch9 = move ch9_in
+            match(ch9.read_output()):
+                case Result.Err(_):
+                    return fail("read_output env3 failed")
+                case Result.Ok(out9):
+                    match(from_utf8(out9.stdout.as_slice())):
+                        case Result.Ok(s):
+                            if(not (s == "1,2,3")):
+                                return fail("env3 mismatch: " + s)
+                        case Result.Err(_):
+                            return fail("env3 utf8 failed")
+            ch9.wait_timeout(5000)
+
+    // 10. 3-level nested process-tree termination (parent -> middle -> leaf grandchild)
+    str td2 = ""
+    match(temp_dir()):
+        case Result.Ok(p):
+            td2 = move p
+        case Result.Err(_):
+            return fail("temp_dir tree failed")
+    match(create_temp_dir(td2, "artha_4b1_tree_")):
+        case Result.Err(_):
+            return fail("create_temp_dir tree failed")
+        case Result.Ok(tdir):
+            str ready_p = join(tdir, "ready.txt")
+            str surv_p = join(tdir, "survived.txt")
+            Command c10 = Command.new(self_exe)
+            c10.arg("--child-tree")
+            c10.arg(ready_p)
+            c10.arg(surv_p)
+            match(c10.spawn()):
+                case Result.Err(e):
+                    remove_dir_all(tdir)
+                    return fail("spawn tree failed: " + process_error_message(e))
+                case Result.Ok(ch10_in):
+                    Child ch10 = move ch10_in
+                    int waited = 0
+                    while(not exists(ready_p) and waited < 300):
+                        sleep_ms(10u64)
+                        waited += 1
+                    if(not exists(ready_p)):
+                        ch10.kill_group(9)
+                        ch10.wait_timeout(5000)
+                        remove_dir_all(tdir)
+                        return fail("tree middle child did not signal READY")
+                    match(ch10.kill_group(9)):
+                        case Result.Err(e):
+                            ch10.wait_timeout(5000)
+                            remove_dir_all(tdir)
+                            return fail("kill_group failed: " + process_error_message(e))
+                        case Result.Ok(_):
+                            int _kg = 0
+                    ch10.wait_timeout(5000)
+                    // Wait past leaf's 180ms sleep; grandchild MUST have been terminated!
+                    sleep_ms(350u64)
+                    if(exists(surv_p)):
+                        remove_dir_all(tdir)
+                        return fail("grandchild survived kill_group!")
+            remove_dir_all(tdir)
+
+    // 11. artha_res_close must reject ARTHA_RES_PROCESS handles (enforce artha_proc_close_res).
+    Resource fake_proc = Resource(raw: 1234u64, kind: RES_PROCESS, flags: RES_OWNED)
+    unsafe:
+        if(artha_res_close(addr_of_mut(fake_proc)) != SYS_ERR_INVALID):
+            return fail("artha_res_close should reject ARTHA_RES_PROCESS")
     return 0
 
 fn int main():
     if(args_count() >= 2):
         match(arg_at(1)):
             case Option.Some(flag):
-                if(flag == "--child-echo" or flag == "--child-cwd-env" or flag == "--child-exit" or flag == "--child-sleep"):
+                if(flag == "--child-echo" or flag == "--child-cwd-env" or flag == "--child-exit" or flag == "--child-sleep" or flag == "--child-flood" or flag == "--child-env3" or flag == "--child-marker" or flag == "--child-tree"):
                     return child_mode(flag)
             case Option.None:
                 int _ignore = 0
